@@ -49,6 +49,22 @@ test('buildPromptWithContext attaches local files, respects budget, and rejects 
       }),
     /非法的 gitDiff\.paths/,
   );
+
+  // Small inline stays inline; large or contextMode:'file' switches to .md attachment bundle without truncation
+  assert.equal(built.contextMeta.deliveryMode, 'inline');
+  assert.equal(built.contextBundleMarkdown, null);
+
+  const fileModeBuilt = buildPromptWithContext({
+    prompt: '请审查完整附件',
+    contextFiles: [join(REPO_ROOT, 'mcp', 'chrome-cdp.mjs')],
+    contextMode: 'auto',
+    fileThresholdChars: 1000,
+    taskType: 'review',
+    returnMode: 'summary',
+  });
+  assert.equal(fileModeBuilt.contextMeta.deliveryMode, 'file');
+  assert.ok(fileModeBuilt.contextBundleMarkdown.includes('askGeminiWeb'));
+  assert.ok(fileModeBuilt.fullPrompt.includes('已通过 Markdown 附件上传'));
 });
 
 test('formatReturnPayload supports structured summary, compact gitStatSummary, and path_only', () => {
@@ -142,7 +158,7 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.2.1');
+        assert.equal(lines[0].result.serverInfo.version, '1.3.0');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',
@@ -151,7 +167,14 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           'gemini_web_close',
         ]);
         const askProps = lines[1].result.tools[2].inputSchema.properties;
-        assert.ok(askProps.contextFiles && askProps.gitDiff && askProps.returnMode);
+        assert.ok(
+          askProps.contextFiles &&
+            askProps.uploadFiles &&
+            askProps.contextMode &&
+            askProps.gitDiff &&
+            askProps.returnMode &&
+            askProps.autoContinue,
+        );
         const statusObj = JSON.parse(lines[2].result.content[0].text);
         assert.equal(statusObj.debugPort, 9333);
         resolveDone();

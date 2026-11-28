@@ -51,7 +51,7 @@ const TOOLS = [
   {
     name: 'gemini_web_ask',
     description:
-      '通过本地 Chrome CDP 单次调用 Gemini 网页版（自动切至 Neon High、本地静默等待生成、提取干净 Markdown 并按 storage.config.json 自动留存笔记与素材）。支持通过 contextFiles / gitDiff 让 MCP 进程在本地直接读取文件或 diff 并拼入请求，配合 returnMode ("summary" / "path_only") 避免大段正文回灌调用方上下文，大幅节省 Antigravity 额度。',
+      '通过本地 Chrome CDP 单次调用 Gemini 网页版（自动切至 Neon High、本地静默等待生成、提取干净 Markdown 并按 storage.config.json 自动留存笔记与素材）。支持通过 contextFiles / gitDiff 让 MCP 进程在本地直接读取文件或 diff 并拼入请求（默认 >12KB 自动打包为 .md 附件原生上传，最高 ~150 万字符彻底避免截断），也支持 uploadFiles 直传本地文件及 returnMode ("summary" / "path_only") 节省 Antigravity 额度。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
@@ -73,6 +73,16 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'contextFiles 的别名，同样由本地 MCP 进程直接读取附带',
         },
+        uploadFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '直接通过网页 "+" 上传按钮作为原生附件上传的本地文件路径列表（如 .md/.pdf/图片/代码）',
+        },
+        contextMode: {
+          type: 'string',
+          enum: ['auto', 'file', 'inline'],
+          description: '上下文投递方式：auto（默认，超过 12,000 字符自动打包为 .md 附件上传避免截断）、file（强制打包 .md 附件上传）、inline（内联文本）',
+        },
         gitDiff: {
           type: 'object',
           description: '由 MCP 进程在本地只读执行 git diff 并附带给 Gemini，省去 Agent 读取/拼接 diff 的 Token 消耗',
@@ -86,13 +96,13 @@ const TOOLS = [
             },
             staged: { type: 'boolean', description: '是否改为读取 git diff --cached' },
             stat: { type: 'boolean', description: '是否附带 git diff --stat 概览，默认 true' },
-            maxChars: { type: 'number', description: 'git diff 最大附加字符数（默认 60000）' },
+            maxChars: { type: 'number', description: 'git diff 最大附加字符数（附件模式默认 1,200,000，内联模式默认 60,000）' },
           },
           required: ['cwd'],
         },
         maxContextChars: {
           type: 'number',
-          description: 'contextFiles + gitDiff 合计最大字符预算（2000~200000，默认 80000）',
+          description: 'contextFiles + gitDiff 合计最大字符预算（附件模式默认 1,500,000，内联模式默认 80,000）',
         },
         returnMode: {
           type: 'string',
@@ -102,6 +112,10 @@ const TOOLS = [
         maxReturnChars: {
           type: 'number',
           description: '可选限制回传 responseText 的最大字符数（full 默认 6000，summary 默认 900）',
+        },
+        autoContinue: {
+          type: 'boolean',
+          description: '超长回复中途暂停时是否自动点击「继续生成」，默认 true',
         },
         model: { type: 'string', description: '覆盖默认模型，默认 Neon High' },
         newChat: { type: 'boolean', description: '是否先开启新对话再发送' },

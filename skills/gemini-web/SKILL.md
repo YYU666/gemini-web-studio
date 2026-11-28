@@ -21,7 +21,7 @@ description: >-
 ### 步骤 1：优先使用 Chrome MCP 工具（单次调用 + 直传省额度）
 1. **检查或拉起窗口**：当只需要打开、检查登录或对准窗口时，调用 `gemini_web_open`；若只需只读查询状态且不想弹窗，调用 `gemini_web_status`。
 2. **发送任务并获取结果**：直接调用 `gemini_web_ask`：
-   - **代码终审 / 仓库审计 / 长文件分析（省额度核心用法）**：**不要**把完整文件内容或大段 `git diff` 先读进主代理上下文再拼进 `prompt`！直接把路径数组传给 `contextFiles`（或 `attachFiles`），和/或把 `{ cwd, range, paths, staged }` 传给 `gitDiff`，让本地 MCP 进程在本地直接读取并拼装发给 Chrome；
+   - **代码终审 / 仓库审计 / 长文件分析（省额度 + 防截断核心用法）**：**不要**把完整文件内容或大段 `git diff` 先读进主代理上下文再拼进 `prompt`！直接把路径数组传给 `contextFiles`（或 `attachFiles`），和/或把 `{ cwd, range, paths, staged }` 传给 `gitDiff`，让本地 MCP 进程直接处理。当上下文超过 `12,000` 字符（或显式传 `contextMode: "file"`）时，MCP 会**自动将其打包为完整 `.md` 附件原生上传**（最高支持约 `150 万` 字符，彻底解决长文件被截断问题）；也可通过 `uploadFiles` 直接上传 `.md`、`.pdf`、图片或源码文件。
    - **精简回执省输出 Token（与防二次回灌规则）**：代码审阅与仓库审计默认使用 `gitDiff` / `contextFiles` + `returnMode: "summary"`（MCP 会自动追加结论置顶格式约定，并优先抽取开头结论与 P0/P1 阻断清单）；仅给外部或用户阅读的长文档使用 `returnMode: "path_only"`。**若 `summary` 已明确“可合并 / 无阻断”且满足决策需求，禁止再 `read_file` 读回全文浪费额度**。
    - `gemini_web_ask` 会自动确保独立 Chrome 已开启并停靠右半屏、自动切换模型为 **`Neon High`**（`newChat: true` 时也会等待 SPA 挂载完成后再切模型）、本地静默等待生成结束，并自动按配置写入 `.md` 笔记。
    - **严禁同时发起多个并发 `gemini_web_ask`**，保持严格单线程低频使用以降低风控概率。

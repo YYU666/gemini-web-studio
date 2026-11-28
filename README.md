@@ -1,6 +1,6 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.2.1-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.3.0-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
@@ -26,10 +26,11 @@
 - **零依赖纯 Node.js ESM**：仅依赖 Node 22+ 原生 `fetch`、`WebSocket`、`execFileSync`，**无需 `npm install` 或 Playwright**。
 - **语言无关的 SPA 自动选型**：通过 `button[data-test-id="bard-mode-menu-button"]`、`bard-mode-switcher` 等结构化选择器定位，即使在 `newChat: true` 跳转后也能等待 Angular 挂载完成并精准切至 **`Neon High`**。
 - **防自动翻译污染**：冷启动前自动写入 `chrome-profile` 禁用翻译并附加 `--disable-features=Translate`，避免浏览器自动翻译篡改中文输出或模型选择器。
-- **大上下文直传 + 精简回执**：
-  - `contextFiles` / `attachFiles`：MCP 进程直接读取本地文件并跳过二进制文件，按 `maxContextChars`（默认 `80000`）分块输入；
-  - `gitDiff`：MCP 进程以只读 `execFileSync('git', ...)` 执行 `git diff`（禁止 shell 拼接与 `-` 开头参数注入），直接将 diff 送给 Gemini；
-  - `returnMode`：`full` / `summary`（仅标题骨架 + 摘要 + 归档路径）/ `path_only`（强制落盘仅回传文件路径与单行预览）。
+- **大上下文自动 `.md` 附件上传（零截断） + 精简回执**：
+  - `contextFiles` / `attachFiles` + `gitDiff`：默认 `contextMode: "auto"`，当总上下文不超过 `12,000` 字符时直接内联发送；**超过 `12,000` 字符（或设 `contextMode: "file"`）时自动打包为完整 `.md` 附件通过 Chrome CDP 原生上传**（最高支持约 `150 万` 字符，彻底告别输入框截断）；
+  - `uploadFiles`：支持直接原生上传 `.md`、`.pdf`、图片或代码文件；
+  - `autoContinue`：超长回复中途暂停时自动点击「继续生成」；
+  - `returnMode`：`full` / `summary`（结论置顶 + 标题骨架 + 阻断要点摘录 + 归档路径）/ `path_only`（强制落盘仅回传文件路径与单行预览）。
 - **干净 Markdown 提取**：支持代码围栏语言识别、GFM 表格转换，以及 KaTeX 公式读取 `<annotation encoding="application/x-tex">` 输出标准 `$...$` / `$$...$$`（避免 `.katex-mathml` 与 `.katex-html` 双份重复文本）。
 - **人工接管安全守则**：遇登录页、二次验证或人机验证（CAPTCHA）立即暂停返回 `AUTH_REQUIRED` / `VERIFICATION_REQUIRED`，绝不自动填密或绕过验证。
 

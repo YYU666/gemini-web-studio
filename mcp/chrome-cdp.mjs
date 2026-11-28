@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -193,6 +193,33 @@ class CdpSession {
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.eventListeners = new Map();
+  }
+
+  on(method, fn) {
+    if (!this.eventListeners.has(method)) {
+      this.eventListeners.set(method, new Set());
+    }
+    this.eventListeners.get(method).add(fn);
+  }
+
+  off(method, fn) {
+    this.eventListeners.get(method)?.delete(fn);
+  }
+
+  waitForEvent(method, timeoutMs = 8000) {
+    return new Promise((resolveEv, rejectEv) => {
+      const onEv = (params) => {
+        clearTimeout(timer);
+        this.off(method, onEv);
+        resolveEv(params);
+      };
+      const timer = setTimeout(() => {
+        this.off(method, onEv);
+        rejectEv(new Error(`等待 CDP 事件 ${method} 超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      this.on(method, onEv);
+    });
   }
 
   async connect(wsUrl, timeoutMs = 8000) {
@@ -228,6 +255,17 @@ class CdpSession {
             } else {
               entry.resolve(msg.result);
             }
+          } else if (msg.id === undefined && msg.method) {
+            const listeners = this.eventListeners.get(msg.method);
+            if (listeners) {
+              for (const fn of Array.from(listeners)) {
+                try {
+                  fn(msg.params);
+                } catch {
+                  // ignore listener errors
+                }
+              }
+            }
           }
         } catch {
           // ignore malformed event
@@ -239,6 +277,7 @@ class CdpSession {
           entry.reject(new Error('CDP 连接已关闭'));
         }
         this.pending.clear();
+        this.eventListeners.clear();
       });
     });
   }
@@ -667,7 +706,9 @@ export function buildPromptWithContext({
   contextFiles = [],
   attachFiles = [],
   gitDiff = null,
-  maxContextChars = 80000,
+  maxContextChars,
+  contextMode = 'auto',
+  fileThresholdChars = 12000,
   taskType = '',
   returnMode = 'full',
 } = {}) {
@@ -681,7 +722,9 @@ export function buildPromptWithContext({
         '\n\n[输出格式约定：请在前 300 字内先给出核心结论与关键要点清单，然后再展开详细说明。]';
     }
   }
-  const totalBudget = Math.min(Math.max(Number(maxContextChars || 80000), 2000), 200000);
+  const normalizedMode = ['auto', 'file', 'inline'].includes(contextMode) ? contextMode : 'auto';
+  const defaultBudget = normalizedMode === 'inline' ? 80000 : 1500000;
+  const totalBudget = Math.min(Math.max(Number(maxContextChars || defaultBudget), 2000), 2000000);
   const budgetState = {
     remaining: Math.max(1000, totalBudget - basePrompt.length),
     truncated: false,
@@ -790,8 +833,9 @@ export function buildPromptWithContext({
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
     });
+    const defaultDiffCap = normalizedMode === 'inline' ? 60000 : 1200000;
     const diffLimit = Math.min(
-      Math.max(Number(gitDiff.maxChars || 60000), 1000),
+      Math.max(Number(gitDiff.maxChars || defaultDiffCap), 1000),
       budgetState.remaining,
     );
     let trimmedDiff = String(rawDiff || '').trim();
@@ -813,17 +857,43 @@ export function buildPromptWithContext({
     }
   }
 
-  const fullPrompt =
-    sections.length > 0
-      ? `${basePrompt}\n\n---\n\n以下是本地代码上下文：\n\n${sections.join('\n\n')}`
-      : basePrompt;
+  const sectionsJoined = sections.join('\n\n');
+  const hasContext = sections.length > 0;
+  const deliveryMode =
+    hasContext && (normalizedMode === 'file' || (normalizedMode === 'auto' && sectionsJoined.length > fileThresholdChars))
+      ? 'file'
+      : 'inline';
+
+  let contextBundleMarkdown = null;
+  let inlinePrompt = basePrompt;
+  let fullPrompt = basePrompt;
+
+  if (hasContext) {
+    const inlineCap = Number(maxContextChars || 80000);
+    const inlineBody =
+      sectionsJoined.length > inlineCap
+        ? `${sectionsJoined.slice(0, Math.max(1000, inlineCap - 80))}\n...[内联正文已截断，原始长度 ${sectionsJoined.length} 字符]...`
+        : sectionsJoined;
+    inlinePrompt = `${basePrompt}\n\n---\n\n以下是本地代码上下文：\n\n${inlineBody}`;
+  }
+
+  if (deliveryMode === 'file') {
+    contextBundleMarkdown = `# Gemini Web 上下文附件\n\n${sectionsJoined}\n`;
+    fullPrompt = `${basePrompt}\n\n[说明：完整本地代码与 Git Diff 上下文（共 ${sectionsJoined.length} 字符）已通过 Markdown 附件上传，请完整阅读附件中的所有内容后再作答。]`;
+  } else {
+    fullPrompt = inlinePrompt;
+  }
 
   return {
     fullPrompt,
+    inlinePrompt,
+    contextBundleMarkdown,
     contextMeta: {
+      deliveryMode,
       filesAttached,
       gitDiffChars,
       gitStatSummary,
+      contextBundleChars: contextBundleMarkdown ? contextBundleMarkdown.length : 0,
       totalPromptChars: fullPrompt.length,
       truncated: budgetState.truncated,
       warnings: budgetState.warnings,
@@ -1036,13 +1106,22 @@ function saveMarkdownNote(
     `- **使用模型**：\`${model || 'unknown'}\``,
     `- **存储模式**：\`${cfg.knowledgeBase?.enabled ? 'knowledgeBase' : 'localNotesDir'}\``,
   ];
-  if (contextMeta && (contextMeta.filesAttached?.length > 0 || contextMeta.gitDiffChars > 0)) {
+  if (
+    contextMeta &&
+    (contextMeta.filesAttached?.length > 0 || contextMeta.gitDiffChars > 0 || contextMeta.uploadedFiles?.length > 0)
+  ) {
     lines.push('- **附带上下文**：');
+    if (contextMeta.deliveryMode) {
+      lines.push(`  - 投递方式：\`${contextMeta.deliveryMode}\``);
+    }
     for (const f of contextMeta.filesAttached || []) {
       lines.push(`  - 文件：\`${f}\``);
     }
+    for (const uf of contextMeta.uploadedFiles || []) {
+      lines.push(`  - 附件上传：\`${uf}\``);
+    }
     if (contextMeta.gitDiffChars > 0) {
-      lines.push(`  - Git Diff：已注入 ${contextMeta.gitDiffChars} 字符（总发送 ${contextMeta.totalPromptChars} 字符）`);
+      lines.push(`  - Git Diff：已注入 ${contextMeta.gitDiffChars} 字符`);
     }
   }
   if (mediaFiles.length > 0) {
@@ -1298,6 +1377,139 @@ export async function getGeminiWebStatus() {
   }
 }
 
+async function uploadFilesToGemini(cdp, filePaths) {
+  const absPaths = [];
+  for (const fp of filePaths) {
+    const abs = resolve(String(fp || '').trim());
+    if (!existsSync(abs) || !statSync(abs).isFile()) {
+      throw new Error(`上传文件不存在或不可读: ${fp}`);
+    }
+    absPaths.push(abs);
+  }
+  if (absPaths.length === 0) return [];
+
+  await cdp.send('DOM.enable');
+  await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
+
+  try {
+    const chooserPromise = cdp.waitForEvent('Page.fileChooserOpened', 9000);
+
+    const plusClicked = await cdp.evalJs(
+      `(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+        };
+        if (Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"]')).some(isVisible)) {
+          return true;
+        }
+        const btn = Array.from(document.querySelectorAll('button')).find((b) => {
+          if (!isVisible(b)) return false;
+          const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+          if (aria.includes('upload') || aria.includes('上传') || aria.includes('add files') || aria.includes('添加文件')) {
+            return true;
+          }
+          return Boolean(b.querySelector('mat-icon[fonticon="add"], mat-icon[data-mat-icon-name="add"]'));
+        });
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`,
+      { awaitPromise: false },
+    );
+
+    if (!plusClicked) {
+      throw new Error('未找到 Gemini 上传 "+" 按钮');
+    }
+
+    await sleep(450);
+
+    const menuRect = await cdp.evalJs(
+      `(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 10 && r.height > 10 && getComputedStyle(el).visibility !== 'hidden';
+        };
+        const candidates = Array.from(
+          document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitem"], [role="menu"] [role="menuitem"], .cdk-overlay-pane button')
+        ).filter(isVisible);
+        const hit = candidates.find((el) => {
+          const text = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+          return text.includes('upload file') || text.includes('上传文件') || text.includes('上传图片') || text.includes('documents, data, code');
+        });
+        if (!hit) return null;
+        const r = hit.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`,
+      { awaitPromise: false },
+    );
+
+    if (!menuRect) {
+      throw new Error('未找到 "Upload files" 上传菜单项');
+    }
+
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: menuRect.x,
+      y: menuRect.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: menuRect.x,
+      y: menuRect.y,
+      button: 'left',
+      clickCount: 1,
+    });
+
+    const chooserEvent = await chooserPromise;
+    if (!chooserEvent?.backendNodeId) {
+      throw new Error('未获取到文件选择框 backendNodeId');
+    }
+
+    await cdp.send('DOM.setFileInputFiles', {
+      backendNodeId: chooserEvent.backendNodeId,
+      files: absPaths,
+    });
+
+    // Wait for file chip(s) to finish attaching and any upload spinner to clear
+    await sleep(1600);
+    const uploadDeadline = Date.now() + 12000;
+    while (Date.now() < uploadDeadline) {
+      const chipState = await cdp.evalJs(
+        `(() => {
+          const inputArea = document.querySelector('.text-input-field, .input-area, rich-textarea')?.closest('div') || document.body;
+          const uploading = Boolean(inputArea.querySelector('mat-progress-bar, mat-progress-spinner, [role="progressbar"]'));
+          const chips = document.querySelectorAll('uploader-file-preview, .file-preview-chip');
+          return { uploading, chipCount: chips.length };
+        })()`,
+        { awaitPromise: false },
+      );
+      if (!chipState?.uploading && chipState?.chipCount >= absPaths.length) {
+        break;
+      }
+      await sleep(500);
+    }
+    await sleep(400);
+    return absPaths;
+  } finally {
+    try {
+      await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false });
+    } catch {
+      // ignore
+    }
+    try {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export async function askGeminiWeb(args = {}) {
   const prompt = String(args.prompt || '').trim();
   if (!prompt) {
@@ -1308,20 +1520,27 @@ export async function askGeminiWeb(args = {}) {
     ? args.returnMode
     : 'full';
 
-  const { fullPrompt, contextMeta } = buildPromptWithContext({
+  const { fullPrompt, inlinePrompt, contextBundleMarkdown, contextMeta } = buildPromptWithContext({
     prompt,
     contextFiles: args.contextFiles,
     attachFiles: args.attachFiles,
     gitDiff: args.gitDiff,
     maxContextChars: args.maxContextChars,
+    contextMode: args.contextMode,
     taskType: args.taskType,
     returnMode,
   });
+
+  const slug = slugifyTopic(args.title || prompt);
+  const directUploadFiles = Array.isArray(args.uploadFiles)
+    ? args.uploadFiles.map((p) => String(p || '').trim()).filter(Boolean)
+    : [];
 
   return await withLock(async () => {
     const cfg = loadConfig();
     await ensureChromeRunning(cfg, args.url);
     const cdp = await getOrOpenGeminiPage(cfg, { url: args.url, newChat: Boolean(args.newChat) });
+    let tempBundlePath = null;
 
     try {
       let state = await inspectGeminiState(cdp);
@@ -1352,6 +1571,34 @@ export async function askGeminiWeb(args = {}) {
         cdp,
         args.model || cfg.chrome?.defaultModel || 'Neon High',
       );
+
+      let promptToSend = fullPrompt;
+      const filesToUpload = [...directUploadFiles];
+      if (contextBundleMarkdown) {
+        tempBundlePath = join(tmpdir(), `gemini-context-${slug}-${Date.now()}.md`);
+        writeFileSync(tempBundlePath, contextBundleMarkdown, 'utf8');
+        filesToUpload.push(tempBundlePath);
+      }
+
+      const uploadedNames = [];
+      if (filesToUpload.length > 0) {
+        try {
+          const uploaded = await uploadFilesToGemini(cdp, filesToUpload);
+          for (const u of uploaded) {
+            uploadedNames.push(u === tempBundlePath ? 'context-bundle.md' : u);
+          }
+        } catch (uploadErr) {
+          process.stderr.write(`[gemini-web-studio] Attachment upload failed, falling back to inline: ${uploadErr.message}\n`);
+          contextMeta.warnings.push(`附件上传失败，已降级为内联上下文: ${uploadErr.message}`);
+          contextMeta.deliveryMode = 'inline-fallback';
+          if (contextBundleMarkdown) {
+            promptToSend = inlinePrompt;
+          }
+        }
+      }
+      if (uploadedNames.length > 0) {
+        contextMeta.uploadedFiles = uploadedNames;
+      }
 
       const beforeState = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
       const prevCount = Number(beforeState?.count || 0);
@@ -1389,9 +1636,9 @@ export async function askGeminiWeb(args = {}) {
       }
 
       const CHUNK_SIZE = 4000;
-      for (let offset = 0; offset < fullPrompt.length; offset += CHUNK_SIZE) {
-        await cdp.send('Input.insertText', { text: fullPrompt.slice(offset, offset + CHUNK_SIZE) });
-        if (offset + CHUNK_SIZE < fullPrompt.length) {
+      for (let offset = 0; offset < promptToSend.length; offset += CHUNK_SIZE) {
+        await cdp.send('Input.insertText', { text: promptToSend.slice(offset, offset + CHUNK_SIZE) });
+        if (offset + CHUNK_SIZE < promptToSend.length) {
           await sleep(25);
         }
       }
@@ -1424,6 +1671,7 @@ export async function askGeminiWeb(args = {}) {
       let latestText = '';
       let stableTicks = 0;
       let sawNewTurn = false;
+      let continueClicks = 0;
 
       while (Date.now() < deadline) {
         await sleep(1200);
@@ -1436,7 +1684,34 @@ export async function askGeminiWeb(args = {}) {
         const textNow = String(cur?.text || '').trim();
         if (!cur?.isGenerating && textNow && textNow === latestText) {
           stableTicks += 1;
-          if (stableTicks >= 2) break;
+          if (stableTicks >= 2) {
+            if (args.autoContinue !== false && continueClicks < 2) {
+              const continued = await cdp.evalJs(
+                `(() => {
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                  };
+                  const btn = Array.from(document.querySelectorAll('button')).find((b) => {
+                    if (!isVisible(b)) return false;
+                    const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
+                    return t.includes('continue generating') || t.includes('继续生成');
+                  });
+                  if (btn) { btn.click(); return true; }
+                  return false;
+                })()`,
+                { awaitPromise: false },
+              );
+              if (continued) {
+                continueClicks += 1;
+                stableTicks = 0;
+                await sleep(1000);
+                continue;
+              }
+            }
+            break;
+          }
         } else {
           stableTicks = 0;
           latestText = textNow;
@@ -1448,7 +1723,6 @@ export async function askGeminiWeb(args = {}) {
       }
 
       const finalHref = await cdp.evalJs('location.href', { awaitPromise: false });
-      const slug = slugifyTopic(args.title || prompt);
 
       let mediaFiles = [];
       if (args.downloadMedia || args.taskType === 'media') {
@@ -1482,6 +1756,13 @@ export async function askGeminiWeb(args = {}) {
         contextMeta,
       });
     } finally {
+      if (tempBundlePath && existsSync(tempBundlePath)) {
+        try {
+          unlinkSync(tempBundlePath);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       cdp.close();
     }
   });
