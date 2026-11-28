@@ -51,7 +51,7 @@ const TOOLS = [
   {
     name: 'gemini_web_ask',
     description:
-      '通过本地 Chrome CDP 单次调用 Gemini 网页版（自动切至 Neon High、本地静默等待生成、提取干净 Markdown 并按 storage.config.json 自动留存笔记与素材）。支持通过 contextFiles / gitDiff 让 MCP 进程在本地直接读取文件或 diff 并拼入请求（默认 >12KB 自动打包为 .md 附件原生上传，最高 ~150 万字符彻底避免截断），也支持 uploadFiles 直传本地文件及 returnMode ("summary" / "path_only") 节省 Antigravity 额度。',
+      '用户要求使用 Gemini 网页版时发送任务，默认使用 Neon High，并按 storage.config.json 归档结果。contextFiles、attachFiles、gitDiff 和 uploadFiles 会把本地内容发送给 Gemini，仅传入用户已授权发送的内容。returnMode 可选择全文、摘要或归档路径。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],

@@ -1,11 +1,11 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.3.1-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.3.2-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
 
-专为 **Google Antigravity 2.0** 打造的零依赖本地 Chrome MCP 插件：将可见、停靠右半屏的独立 Chrome 窗口（`gemini.google.com`）与 Antigravity 结合，**默认自动切换至 `Neon High`**，在 **1 次 MCP 工具调用**内完成问答、调研、架构设计、代码审计、生图/生视频与成品终审，并自动将 Markdown 笔记与多媒体素材留存到本地。
+适用于 **Codex** 和 **Google Antigravity 2.0** 的本地 Chrome MCP 插件。按需打开独立的 Gemini 网页版，默认选择 `Neon High`，可将回复和素材归档到本地。
 
 ---
 
@@ -42,7 +42,22 @@
 - **Node.js `>= 22.0`**（需内置全局 `WebSocket` 与 `fetch`）
 - 本机已安装 **Google Chrome**（支持 Windows / macOS / Linux 自动探测，也可在配置中手动指定）
 
-### 安装命令
+### Codex
+
+在 Codex 中打开并信任本仓库，开启新会话。仓库内的 [项目配置](.codex/config.toml) 会启用本地插件。输入 `$gemini-web-studio:gemini-web 检查 Gemini 登录状态` 查看连接状态，或把后半句换成「打开 Gemini」打开专用 Chrome。首次使用时在该窗口手动登录。
+
+如需在其他项目中也能调用，可从本仓库目录显式安装到用户级：
+
+```sh
+codex plugin marketplace add .
+codex plugin add gemini-web-studio@gemini-web-studio-local
+```
+
+用户级安装后，可在 Codex 的插件设置中启用或停用。默认使用技能按需调用。如需在某个项目或所有项目中使用自动协作规则，可把 [协作模板](examples/AGENTS.auto.md) 的内容追加到项目的 `AGENTS.md` 或用户级 `~/.codex/AGENTS.md`。移除这段规则即可恢复按需调用。
+
+Codex 的专用 Chrome 配置保存在 `~/.gemini-web-studio/codex/chrome-profile/`，默认使用本机端口 `9334`。如需改动窗口、模型或归档设置，将 `storage.config.example.json` 复制到 `~/.gemini-web-studio/codex/storage.config.json`，并将模板中的 `chrome.debugPort` 改成 `9334` 或另一个闲置端口。
+
+### Antigravity 安装命令
 
 ```bash
 # Windows PowerShell
@@ -52,13 +67,13 @@ git clone https://github.com/YYU666/gemini-web-studio.git "$env:USERPROFILE\.gem
 git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugins/gemini-web-studio
 ```
 
-> 插件默认采用**按需触发模式**（已自带 `plugin.json`、`mcp_config.json` 与 `skills/gemini-web/SKILL.md`，可通过 `/gemini-web` 或明确要求时调用，不会在所有对话中默认自动接管）。安装后在 Antigravity 的 **Customizations** 页面确认 `Gemini Web Studio` 已开启并刷新加载 MCP 即可。
+> 通过 `/gemini-web` 按需调用。安装后在 Antigravity 的 **Customizations** 页面启用 `Gemini Web Studio` 并刷新 MCP。
 >
 > 如需开启**全局自动协作规则**（在所有新会话自动启用协作路由），可将模板复制为 `rules/AGENTS.md`：
 > - Windows (PowerShell)：`New-Item -ItemType Directory -Force rules | Out-Null; Copy-Item examples/AGENTS.auto.md rules/AGENTS.md`
 > - macOS / Linux：`mkdir -p rules && cp examples/AGENTS.auto.md rules/AGENTS.md`
 
-### 首次登录（仅需一次）
+### Antigravity 首次登录
 1. 在对话中发送：**“打开 Chrome 登录测试一下”**（触发 `gemini_web_open`）。
 2. 插件会在屏幕右半侧拉起独立 Chrome 窗口（数据保存在插件目录 `chrome-profile/`，不会影响你的日常 Chrome）。
 3. 在弹出的 Chrome 窗口中**手动登录一次** Google 账号与二次验证。之后登录态会持久保存，后续调用自动复用。
@@ -94,7 +109,7 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 
 ## 自定义配置与知识库绑定
 
-插件默认零配置即可工作（笔记存 `~/GeminiWebAssets/notes/`，图片/视频存 `~/GeminiWebAssets/media/`）。如需自定义窗口位置、Chrome 路径或绑定本地知识库（如 Obsidian / 本地 Markdown 仓库），可复制模板创建个人配置（该文件已被 `.gitignore` 忽略）：
+插件默认将笔记保存到 `~/GeminiWebAssets/notes/`，图片和视频保存到 `~/GeminiWebAssets/media/`。Codex 的配置路径见上方。Antigravity 可在其插件目录复制模板：
 
 ```bash
 cp storage.config.example.json storage.config.json

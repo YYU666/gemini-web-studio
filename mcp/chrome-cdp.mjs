@@ -5,15 +5,17 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const CONFIG_PATH = join(PLUGIN_ROOT, 'storage.config.json');
+const isCodex = process.env.GEMINI_WEB_STUDIO_HOST === 'codex';
+const dataDir = isCodex ? join(homedir(), '.gemini-web-studio', 'codex') : PLUGIN_ROOT;
+const CONFIG_PATH = join(dataDir, 'storage.config.json');
 
 const DEFAULT_CONFIG = {
   localNotesDir: join(homedir(), 'GeminiWebAssets', 'notes'),
   mediaArchiveDir: join(homedir(), 'GeminiWebAssets', 'media'),
   chrome: {
     executablePath: '',
-    profileDir: join(PLUGIN_ROOT, 'chrome-profile'),
-    debugPort: 9333,
+    profileDir: join(dataDir, 'chrome-profile'),
+    debugPort: isCodex ? 9334 : 9333,
     url: 'https://gemini.google.com/app',
     defaultModel: 'Neon High',
     window: { x: 1280, y: 0, width: 1280, height: 1392 },
@@ -142,7 +144,7 @@ async function isChromeDebugReady(port) {
 }
 
 async function ensureChromeRunning(cfg, targetUrl) {
-  const port = Number(cfg.chrome?.debugPort || 9333);
+  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
   if (await isChromeDebugReady(port)) {
     return { launched: false, port };
   }
@@ -378,7 +380,7 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
 }
 
 async function getOrOpenGeminiPage(cfg, { url, newChat = false, navigateIfNotGemini = true } = {}) {
-  const port = Number(cfg.chrome?.debugPort || 9333);
+  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
   const targetUrl = url || cfg.chrome?.url || 'https://gemini.google.com/app';
   const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 3000);
   const pages = (Array.isArray(targets) ? targets : []).filter(
@@ -1351,7 +1353,7 @@ export async function openGeminiWeb(args = {}) {
 
 export async function getGeminiWebStatus() {
   const cfg = loadConfig();
-  const port = Number(cfg.chrome?.debugPort || 9333);
+  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
   const running = await isChromeDebugReady(port);
   const base = {
     chromeRunning: running,
@@ -1770,7 +1772,7 @@ export async function askGeminiWeb(args = {}) {
 
 export async function closeGeminiChrome() {
   const cfg = loadConfig();
-  const port = Number(cfg.chrome?.debugPort || 9333);
+  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
   if (!(await isChromeDebugReady(port))) {
     return { ok: true, closed: false, message: '专用 Chrome 当前未运行' };
   }

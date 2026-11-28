@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -127,9 +128,15 @@ test('formatReturnPayload supports structured summary, compact gitStatSummary, a
 });
 
 test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () => {
-  const serverPath = join(REPO_ROOT, 'mcp', 'server.mjs');
+  const { mcpServers } = JSON.parse(readFileSync(join(REPO_ROOT, '.mcp.json'), 'utf8'));
+  const server = mcpServers['gemini-web-studio'];
   await new Promise((resolveDone, rejectDone) => {
-    const child = spawn(process.execPath, [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(server.command, server.args, {
+      cwd: resolve(REPO_ROOT, server.cwd),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...server.env },
+    });
+    child.on('error', rejectDone);
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => {
@@ -165,7 +172,7 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.3.1');
+        assert.equal(lines[0].result.serverInfo.version, '1.3.2');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',
@@ -183,7 +190,8 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
             askProps.autoContinue,
         );
         const statusObj = JSON.parse(lines[2].result.content[0].text);
-        assert.equal(statusObj.debugPort, 9333);
+        assert.equal(statusObj.debugPort, 9334);
+        assert.equal(statusObj.notesDir, join(homedir(), 'GeminiWebAssets', 'notes'));
         resolveDone();
       } catch (e) {
         rejectDone(e);

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "gemini-web-studio": {
+      "command": "node",
+      "args": ["./mcp/server.mjs"],
+      "cwd": ".",
+      "env": {
+        "GEMINI_WEB_STUDIO_HOST": "codex"
+      },
+      "tool_timeout_sec": 660
+    }
+  }
+}
