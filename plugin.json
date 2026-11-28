@@ -1,0 +1,21 @@
+{
+  "name": "gemini-web-studio",
+  "displayName": "Gemini Web Studio",
+  "version": "1.2.0",
+  "description": "Zero-dependency local Chrome MCP plugin for Google Antigravity 2.0: drive Gemini Web (Neon High) via a visible right-docked browser window with local file/git diff injection, compact return modes, media download, and Markdown archival.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "YYU666",
+    "url": "https://github.com/YYU666"
+  },
+  "homepage": "https://github.com/YYU666/gemini-web-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YYU666/gemini-web-studio"
+  },
+  "suggestedPrompts": [
+    "/gemini-web 打开 Chrome 并检查 Gemini 登录与 Neon High 模型状态",
+    "/gemini-web 帮我调研并设计这个方案，再由 Antigravity 本地落地",
+    "/gemini-web 用 Neon High 审查当前仓库的 git diff"
+  ]
+}

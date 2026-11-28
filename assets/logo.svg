@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="gStar" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="gDoc" x1="58" y1="54" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+  </defs>
+  <!-- Document archive card (~10% margin) -->
+  <rect x="60" y="56" width="52" height="56" rx="10" fill="url(#gDoc)" stroke="#E0E7FF" stroke-width="3"/>
+  <path d="M72 74H100M72 86H100M72 98H89" stroke="#F8FAFC" stroke-width="4" stroke-linecap="round"/>
+  <!-- Stylized Gemini four-point star -->
+  <path d="M54 16C57.5 38 69 49.5 91 53C69 56.5 57.5 68 54 90C50.5 68 39 56.5 17 53C39 49.5 50.5 38 54 16Z" fill="url(#gStar)" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/>
+  <!-- Accent spark -->
+  <circle cx="98" cy="28" r="6" fill="#38BDF8"/>
+</svg>

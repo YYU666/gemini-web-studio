@@ -1,0 +1,24 @@
+{
+  "localNotesDir": "",
+  "mediaArchiveDir": "",
+  "chrome": {
+    "executablePath": "",
+    "profileDir": "",
+    "debugPort": 9333,
+    "url": "https://gemini.google.com/app",
+    "defaultModel": "Neon High",
+    "window": {
+      "x": 1280,
+      "y": 0,
+      "width": 1280,
+      "height": 1392
+    }
+  },
+  "knowledgeBase": {
+    "enabled": false,
+    "type": "markdown",
+    "root": "",
+    "notesSubdir": "docs/knowledge/gemini-web",
+    "importScript": ""
+  }
+}
