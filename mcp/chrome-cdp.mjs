@@ -668,8 +668,19 @@ export function buildPromptWithContext({
   attachFiles = [],
   gitDiff = null,
   maxContextChars = 80000,
+  taskType = '',
+  returnMode = 'full',
 } = {}) {
-  const basePrompt = String(prompt || '').trim();
+  let basePrompt = String(prompt || '').trim();
+  if (!basePrompt.includes('[输出格式约定')) {
+    if (taskType === 'review') {
+      basePrompt +=
+        '\n\n[输出格式约定：请在前 300 字内先给出【最终结论（可合并 / 需修复 / 阻断）】与【P0/P1 阻断与必改清单】，然后再展开详细分析。]';
+    } else if (returnMode === 'summary') {
+      basePrompt +=
+        '\n\n[输出格式约定：请在前 300 字内先给出核心结论与关键要点清单，然后再展开详细说明。]';
+    }
+  }
   const totalBudget = Math.min(Math.max(Number(maxContextChars || 80000), 2000), 200000);
   const budgetState = {
     remaining: Math.max(1000, totalBudget - basePrompt.length),
@@ -820,6 +831,94 @@ export function buildPromptWithContext({
   };
 }
 
+function toOneLineGitStat(statOut) {
+  const lines = String(statOut || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.length > 0 ? lines[lines.length - 1] : '';
+}
+
+function compactContextMeta(meta, mode) {
+  if (!meta || typeof meta !== 'object') return meta;
+  if (mode !== 'summary' && mode !== 'path_only') return meta;
+  return {
+    ...meta,
+    gitStatSummary: toOneLineGitStat(meta.gitStatSummary),
+  };
+}
+
+function buildStructuredSummary(fullText, cap, savedNotePath) {
+  const lines = fullText.split(/\r?\n/);
+  const headings = lines
+    .map((l) => l.trim())
+    .filter((l) => /^#{1,4}\s+/.test(l))
+    .slice(0, 15);
+
+  if (fullText.length <= cap) {
+    return { responseText: fullText, headings, truncated: false };
+  }
+
+  // 1. Lead conclusion section: up to the 2nd heading or ~55% of budget (respecting line boundaries)
+  const leadCap = Math.max(160, Math.min(480, Math.floor(cap * 0.55)));
+  const leadLines = [];
+  let leadChars = 0;
+  let headingSeen = 0;
+  let bodyLineIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (/^#{1,4}\s+/.test(trimmed)) {
+      headingSeen += 1;
+      if (headingSeen >= 2 && leadChars >= 80) break;
+    }
+    const nextLen = leadChars + lines[i].length + 1;
+    if (nextLen > leadCap && leadLines.length > 0) break;
+    leadLines.push(lines[i]);
+    leadChars = nextLen;
+    bodyLineIdx = i + 1;
+  }
+  const leadText = (leadLines.join('\n').trim() || fullText.slice(0, leadCap)).trim();
+
+  // 2. Scan remaining lines for blocker / must-fix / verdict keywords
+  const priorityRe = /(P0|P1|阻断|必改|严重|高危|漏洞|缺陷|需修复|可合并|建议修改|BLOCKER|CRITICAL|MUST FIX)/i;
+  const highlights = [];
+  const seen = new Set();
+  for (let i = bodyLineIdx; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t || /^#{1,6}\s+/.test(t) || /^[-*_]{3,}$/.test(t)) continue;
+    if (!priorityRe.test(t)) continue;
+    const clipped = t.length > 160 ? `${t.slice(0, 157)}...` : t;
+    if (seen.has(clipped)) continue;
+    seen.add(clipped);
+    highlights.push(clipped.startsWith('-') || /^\d+\./.test(clipped) ? clipped : `- ${clipped}`);
+    if (highlights.length >= 8) break;
+  }
+
+  let composed = leadText;
+  let remaining = cap - composed.length;
+  if (highlights.length > 0 && remaining > 60) {
+    const header = '\n\n### 关键阻断 / 要点摘录\n';
+    if (remaining > header.length + 30) {
+      let block = header;
+      remaining -= header.length;
+      for (const item of highlights) {
+        if (item.length + 1 > remaining) break;
+        block += `${item}\n`;
+        remaining -= item.length + 1;
+      }
+      if (block.trim() !== header.trim()) {
+        composed += block.trimEnd();
+      }
+    }
+  }
+
+  return {
+    responseText: `${composed}\n\n...[摘要模式已截断，完整正文（${fullText.length} 字符）已保存至 ${savedNotePath}]...`,
+    headings,
+    truncated: true,
+  };
+}
+
 export function formatReturnPayload({
   returnMode = 'full',
   maxReturnChars,
@@ -834,6 +933,7 @@ export function formatReturnPayload({
   const mode = ['full', 'summary', 'path_only'].includes(returnMode) ? returnMode : 'full';
   const fullText = String(responseText || '');
   const singleLinePreview = fullText.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const effectiveMeta = compactContextMeta(contextMeta, mode);
 
   if (mode === 'path_only') {
     return {
@@ -845,7 +945,7 @@ export function formatReturnPayload({
       requestedModel,
       savedNotePath,
       mediaFiles,
-      contextMeta,
+      contextMeta: effectiveMeta,
       responseLength: fullText.length,
       truncated: fullText.length > 0,
       preview: singleLinePreview,
@@ -855,15 +955,7 @@ export function formatReturnPayload({
 
   if (mode === 'summary') {
     const cap = Math.min(Math.max(Number(maxReturnChars || 900), 120), 6000);
-    const headings = fullText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^#{1,4}\s+/.test(l))
-      .slice(0, 12);
-    const isShortened = fullText.length > cap;
-    const summaryText = isShortened
-      ? `${fullText.slice(0, cap)}\n\n...[摘要模式已截断，完整正文（${fullText.length} 字符）已保存至 ${savedNotePath}]...`
-      : fullText;
+    const structured = buildStructuredSummary(fullText, cap, savedNotePath);
     return {
       ok: true,
       status: 'COMPLETED',
@@ -873,11 +965,11 @@ export function formatReturnPayload({
       requestedModel,
       savedNotePath,
       mediaFiles,
-      contextMeta,
-      headings,
+      contextMeta: effectiveMeta,
+      headings: structured.headings,
       responseLength: fullText.length,
-      truncated: isShortened,
-      responseText: summaryText,
+      truncated: structured.truncated,
+      responseText: structured.responseText,
     };
   }
 
@@ -893,7 +985,7 @@ export function formatReturnPayload({
     requestedModel,
     savedNotePath,
     mediaFiles,
-    contextMeta,
+    contextMeta: effectiveMeta,
     responseLength: fullText.length,
     truncated: isTruncated,
     responseText: isTruncated
@@ -1222,6 +1314,8 @@ export async function askGeminiWeb(args = {}) {
     attachFiles: args.attachFiles,
     gitDiff: args.gitDiff,
     maxContextChars: args.maxContextChars,
+    taskType: args.taskType,
+    returnMode,
   });
 
   return await withLock(async () => {

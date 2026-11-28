@@ -1,6 +1,6 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.2.0-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.2.1-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)

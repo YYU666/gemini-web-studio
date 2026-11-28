@@ -24,9 +24,12 @@ test('buildPromptWithContext attaches local files, respects budget, and rejects 
     prompt: '请帮我审查此配置',
     contextFiles: [join(REPO_ROOT, 'plugin.json'), join(REPO_ROOT, 'missing-file-xyz.txt')],
     maxContextChars: 8000,
+    taskType: 'review',
+    returnMode: 'summary',
   });
   assert.equal(built.contextMeta.filesAttached.length, 1);
   assert.match(built.fullPrompt, /"name": "gemini-web-studio"/);
+  assert.match(built.fullPrompt, /\[输出格式约定：请在前 300 字内先给出【最终结论/);
   assert.ok(built.contextMeta.warnings.some((w) => w.includes('文件不存在')));
 
   assert.throws(
@@ -48,8 +51,14 @@ test('buildPromptWithContext attaches local files, respects budget, and rejects 
   );
 });
 
-test('formatReturnPayload supports path_only, summary, and full return modes', () => {
-  const longMd = '# 标题一\n\n## 第二节\n\n' + 'X'.repeat(1200);
+test('formatReturnPayload supports structured summary, compact gitStatSummary, and path_only', () => {
+  const longMd =
+    '# 最终结论：需修复\n\n整体逻辑正确，但有 1 处 P0 阻断。\n\n## 详细分析\n\n' +
+    '普通说明文字。'.repeat(80) +
+    '\n\n## 发现的问题\n\n- P0 阻断：未校验空指针导致崩溃\n- P1 建议修改：增加超时保护\n';
+
+  const multiLineStat =
+    ' mcp/chrome-cdp.mjs | 120 +++++++++++-----\n plugin.json | 2 +-\n 2 files changed, 90 insertions(+), 32 deletions(-)';
 
   const pathOnly = formatReturnPayload({
     returnMode: 'path_only',
@@ -58,22 +67,28 @@ test('formatReturnPayload supports path_only, summary, and full return modes', (
     actualModel: 'Neon High',
     requestedModel: 'Neon High',
     responseText: longMd,
+    contextMeta: { filesAttached: [], gitDiffChars: 500, gitStatSummary: multiLineStat },
   });
   assert.equal(pathOnly.responseText, null);
   assert.equal(pathOnly.savedNotePath, '/tmp/note.md');
+  assert.equal(pathOnly.contextMeta.gitStatSummary, '2 files changed, 90 insertions(+), 32 deletions(-)');
   assert.ok(pathOnly.preview.length > 0 && pathOnly.preview.length <= 180);
 
   const summary = formatReturnPayload({
     returnMode: 'summary',
-    maxReturnChars: 150,
+    maxReturnChars: 420,
     savedNotePath: '/tmp/note.md',
     url: 'https://gemini.google.com/app',
     actualModel: 'Neon High',
     requestedModel: 'Neon High',
     responseText: longMd,
+    contextMeta: { filesAttached: [], gitDiffChars: 500, gitStatSummary: multiLineStat },
   });
   assert.equal(summary.truncated, true);
-  assert.deepEqual(summary.headings, ['# 标题一', '## 第二节']);
+  assert.deepEqual(summary.headings, ['# 最终结论：需修复', '## 详细分析', '## 发现的问题']);
+  assert.equal(summary.contextMeta.gitStatSummary, '2 files changed, 90 insertions(+), 32 deletions(-)');
+  assert.ok(summary.responseText.includes('最终结论：需修复'));
+  assert.ok(summary.responseText.includes('P0 阻断：未校验空指针'));
   assert.ok(summary.responseText.includes('摘要模式已截断'));
 
   const full = formatReturnPayload({
@@ -127,7 +142,7 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.2.0');
+        assert.equal(lines[0].result.serverInfo.version, '1.2.1');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',

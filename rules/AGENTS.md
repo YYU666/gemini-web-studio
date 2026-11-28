@@ -16,8 +16,9 @@
 3. **生图、生视频等多模态创作任务**：使用 `taskType: "media"`、`downloadMedia: true` 交由右侧 Chrome 中的 Gemini 生成并自动下载归档；
 4. **非琐碎任务的成品最终审核（Final Review）**：功能开发、页面制作、完整文档或作品在本地执行并验证通过后，使用 `taskType: "review"` 搭配 `gitDiff` / `contextFiles` 交由 `Neon High` 进行独立终审（除非用户明确要求跳过审核）。
 
-### 调用规范与安全守则
+### 调用规范与省额最佳实践
 - **默认主路径**：直接通过 `call_mcp_tool` 调用 `gemini-web-studio_gemini-web-studio`（`gemini_web_ask` / `gemini_web_open` / `gemini_web_status`），**单次调用、零截屏开销**，保持严格单线程低频调用；
+- **代码审计与终审省额硬规则**：代码审阅、仓库审计与成品终审默认使用 `gitDiff` / `contextFiles` 配合 `returnMode: "summary"`；仅需供外部或用户查阅的长文档使用 `returnMode: "path_only"`。当 `summary` 回执已明确结论为“可合并 / 无阻断 / 无 P0/P1 问题”且足以拍板时，**禁止再调用 `read_file` 将完整归档正文读回 Antigravity 上下文**。
 - **人工接管红线**：若返回 `AUTH_REQUIRED` 或 `VERIFICATION_REQUIRED`，立即暂停并提示用户在打开的 Chrome 窗口手动完成登录或人机验证，严禁自动填密或绕过验证；
 - **兜底路径**：仅当当前会话尚未加载 `gemini_web_*` MCP 工具或用户明确指定时，才退回内置 `browser` 子代理。
 
