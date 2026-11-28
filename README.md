@@ -1,6 +1,6 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.3.0-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.3.1-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
@@ -52,7 +52,11 @@ git clone https://github.com/YYU666/gemini-web-studio.git "$env:USERPROFILE\.gem
 git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugins/gemini-web-studio
 ```
 
-> 插件已自带 `plugin.json`、`mcp_config.json`、`skills/gemini-web/SKILL.md` 与默认全局启用的 `rules/AGENTS.md`。安装后在 Antigravity 的 **Customizations** 页面确认 `Gemini Web Studio` 已开启并刷新加载 MCP 即可。
+> 插件默认采用**按需触发模式**（已自带 `plugin.json`、`mcp_config.json` 与 `skills/gemini-web/SKILL.md`，可通过 `/gemini-web` 或明确要求时调用，不会在所有对话中默认自动接管）。安装后在 Antigravity 的 **Customizations** 页面确认 `Gemini Web Studio` 已开启并刷新加载 MCP 即可。
+>
+> 如需开启**全局自动协作规则**（在所有新会话自动启用协作路由），可将模板复制为 `rules/AGENTS.md`：
+> - Windows (PowerShell)：`New-Item -ItemType Directory -Force rules | Out-Null; Copy-Item examples/AGENTS.auto.md rules/AGENTS.md`
+> - macOS / Linux：`mkdir -p rules && cp examples/AGENTS.auto.md rules/AGENTS.md`
 
 ### 首次登录（仅需一次）
 1. 在对话中发送：**“打开 Chrome 登录测试一下”**（触发 `gemini_web_open`）。

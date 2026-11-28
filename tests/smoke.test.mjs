@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+test('global auto-routing rule is optional by default', () => {
+  const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  assert.equal(existsSync(join(pluginDir, 'rules', 'AGENTS.md')), false);
+  assert.equal(existsSync(join(pluginDir, 'examples', 'AGENTS.auto.md')), true);
+});
 import {
   buildPromptWithContext,
   formatReturnPayload,
@@ -158,7 +165,7 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.3.0');
+        assert.equal(lines[0].result.serverInfo.version, '1.3.1');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',

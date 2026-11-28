@@ -1,7 +1,7 @@
 {
   "name": "gemini-web-studio",
   "displayName": "Gemini Web Studio",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Zero-dependency local Chrome MCP plugin for Google Antigravity 2.0: drive Gemini Web (Neon High) via a visible right-docked browser window with local file/git diff injection, compact return modes, media download, and Markdown archival.",
   "logo": "assets/logo.svg",
   "author": {
