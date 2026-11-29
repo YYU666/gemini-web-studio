@@ -29,12 +29,13 @@ const TOOLS = [
   {
     name: 'gemini_web_open',
     description:
-      '打开或聚焦停靠在右半屏的独立 Chrome 窗口并加载 Gemini 网页版（自动检测登录状态，必要时暂停交由用户手动登录；已登录时默认切换至 Neon High）。',
+      '打开或聚焦专用 Chrome 中的 Gemini 网页版。newChat 在独立标签页打开新对话，chatUrl 打开指定对话。',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string', description: '可选自定义网址，默认使用 storage.config.json 中的 chrome.url' },
-        newChat: { type: 'boolean', description: '是否新建对话（导航回初始网址）' },
+        newChat: { type: 'boolean', description: '在独立标签页新开对话，保留现有对话' },
+        chatUrl: { type: 'string', description: '要打开的已有 Gemini 对话链接。与 newChat 二选一' },
         model: { type: 'string', description: '目标模型名，默认 Neon High' },
       },
     },
@@ -51,12 +52,12 @@ const TOOLS = [
   {
     name: 'gemini_web_ask',
     description:
-      '用户要求使用 Gemini 网页版时发送任务，默认使用 Neon High，并按 storage.config.json 归档结果。contextFiles、attachFiles、gitDiff 和 uploadFiles 会把本地内容发送给 Gemini，仅传入用户已授权发送的内容。returnMode 可选择全文、摘要或归档路径。',
+      '按需调用 Gemini 网页版。提示词写目标、范围和所需结果即可，已授权的本地文件或 diff 通过路径直传。代码审阅默认回传摘要，长篇成品可只回传归档路径。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
-        prompt: { type: 'string', description: '发送给 Gemini 网页版的简明指令或问题' },
+        prompt: { type: 'string', description: '写明目标、范围、关键约束和所需结果。文件正文或 diff 用对应参数传入。' },
         title: { type: 'string', description: '用于归档 Markdown 文件名与一级标题的简短主题名' },
         taskType: {
           type: 'string',
@@ -81,7 +82,7 @@ const TOOLS = [
         contextMode: {
           type: 'string',
           enum: ['auto', 'file', 'inline'],
-          description: '上下文投递方式：auto（默认，超过 12,000 字符自动打包为 .md 附件上传避免截断）、file（强制打包 .md 附件上传）、inline（内联文本）',
+          description: 'auto 默认。整条消息超过 12,000 字符时用 Markdown 附件。file 主动将附带材料放入附件。inline 超过上限会停止发送。',
         },
         gitDiff: {
           type: 'object',
@@ -107,7 +108,7 @@ const TOOLS = [
         returnMode: {
           type: 'string',
           enum: ['full', 'summary', 'path_only'],
-          description: '返回给调用方的内容模式：full（默认）、summary（仅返回标题骨架与摘要 + 归档路径）、path_only（强制落盘并仅返回路径与首行预览）',
+          description: '审阅默认 summary，其他任务默认 full。path_only 强制保存并只回传归档路径和短预览。',
         },
         maxReturnChars: {
           type: 'number',
@@ -118,7 +119,8 @@ const TOOLS = [
           description: '超长回复中途暂停时是否自动点击「继续生成」，默认 true',
         },
         model: { type: 'string', description: '覆盖默认模型，默认 Neon High' },
-        newChat: { type: 'boolean', description: '是否先开启新对话再发送' },
+        newChat: { type: 'boolean', description: '独立任务使用 true，在新标签页创建 Gemini 对话并发送' },
+        chatUrl: { type: 'string', description: '续聊时传入上次结果的 Gemini 对话 url。与 newChat 二选一' },
         saveNote: { type: 'boolean', description: '是否保存 Markdown 笔记，默认 true（path_only 模式下强制为 true）' },
         downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
         timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，默认 180）' },

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -122,11 +123,11 @@ function disableProfileTranslate(profileDir) {
   }
 }
 
-async function fetchJson(url, timeoutMs = 1500) {
+async function fetchJson(url, timeoutMs = 1500, method = 'GET') {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: ctrl.signal });
+    const res = await fetch(url, { method, signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -379,48 +380,90 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
   }
 }
 
-async function getOrOpenGeminiPage(cfg, { url, newChat = false, navigateIfNotGemini = true } = {}) {
-  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
-  const targetUrl = url || cfg.chrome?.url || 'https://gemini.google.com/app';
-  const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 3000);
-  const pages = (Array.isArray(targets) ? targets : []).filter(
-    (t) => t.type === 'page' && t.webSocketDebuggerUrl,
-  );
+const GEMINI_ORIGIN = 'https://gemini.google.com';
+const DEFAULT_GEMINI_URL = GEMINI_ORIGIN + '/app';
+const CHAT_PATH = /^((?:\/u\/\d+)?\/app)\/[a-z0-9_-]+\/?$/i;
 
-  let target =
-    pages.find((t) => /^https:\/\/gemini\.google\.com/i.test(t.url || '')) ||
-    pages.find((t) => /^https:\/\/accounts\.google\.com/i.test(t.url || '')) ||
-    pages[0];
-
-  if (!target) {
-    target = await fetchJson(
-      `http://127.0.0.1:${port}/json/new?${encodeURIComponent(targetUrl)}`,
-      5000,
-    );
+function parseUrl(value) {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
   }
+}
 
+function geminiChatUrl(value) {
+  const url = parseUrl(value);
+  return url?.origin === GEMINI_ORIGIN && CHAT_PATH.test(url.pathname)
+    ? url.origin + url.pathname.replace(/\/$/, '')
+    : null;
+}
+
+function chatOptions(cfg, args) {
+  const chatUrl = args.chatUrl === undefined ? null : geminiChatUrl(args.chatUrl);
+  if (args.chatUrl !== undefined && !chatUrl) {
+    throw new Error('chatUrl 必须是 Gemini 的已有对话链接');
+  }
+  if (args.newChat && chatUrl) {
+    throw new Error('newChat 和 chatUrl 只能选其一');
+  }
+  const url = args.url || cfg.chrome?.url || DEFAULT_GEMINI_URL;
+  const configured = parseUrl(url);
+  const welcomePath = configured?.origin === GEMINI_ORIGIN && CHAT_PATH.exec(configured.pathname)?.[1];
+  const targetUrl = chatUrl || (args.newChat && welcomePath ? GEMINI_ORIGIN + welcomePath : url);
+  return { targetUrl, chatUrl, newChat: Boolean(args.newChat) };
+}
+
+export function chooseGeminiTarget(targets, { targetUrl, chatUrl, newChat, launched, mustSelect, allowCreate = true }) {
+  const pages = (Array.isArray(targets) ? targets : []).filter(
+    (target) => target.type === 'page' && target.webSocketDebuggerUrl,
+  );
+  const gemini = pages.filter((target) => parseUrl(target.url)?.origin === GEMINI_ORIGIN);
+  const authentication = pages.find((target) => parseUrl(target.url)?.origin === 'https://accounts.google.com');
+
+  if (chatUrl || newChat) {
+    const existing = chatUrl
+      ? gemini.find((target) => geminiChatUrl(target.url) === chatUrl)
+      : launched && (gemini.find((target) => target.url === targetUrl) || authentication);
+    return existing ? { target: existing } : { create: targetUrl };
+  }
+  if (mustSelect && gemini.length > 1) {
+    return { status: 'CHAT_SELECTION_REQUIRED' };
+  }
+  const existing = gemini[0] || authentication || pages.find((target) => target.url === targetUrl);
+  if (existing) return { target: existing };
+  return allowCreate ? { create: targetUrl } : { status: 'NO_GEMINI_TAB' };
+}
+
+async function getOrOpenGeminiPage(cfg, options) {
+  const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
+  const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 3000);
+  const selection = chooseGeminiTarget(targets, options);
+  if (selection.status) return selection;
+  const target = selection.target || await fetchJson(
+    `http://127.0.0.1:${port}/json/new?${encodeURIComponent(selection.create)}`,
+    5000,
+    'PUT',
+  );
   if (!target?.webSocketDebuggerUrl) {
     throw new Error('无法获取 Chrome 页面调试地址');
   }
 
   const cdp = new CdpSession();
-  await cdp.connect(target.webSocketDebuggerUrl);
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
   try {
-    await cdp.send('Page.bringToFront');
-  } catch {
-    // non-fatal
+    await cdp.connect(target.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    if (options.focus !== false) {
+      await cdp.send('Page.bringToFront').catch(() => {});
+    }
+    const fresh = Boolean(selection.create || options.launched);
+    if (fresh) await waitForGeminiReady(cdp, 10000);
+    return { cdp, fresh };
+  } catch (err) {
+    cdp.close();
+    throw err;
   }
-
-  const currentUrl = await cdp.evalJs('location.href', { awaitPromise: false });
-  const isGeminiOrAuth = /^https:\/\/(gemini|accounts)\.google\.com/i.test(String(currentUrl || ''));
-  if (newChat || (navigateIfNotGemini && !isGeminiOrAuth)) {
-    await cdp.send('Page.navigate', { url: targetUrl });
-    await sleep(500);
-    await waitForGeminiReady(cdp, 10000);
-  }
-  return cdp;
 }
 
 async function inspectGeminiState(cdp) {
@@ -703,6 +746,8 @@ function appendBudgetedBlock(sections, label, bodyText, budgetState) {
   return true;
 }
 
+const INLINE_INPUT_LIMIT = 12000;
+
 export function buildPromptWithContext({
   prompt,
   contextFiles = [],
@@ -710,7 +755,7 @@ export function buildPromptWithContext({
   gitDiff = null,
   maxContextChars,
   contextMode = 'auto',
-  fileThresholdChars = 12000,
+  fileThresholdChars = INLINE_INPUT_LIMIT,
   taskType = '',
   returnMode = 'full',
 } = {}) {
@@ -718,17 +763,23 @@ export function buildPromptWithContext({
   if (!basePrompt.includes('[输出格式约定')) {
     if (taskType === 'review') {
       basePrompt +=
-        '\n\n[输出格式约定：请在前 300 字内先给出【最终结论（可合并 / 需修复 / 阻断）】与【P0/P1 阻断与必改清单】，然后再展开详细分析。]';
+        '\n\n[输出格式约定：请在前 300 字内先给出【最终结论（可合并 / 需修复 / 阻断）】与【P0/P1 阻断与必改清单】。' +
+        (returnMode === 'summary'
+          ? '每项给出位置、影响和修复方向。没有阻断项时直接说明，仅在任务需要时展开。]'
+          : '随后给出有证据支持的详细分析。]');
     } else if (returnMode === 'summary') {
       basePrompt +=
-        '\n\n[输出格式约定：请在前 300 字内先给出核心结论与关键要点清单，然后再展开详细说明。]';
+        '\n\n[输出格式约定：结论先行，简述关键要点和证据。根据任务需要展开。]';
     }
   }
   const normalizedMode = ['auto', 'file', 'inline'].includes(contextMode) ? contextMode : 'auto';
   const defaultBudget = normalizedMode === 'inline' ? 80000 : 1500000;
   const totalBudget = Math.min(Math.max(Number(maxContextChars || defaultBudget), 2000), 2000000);
+  if (basePrompt.length > totalBudget) {
+    throw new Error('提示词超出 maxContextChars，请缩小任务范围或把材料放到本地文件。');
+  }
   const budgetState = {
-    remaining: Math.max(1000, totalBudget - basePrompt.length),
+    remaining: totalBudget - basePrompt.length,
     truncated: false,
     warnings: [],
   };
@@ -861,29 +912,25 @@ export function buildPromptWithContext({
 
   const sectionsJoined = sections.join('\n\n');
   const hasContext = sections.length > 0;
+  const inlinePrompt = hasContext ? `${basePrompt}\n\n---\n\n以下是本地上下文：\n\n${sectionsJoined}` : basePrompt;
+  if (normalizedMode === 'inline' && inlinePrompt.length > INLINE_INPUT_LIMIT) {
+    throw new Error('完整内联消息超过 12,000 字符，请使用 auto 或 file，或缩小上下文范围。');
+  }
   const deliveryMode =
-    hasContext && (normalizedMode === 'file' || (normalizedMode === 'auto' && sectionsJoined.length > fileThresholdChars))
+    normalizedMode !== 'inline' &&
+    ((normalizedMode === 'file' && hasContext) || inlinePrompt.length > Math.min(fileThresholdChars, INLINE_INPUT_LIMIT))
       ? 'file'
       : 'inline';
 
   let contextBundleMarkdown = null;
-  let inlinePrompt = basePrompt;
-  let fullPrompt = basePrompt;
-
-  if (hasContext) {
-    const inlineCap = Number(maxContextChars || 80000);
-    const inlineBody =
-      sectionsJoined.length > inlineCap
-        ? `${sectionsJoined.slice(0, Math.max(1000, inlineCap - 80))}\n...[内联正文已截断，原始长度 ${sectionsJoined.length} 字符]...`
-        : sectionsJoined;
-    inlinePrompt = `${basePrompt}\n\n---\n\n以下是本地代码上下文：\n\n${inlineBody}`;
-  }
+  let fullPrompt = inlinePrompt;
 
   if (deliveryMode === 'file') {
-    contextBundleMarkdown = `# Gemini Web 上下文附件\n\n${sectionsJoined}\n`;
-    fullPrompt = `${basePrompt}\n\n[说明：完整本地代码与 Git Diff 上下文（共 ${sectionsJoined.length} 字符）已通过 Markdown 附件上传，请完整阅读附件中的所有内容后再作答。]`;
-  } else {
-    fullPrompt = inlinePrompt;
+    const promptWithHint = `${basePrompt}\n\n[相关材料已通过 Markdown 附件上传，请根据任务查阅。]`;
+    const promptInAttachment = !hasContext || promptWithHint.length > INLINE_INPUT_LIMIT;
+    const attachment = promptInAttachment ? `## 任务\n\n${basePrompt}\n\n${sectionsJoined}` : sectionsJoined;
+    contextBundleMarkdown = `# Gemini Web 上下文附件\n\n${attachment}\n`;
+    fullPrompt = promptInAttachment ? '请执行 Markdown 附件中「任务」一节的要求，并按需查阅附带材料。' : promptWithHint;
   }
 
   return {
@@ -920,19 +967,20 @@ function compactContextMeta(meta, mode) {
   };
 }
 
-function buildStructuredSummary(fullText, cap, savedNotePath) {
+function buildStructuredSummary(fullText, cap) {
   const lines = fullText.split(/\r?\n/);
   const headings = lines
     .map((l) => l.trim())
     .filter((l) => /^#{1,4}\s+/.test(l))
-    .slice(0, 15);
+    .slice(0, 15)
+    .map((heading) => heading.slice(0, 120));
 
   if (fullText.length <= cap) {
     return { responseText: fullText, headings, truncated: false };
   }
 
   // 1. Lead conclusion section: up to the 2nd heading or ~55% of budget (respecting line boundaries)
-  const leadCap = Math.max(160, Math.min(480, Math.floor(cap * 0.55)));
+  const leadCap = Math.min(cap, Math.max(160, Math.min(480, Math.floor(cap * 0.55))));
   const leadLines = [];
   let leadChars = 0;
   let headingSeen = 0;
@@ -949,7 +997,7 @@ function buildStructuredSummary(fullText, cap, savedNotePath) {
     leadChars = nextLen;
     bodyLineIdx = i + 1;
   }
-  const leadText = (leadLines.join('\n').trim() || fullText.slice(0, leadCap)).trim();
+  const leadText = (leadLines.join('\n').trim() || fullText).slice(0, leadCap).trim();
 
   // 2. Scan remaining lines for blocker / must-fix / verdict keywords
   const priorityRe = /(P0|P1|阻断|必改|严重|高危|漏洞|缺陷|需修复|可合并|建议修改|BLOCKER|CRITICAL|MUST FIX)/i;
@@ -985,7 +1033,7 @@ function buildStructuredSummary(fullText, cap, savedNotePath) {
   }
 
   return {
-    responseText: `${composed}\n\n...[摘要模式已截断，完整正文（${fullText.length} 字符）已保存至 ${savedNotePath}]...`,
+    responseText: composed,
     headings,
     truncated: true,
   };
@@ -1001,16 +1049,18 @@ export function formatReturnPayload({
   responseText,
   mediaFiles = [],
   contextMeta = null,
+  complete = true,
 }) {
   const mode = ['full', 'summary', 'path_only'].includes(returnMode) ? returnMode : 'full';
   const fullText = String(responseText || '');
   const singleLinePreview = fullText.replace(/\s+/g, ' ').trim().slice(0, 180);
   const effectiveMeta = compactContextMeta(contextMeta, mode);
+  const status = complete ? 'COMPLETED' : 'PARTIAL';
 
   if (mode === 'path_only') {
     return {
       ok: true,
-      status: 'COMPLETED',
+      status,
       returnMode: mode,
       url,
       actualModel,
@@ -1027,10 +1077,10 @@ export function formatReturnPayload({
 
   if (mode === 'summary') {
     const cap = Math.min(Math.max(Number(maxReturnChars || 900), 120), 6000);
-    const structured = buildStructuredSummary(fullText, cap, savedNotePath);
+    const structured = buildStructuredSummary(fullText, cap);
     return {
       ok: true,
-      status: 'COMPLETED',
+      status,
       returnMode: mode,
       url,
       actualModel,
@@ -1047,10 +1097,9 @@ export function formatReturnPayload({
 
   const fullCap = Math.min(Math.max(Number(maxReturnChars || 6000), 400), 50000);
   const isTruncated = fullText.length > fullCap;
-  const sliceLen = isTruncated ? Math.min(4500, fullCap) : fullText.length;
   return {
     ok: true,
-    status: 'COMPLETED',
+    status,
     returnMode: mode,
     url,
     actualModel,
@@ -1060,9 +1109,7 @@ export function formatReturnPayload({
     contextMeta: effectiveMeta,
     responseLength: fullText.length,
     truncated: isTruncated,
-    responseText: isTruncated
-      ? `${fullText.slice(0, sliceLen)}\n\n...[正文较长，完整内容已保存至 ${savedNotePath}，请按需 read_file 读取]...`
-      : fullText,
+    responseText: fullText.slice(0, fullCap),
   };
 }
 
@@ -1087,7 +1134,7 @@ function todayStr() {
 
 function saveMarkdownNote(
   cfg,
-  { title, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta = null },
+  { title, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta = null, complete = true },
 ) {
   const notesDir = resolveNotesDir(cfg);
   mkdirSync(notesDir, { recursive: true });
@@ -1108,6 +1155,7 @@ function saveMarkdownNote(
     `- **使用模型**：\`${model || 'unknown'}\``,
     `- **存储模式**：\`${cfg.knowledgeBase?.enabled ? 'knowledgeBase' : 'localNotesDir'}\``,
   ];
+  if (!complete) lines.push('- **回复状态**：归档时回复尚未完整生成。');
   if (
     contextMeta &&
     (contextMeta.filesAttached?.length > 0 || contextMeta.gitDiffChars > 0 || contextMeta.uploadedFiles?.length > 0)
@@ -1137,17 +1185,40 @@ function saveMarkdownNote(
   return filePath;
 }
 
+const FIND_STOP_BUTTON_JS = `
+  Array.from(document.querySelectorAll('button')).find((b) => {
+    const r = b.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || getComputedStyle(b).visibility === 'hidden') return false;
+    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+    const txt = (b.innerText || '').trim().toLowerCase();
+    return /^(stop(?: response| generating)?|停止(?:生成|回覆|回复)?)/i.test(aria) ||
+      txt === 'stop' || txt === '停止生成' || b.classList.contains('stop-button');
+  })
+`;
+
+async function reserveComposer(cdp) {
+  const owner = randomUUID();
+  const reserved = await cdp.evalJs(`((owner) => {
+    const key = Symbol.for('gemini-web-studio.composer');
+    if (globalThis[key]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS})) return false;
+    globalThis[key] = { owner, expires: Date.now() + 15 * 60 * 1000 };
+    return true;
+  })(${JSON.stringify(owner)})`, { awaitPromise: false });
+  return reserved ? owner : null;
+}
+
+async function releaseComposer(cdp, owner) {
+  if (!owner) return;
+  await cdp.evalJs(`((owner) => {
+    const key = Symbol.for('gemini-web-studio.composer');
+    if (globalThis[key]?.owner === owner) delete globalThis[key];
+  })(${JSON.stringify(owner)})`, { awaitPromise: false }).catch(() => {});
+}
+
 export const EXTRACT_RESPONSE_JS = `(() => {
   const containers = Array.from(document.querySelectorAll('model-response, .response-container, [data-message-author-role="model"]'));
   const count = containers.length;
-  const stopBtn = Array.from(document.querySelectorAll('button')).find((b) => {
-    const r = b.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) return false;
-    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-    const txt = (b.innerText || '').trim().toLowerCase();
-    return aria.includes('stop') || aria.includes('停止') || txt === 'stop' || txt === '停止生成';
-  });
-  const isGenerating = Boolean(stopBtn);
+  const isGenerating = Boolean(${FIND_STOP_BUTTON_JS});
 
   if (count === 0) {
     return { count: 0, isGenerating, text: '' };
@@ -1325,15 +1396,19 @@ async function downloadResponseMedia(cdp, cfg, slug) {
 export async function openGeminiWeb(args = {}) {
   return await withLock(async () => {
     const cfg = loadConfig();
-    const { launched, port } = await ensureChromeRunning(cfg, args.url);
-    const cdp = await getOrOpenGeminiPage(cfg, { url: args.url, newChat: Boolean(args.newChat) });
+    const options = chatOptions(cfg, args);
+    const { launched, port } = await ensureChromeRunning(cfg, options.targetUrl);
+    const { cdp, fresh } = await getOrOpenGeminiPage(cfg, { ...options, launched });
+    let owner = null;
     try {
       let state = await inspectGeminiState(cdp);
       if (state?.hasInput && !state?.currentModel) {
         state = (await waitForGeminiReady(cdp, 5000)) || state;
       }
       let modelResult = null;
-      if (state?.status === 'READY' && args.ensureDefaultModel !== false) {
+      if (state?.status === 'READY' && args.ensureDefaultModel !== false && (args.model || (fresh && !options.chatUrl))) {
+        owner = await reserveComposer(cdp);
+        if (!owner) return { ok: false, status: 'CHAT_BUSY', message: '此 Gemini 对话正在生成或被其他任务使用。' };
         modelResult = await ensureModelSelected(cdp, args.model || cfg.chrome?.defaultModel || 'Neon High');
       }
       return {
@@ -1346,6 +1421,7 @@ export async function openGeminiWeb(args = {}) {
         knowledgeBaseEnabled: Boolean(cfg.knowledgeBase?.enabled),
       };
     } finally {
+      await releaseComposer(cdp, owner);
       cdp.close();
     }
   });
@@ -1370,7 +1446,8 @@ export async function getGeminiWebStatus() {
   if (!running) {
     return { ...base, status: 'NOT_RUNNING' };
   }
-  const cdp = await getOrOpenGeminiPage(cfg, { navigateIfNotGemini: false });
+  const { cdp, status } = await getOrOpenGeminiPage(cfg, { ...chatOptions(cfg, {}), allowCreate: false, focus: false });
+  if (!cdp) return { ...base, status };
   try {
     const state = await inspectGeminiState(cdp);
     return { ...base, ...state };
@@ -1390,11 +1467,29 @@ async function uploadFilesToGemini(cdp, filePaths) {
   }
   if (absPaths.length === 0) return [];
 
+  const readAttachments = () => cdp.evalJs(
+    `(() => {
+      const inputArea = document.querySelector('rich-textarea')?.closest('input-area-v2, input-area, .input-area, .input-area-container') || document.body;
+      const uploading = Boolean(inputArea.querySelector('mat-progress-bar, mat-progress-spinner, [role="progressbar"]'));
+      const chips = inputArea.querySelectorAll('uploader-file-preview, .file-preview-chip');
+      const chipCount = Array.from(chips).filter((chip) =>
+        !chip.parentElement?.closest('uploader-file-preview, .file-preview-chip, user-query, model-response') &&
+        chip.getClientRects().length > 0
+      ).length;
+      return { uploading, chipCount };
+    })()`,
+    { awaitPromise: false },
+  );
+  const before = await readAttachments();
+  if (before?.uploading || before?.chipCount) {
+    throw new Error('输入框中已有附件，请清理草稿附件或使用新对话。');
+  }
   await cdp.send('DOM.enable');
   await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
 
   try {
     const chooserPromise = cdp.waitForEvent('Page.fileChooserOpened', 9000);
+    chooserPromise.catch(() => {});
 
     const plusClicked = await cdp.evalJs(
       `(() => {
@@ -1481,22 +1576,13 @@ async function uploadFilesToGemini(cdp, filePaths) {
     await sleep(1600);
     const uploadDeadline = Date.now() + 12000;
     while (Date.now() < uploadDeadline) {
-      const chipState = await cdp.evalJs(
-        `(() => {
-          const inputArea = document.querySelector('.text-input-field, .input-area, rich-textarea')?.closest('div') || document.body;
-          const uploading = Boolean(inputArea.querySelector('mat-progress-bar, mat-progress-spinner, [role="progressbar"]'));
-          const chips = document.querySelectorAll('uploader-file-preview, .file-preview-chip');
-          return { uploading, chipCount: chips.length };
-        })()`,
-        { awaitPromise: false },
-      );
+      const chipState = await readAttachments();
       if (!chipState?.uploading && chipState?.chipCount >= absPaths.length) {
-        break;
+        return absPaths;
       }
       await sleep(500);
     }
-    await sleep(400);
-    return absPaths;
+    throw new Error('Gemini 未确认全部附件已就绪。');
   } finally {
     try {
       await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false });
@@ -1520,9 +1606,9 @@ export async function askGeminiWeb(args = {}) {
 
   const returnMode = ['full', 'summary', 'path_only'].includes(args.returnMode)
     ? args.returnMode
-    : 'full';
+    : args.taskType === 'review' ? 'summary' : 'full';
 
-  const { fullPrompt, inlinePrompt, contextBundleMarkdown, contextMeta } = buildPromptWithContext({
+  const { fullPrompt, contextBundleMarkdown, contextMeta } = buildPromptWithContext({
     prompt,
     contextFiles: args.contextFiles,
     attachFiles: args.attachFiles,
@@ -1540,9 +1626,14 @@ export async function askGeminiWeb(args = {}) {
 
   return await withLock(async () => {
     const cfg = loadConfig();
-    await ensureChromeRunning(cfg, args.url);
-    const cdp = await getOrOpenGeminiPage(cfg, { url: args.url, newChat: Boolean(args.newChat) });
+    const options = chatOptions(cfg, args);
+    const { launched } = await ensureChromeRunning(cfg, options.targetUrl);
+    const { cdp, status } = await getOrOpenGeminiPage(cfg, { ...options, launched, mustSelect: true });
+    if (!cdp) {
+      return { ok: false, status, message: '已打开多个 Gemini 标签页。使用 newChat 新开对话，或提供 chatUrl 续聊。' };
+    }
     let tempBundlePath = null;
+    let owner = null;
 
     try {
       let state = await inspectGeminiState(cdp);
@@ -1569,37 +1660,32 @@ export async function askGeminiWeb(args = {}) {
         };
       }
 
+      if (options.chatUrl && geminiChatUrl(state.href) !== options.chatUrl) {
+        return { ok: false, status: 'CHAT_UNAVAILABLE', message: '网页未进入指定的 Gemini 对话，请检查链接和当前登录账号。' };
+      }
+      owner = await reserveComposer(cdp);
+      if (!owner) {
+        return { ok: false, status: 'CHAT_BUSY', message: '此 Gemini 对话正在生成或被其他任务使用。' };
+      }
       const modelInfo = await ensureModelSelected(
         cdp,
         args.model || cfg.chrome?.defaultModel || 'Neon High',
       );
 
-      let promptToSend = fullPrompt;
       const filesToUpload = [...directUploadFiles];
       if (contextBundleMarkdown) {
-        tempBundlePath = join(tmpdir(), `gemini-context-${slug}-${Date.now()}.md`);
+        tempBundlePath = join(tmpdir(), `gemini-context-${randomUUID()}.md`);
         writeFileSync(tempBundlePath, contextBundleMarkdown, 'utf8');
         filesToUpload.push(tempBundlePath);
       }
 
-      const uploadedNames = [];
       if (filesToUpload.length > 0) {
         try {
           const uploaded = await uploadFilesToGemini(cdp, filesToUpload);
-          for (const u of uploaded) {
-            uploadedNames.push(u === tempBundlePath ? 'context-bundle.md' : u);
-          }
+          contextMeta.uploadedFiles = uploaded.map((file) => file === tempBundlePath ? 'context-bundle.md' : file);
         } catch (uploadErr) {
-          process.stderr.write(`[gemini-web-studio] Attachment upload failed, falling back to inline: ${uploadErr.message}\n`);
-          contextMeta.warnings.push(`附件上传失败，已降级为内联上下文: ${uploadErr.message}`);
-          contextMeta.deliveryMode = 'inline-fallback';
-          if (contextBundleMarkdown) {
-            promptToSend = inlinePrompt;
-          }
+          return { ok: false, status: 'ATTACHMENT_NOT_READY', message: `附件未确认，提示词未发送。${uploadErr.message}` };
         }
-      }
-      if (uploadedNames.length > 0) {
-        contextMeta.uploadedFiles = uploadedNames;
       }
 
       const beforeState = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
@@ -1637,14 +1723,23 @@ export async function askGeminiWeb(args = {}) {
         throw new Error('无法聚焦 Gemini 输入框');
       }
 
-      const CHUNK_SIZE = 4000;
-      for (let offset = 0; offset < promptToSend.length; offset += CHUNK_SIZE) {
-        await cdp.send('Input.insertText', { text: promptToSend.slice(offset, offset + CHUNK_SIZE) });
-        if (offset + CHUNK_SIZE < promptToSend.length) {
-          await sleep(25);
-        }
+      for (const text of fullPrompt.match(/[\s\S]{1,4000}/gu) || []) {
+        await cdp.send('Input.insertText', { text });
       }
       await sleep(350);
+
+      const inputVerified = await cdp.evalJs(
+        `((expected) => {
+          const input = document.activeElement;
+          if (!input?.isContentEditable && input?.tagName !== 'TEXTAREA') return false;
+          const normalize = (value) => value.replace(/\\s+/g, ' ').trim();
+          return normalize(input.value ?? input.innerText ?? '') === normalize(expected);
+        })(${JSON.stringify(fullPrompt)})`,
+        { awaitPromise: false },
+      );
+      if (!inputVerified) {
+        return { ok: false, status: 'INPUT_INCOMPLETE', message: 'Gemini 输入框内容与预期不一致，提示词未发送。' };
+      }
 
       const sent = await cdp.evalJs(
         `(() => {
@@ -1674,6 +1769,7 @@ export async function askGeminiWeb(args = {}) {
       let stableTicks = 0;
       let sawNewTurn = false;
       let continueClicks = 0;
+      let complete = false;
 
       while (Date.now() < deadline) {
         await sleep(1200);
@@ -1687,9 +1783,8 @@ export async function askGeminiWeb(args = {}) {
         if (!cur?.isGenerating && textNow && textNow === latestText) {
           stableTicks += 1;
           if (stableTicks >= 2) {
-            if (args.autoContinue !== false && continueClicks < 2) {
-              const continued = await cdp.evalJs(
-                `(() => {
+            const continuation = await cdp.evalJs(
+                `((allowContinue) => {
                   const isVisible = (el) => {
                     if (!el) return false;
                     const r = el.getBoundingClientRect();
@@ -1698,20 +1793,22 @@ export async function askGeminiWeb(args = {}) {
                   const btn = Array.from(document.querySelectorAll('button')).find((b) => {
                     if (!isVisible(b)) return false;
                     const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-                    return t.includes('continue generating') || t.includes('继续生成');
+                    return t.includes('continue generating') || t.includes('继续生成') || t.includes('繼續生成');
                   });
-                  if (btn) { btn.click(); return true; }
-                  return false;
-                })()`,
+                  if (!btn) return 'none';
+                  if (!allowContinue || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return 'pending';
+                  btn.click();
+                  return 'continued';
+                })(${args.autoContinue !== false && continueClicks < 2})`,
                 { awaitPromise: false },
-              );
-              if (continued) {
-                continueClicks += 1;
-                stableTicks = 0;
-                await sleep(1000);
-                continue;
-              }
+            );
+            if (continuation === 'continued') {
+              continueClicks += 1;
+              stableTicks = 0;
+              await sleep(1000);
+              continue;
             }
+            complete = continuation === 'none';
             break;
           }
         } else {
@@ -1743,6 +1840,7 @@ export async function askGeminiWeb(args = {}) {
           responseText: latestText,
           mediaFiles,
           contextMeta,
+          complete,
         });
       }
 
@@ -1756,8 +1854,10 @@ export async function askGeminiWeb(args = {}) {
         responseText: latestText,
         mediaFiles,
         contextMeta,
+        complete,
       });
     } finally {
+      await releaseComposer(cdp, owner);
       if (tempBundlePath && existsSync(tempBundlePath)) {
         try {
           unlinkSync(tempBundlePath);

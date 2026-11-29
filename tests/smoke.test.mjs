@@ -13,11 +13,29 @@ test('global auto-routing rule is optional by default', () => {
 });
 import {
   buildPromptWithContext,
+  chooseGeminiTarget,
   formatReturnPayload,
   loadConfig,
 } from '../mcp/chrome-cdp.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('new requests open a separate tab and follow-ups select the exact chat', () => {
+  const home = 'https://gemini.google.com/app';
+  const first = { type: 'page', url: home + '/first', webSocketDebuggerUrl: 'ws://localhost/first' };
+  const second = { type: 'page', url: home + '/second?hl=en', webSocketDebuggerUrl: 'ws://localhost/second' };
+  const pages = [first, second];
+  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home, newChat: true }), { create: home });
+  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home, mustSelect: true }), { status: 'CHAT_SELECTION_REQUIRED' });
+  assert.deepEqual(chooseGeminiTarget(pages, { chatUrl: home + '/second' }), { target: second });
+  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home + '/closed', chatUrl: home + '/closed' }), {
+    create: home + '/closed',
+  });
+  assert.deepEqual(chooseGeminiTarget([{ ...first, url: 'https://gemini.google.com.example.org/app' }], {
+    targetUrl: home,
+    allowCreate: false,
+  }), { status: 'NO_GEMINI_TAB' });
+});
 
 test('loadConfig falls back cleanly when storage.config.json is absent', () => {
   const cfg = loadConfig();
@@ -113,7 +131,7 @@ test('formatReturnPayload supports structured summary, compact gitStatSummary, a
   assert.equal(summary.contextMeta.gitStatSummary, '2 files changed, 90 insertions(+), 32 deletions(-)');
   assert.ok(summary.responseText.includes('最终结论：需修复'));
   assert.ok(summary.responseText.includes('P0 阻断：未校验空指针'));
-  assert.ok(summary.responseText.includes('摘要模式已截断'));
+  assert.ok(summary.responseText.length <= 420);
 
   const full = formatReturnPayload({
     returnMode: 'full',
@@ -125,6 +143,39 @@ test('formatReturnPayload supports structured summary, compact gitStatSummary, a
   });
   assert.equal(full.truncated, false);
   assert.equal(full.responseText, '短回复');
+});
+
+test('auto routes long standalone prompts and combined messages to Markdown', () => {
+  const prompt = '任务'.repeat(6100);
+  const long = buildPromptWithContext({ prompt });
+  assert.equal(long.contextMeta.deliveryMode, 'file');
+  assert.ok(long.contextBundleMarkdown.includes(prompt));
+  assert.ok(long.fullPrompt.length < 12000);
+  assert.throws(() => buildPromptWithContext({ prompt, contextMode: 'inline' }), /12,000/);
+
+  const mixed = buildPromptWithContext({
+    prompt: '目标'.repeat(5990),
+    contextFiles: [join(REPO_ROOT, 'plugin.json')],
+  });
+  assert.equal(mixed.contextMeta.deliveryMode, 'file');
+  assert.ok(mixed.contextBundleMarkdown.includes('gemini-web-studio'));
+  assert.ok(mixed.fullPrompt.length <= 12000);
+});
+
+test('oversize and interrupted replies report separate return and generation status', () => {
+  const longLine = '内容'.repeat(3000);
+  const summary = formatReturnPayload({ returnMode: 'summary', responseText: longLine, maxReturnChars: 120, complete: false });
+  assert.equal(summary.status, 'PARTIAL');
+  assert.equal(summary.truncated, true);
+  assert.equal(summary.savedNotePath, null);
+  assert.ok(summary.responseText.length <= 120);
+
+  const full = formatReturnPayload({ responseText: longLine, maxReturnChars: 500, savedNotePath: '/tmp/full.md' });
+  assert.equal(full.status, 'COMPLETED');
+  assert.equal(full.truncated, true);
+  assert.equal(full.savedNotePath, '/tmp/full.md');
+  assert.equal(full.responseText.length, 500);
+  assert.equal(full.responseLength, longLine.length);
 });
 
 test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () => {
@@ -172,7 +223,7 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.3.2');
+        assert.equal(lines[0].result.serverInfo.version, '1.3.4');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',
@@ -187,7 +238,8 @@ test('MCP stdio handshake exposes all 4 tools and gemini_web_status', async () =
             askProps.contextMode &&
             askProps.gitDiff &&
             askProps.returnMode &&
-            askProps.autoContinue,
+            askProps.autoContinue &&
+            askProps.chatUrl,
         );
         const statusObj = JSON.parse(lines[2].result.content[0].text);
         assert.equal(statusObj.debugPort, 9334);
