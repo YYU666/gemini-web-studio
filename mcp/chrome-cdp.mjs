@@ -1,14 +1,19 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveNotesDir, saveMarkdownNote, slugifyTopic, todayStr } from './archive.mjs';
+import { buildPromptWithContext } from './context.mjs';
+
+export { buildPromptWithContext } from './context.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const isCodex = process.env.GEMINI_WEB_STUDIO_HOST === 'codex';
 const dataDir = isCodex ? join(homedir(), '.gemini-web-studio', 'codex') : PLUGIN_ROOT;
-const CONFIG_PATH = join(dataDir, 'storage.config.json');
+const configOverride = process.env.GEMINI_WEB_STUDIO_CONFIG;
+const CONFIG_PATH = configOverride ? resolve(configOverride) : join(dataDir, 'storage.config.json');
 
 const DEFAULT_CONFIG = {
   localNotesDir: join(homedir(), 'GeminiWebAssets', 'notes'),
@@ -19,14 +24,14 @@ const DEFAULT_CONFIG = {
     debugPort: isCodex ? 9334 : 9333,
     url: 'https://gemini.google.com/app',
     defaultModel: 'Neon High',
+    autoCloseIdleChats: true,
+    keepRecentChats: 4,
     window: { x: 1280, y: 0, width: 1280, height: 1392 },
   },
   knowledgeBase: {
     enabled: false,
-    type: 'markdown',
     root: '',
     notesSubdir: 'docs/knowledge/gemini-web',
-    importScript: '',
   },
 };
 
@@ -76,17 +81,11 @@ export function loadConfig() {
       };
     }
   } catch (err) {
+    if (configOverride) throw new Error(`无法读取 MCP 指定的配置：${err.message}`, { cause: err });
     process.stderr.write(`[gemini-web-studio] Failed to read storage.config.json: ${err.message}\n`);
   }
+  if (configOverride) throw new Error(`MCP 指定的配置文件不存在：${CONFIG_PATH}`);
   return structuredClone(DEFAULT_CONFIG);
-}
-
-export function resolveNotesDir(cfg) {
-  const kb = cfg.knowledgeBase;
-  if (kb?.enabled && kb.root && existsSync(kb.root)) {
-    return join(kb.root, kb.notesSubdir || 'docs/knowledge/gemini-web');
-  }
-  return cfg.localNotesDir || DEFAULT_CONFIG.localNotesDir;
 }
 
 function resolveChromeExecutable(cfg) {
@@ -383,6 +382,7 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
 const GEMINI_ORIGIN = 'https://gemini.google.com';
 const DEFAULT_GEMINI_URL = GEMINI_ORIGIN + '/app';
 const CHAT_PATH = /^((?:\/u\/\d+)?\/app)\/[a-z0-9_-]+\/?$/i;
+const CHAT_HOME_PATH = /^(?:\/u\/\d+)?\/app\/?$/;
 
 function parseUrl(value) {
   try {
@@ -395,6 +395,13 @@ function parseUrl(value) {
 function geminiChatUrl(value) {
   const url = parseUrl(value);
   return url?.origin === GEMINI_ORIGIN && CHAT_PATH.test(url.pathname)
+    ? url.origin + url.pathname.replace(/\/$/, '')
+    : null;
+}
+
+function geminiHomeUrl(value) {
+  const url = parseUrl(value);
+  return url?.origin === GEMINI_ORIGIN && CHAT_HOME_PATH.test(url.pathname)
     ? url.origin + url.pathname.replace(/\/$/, '')
     : null;
 }
@@ -459,7 +466,7 @@ async function getOrOpenGeminiPage(cfg, options) {
     }
     const fresh = Boolean(selection.create || options.launched);
     if (fresh) await waitForGeminiReady(cdp, 10000);
-    return { cdp, fresh };
+    return { cdp, fresh, targetId: target.id };
   } catch (err) {
     cdp.close();
     throw err;
@@ -728,228 +735,6 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
   };
 }
 
-function appendBudgetedBlock(sections, label, bodyText, budgetState) {
-  if (budgetState.remaining <= 200) {
-    budgetState.truncated = true;
-    budgetState.warnings.push(`上下文总字符预算已满，跳过 ${label}`);
-    return false;
-  }
-  const clean = String(bodyText || '').replace(/\r\n/g, '\n').trim();
-  if (!clean) return false;
-  let content = clean;
-  if (content.length > budgetState.remaining) {
-    content = `${content.slice(0, budgetState.remaining - 80)}\n...[已按 maxContextChars 截断]...`;
-    budgetState.truncated = true;
-  }
-  budgetState.remaining -= content.length;
-  sections.push(`${label}\n${content}`);
-  return true;
-}
-
-const INLINE_INPUT_LIMIT = 12000;
-
-export function buildPromptWithContext({
-  prompt,
-  contextFiles = [],
-  attachFiles = [],
-  gitDiff = null,
-  maxContextChars,
-  contextMode = 'auto',
-  fileThresholdChars = INLINE_INPUT_LIMIT,
-  taskType = '',
-  returnMode = 'full',
-} = {}) {
-  let basePrompt = String(prompt || '').trim();
-  if (!basePrompt.includes('[输出格式约定')) {
-    if (taskType === 'review') {
-      basePrompt +=
-        '\n\n[输出格式约定：请在前 300 字内先给出【最终结论（可合并 / 需修复 / 阻断）】与【P0/P1 阻断与必改清单】。' +
-        (returnMode === 'summary'
-          ? '每项给出位置、影响和修复方向。没有阻断项时直接说明，仅在任务需要时展开。]'
-          : '随后给出有证据支持的详细分析。]');
-    } else if (returnMode === 'summary') {
-      basePrompt +=
-        '\n\n[输出格式约定：结论先行，简述关键要点和证据。根据任务需要展开。]';
-    }
-  }
-  const normalizedMode = ['auto', 'file', 'inline'].includes(contextMode) ? contextMode : 'auto';
-  const defaultBudget = normalizedMode === 'inline' ? 80000 : 1500000;
-  const totalBudget = Math.min(Math.max(Number(maxContextChars || defaultBudget), 2000), 2000000);
-  if (basePrompt.length > totalBudget) {
-    throw new Error('提示词超出 maxContextChars，请缩小任务范围或把材料放到本地文件。');
-  }
-  const budgetState = {
-    remaining: totalBudget - basePrompt.length,
-    truncated: false,
-    warnings: [],
-  };
-
-  const sections = [];
-  const filesAttached = [];
-  let gitDiffChars = 0;
-  let gitStatSummary = '';
-
-  const rawFiles = [
-    ...(Array.isArray(contextFiles) ? contextFiles : []),
-    ...(Array.isArray(attachFiles) ? attachFiles : []),
-  ]
-    .map((p) => String(p || '').trim())
-    .filter(Boolean);
-  const uniqueFiles = Array.from(new Set(rawFiles));
-
-  for (const filePath of uniqueFiles) {
-    const absPath = resolve(filePath);
-    if (!existsSync(absPath)) {
-      budgetState.warnings.push(`文件不存在，已跳过: ${filePath}`);
-      continue;
-    }
-    let st;
-    try {
-      st = statSync(absPath);
-    } catch (err) {
-      budgetState.warnings.push(`无法读取文件状态 (${filePath}): ${err.message}`);
-      continue;
-    }
-    if (!st.isFile()) {
-      budgetState.warnings.push(`不是常规文件，已跳过: ${filePath}`);
-      continue;
-    }
-
-    const buf = readFileSync(absPath);
-    const probeLen = Math.min(buf.length, 4096);
-    let isBinary = false;
-    for (let i = 0; i < probeLen; i++) {
-      if (buf[i] === 0) {
-        isBinary = true;
-        break;
-      }
-    }
-    if (isBinary) {
-      budgetState.warnings.push(`检测到二进制文件，已跳过: ${filePath}`);
-      continue;
-    }
-
-    const ext = extname(absPath).replace(/^\./, '').toLowerCase();
-    const text = buf.toString('utf8');
-    const block = `\`\`\`${ext}\n${text}\n\`\`\``;
-    if (appendBudgetedBlock(sections, `### 附带文件：\`${filePath}\``, block, budgetState)) {
-      filesAttached.push(filePath);
-    }
-  }
-
-  if (gitDiff && typeof gitDiff === 'object') {
-    const cwd = String(gitDiff.cwd || '').trim();
-    if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
-      throw new Error(`gitDiff.cwd 无效或不存在: ${cwd || '(empty)'}`);
-    }
-
-    const range = gitDiff.range !== undefined && gitDiff.range !== null ? String(gitDiff.range).trim() : '';
-    if (range && range.startsWith('-')) {
-      throw new Error(`非法的 gitDiff.range 参数（禁止以 '-' 开头）: ${range}`);
-    }
-
-    const pathFilters = Array.isArray(gitDiff.paths)
-      ? gitDiff.paths.map((p) => String(p || '').trim()).filter(Boolean)
-      : [];
-    for (const pf of pathFilters) {
-      if (pf.startsWith('-')) {
-        throw new Error(`非法的 gitDiff.paths 参数（禁止以 '-' 开头）: ${pf}`);
-      }
-    }
-
-    const commonArgs = ['diff', '--no-color'];
-    if (gitDiff.staged) {
-      commonArgs.push('--cached');
-    } else if (range) {
-      commonArgs.push(range);
-    }
-    const tailArgs = pathFilters.length > 0 ? ['--', ...pathFilters] : [];
-
-    if (gitDiff.stat !== false) {
-      try {
-        const statOut = execFileSync('git', [...commonArgs, '--stat', ...tailArgs], {
-          cwd,
-          encoding: 'utf8',
-          maxBuffer: 4 * 1024 * 1024,
-        }).trim();
-        if (statOut) {
-          gitStatSummary = statOut;
-          appendBudgetedBlock(sections, `### Git Diff Stat（\`${cwd}\`）`, `\`\`\`text\n${statOut}\n\`\`\``, budgetState);
-        }
-      } catch (err) {
-        budgetState.warnings.push(`git diff --stat 失败: ${err.message}`);
-      }
-    }
-
-    const rawDiff = execFileSync('git', [...commonArgs, ...tailArgs], {
-      cwd,
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const defaultDiffCap = normalizedMode === 'inline' ? 60000 : 1200000;
-    const diffLimit = Math.min(
-      Math.max(Number(gitDiff.maxChars || defaultDiffCap), 1000),
-      budgetState.remaining,
-    );
-    let trimmedDiff = String(rawDiff || '').trim();
-    if (!trimmedDiff) {
-      budgetState.warnings.push('git diff 输出为空');
-    } else {
-      if (trimmedDiff.length > diffLimit) {
-        trimmedDiff = `${trimmedDiff.slice(0, diffLimit - 80)}\n...[git diff 已截断，原始长度 ${rawDiff.length} 字符]...`;
-        budgetState.truncated = true;
-      }
-      gitDiffChars = trimmedDiff.length;
-      const scopeLabel = gitDiff.staged ? 'staged' : range || 'working-tree';
-      appendBudgetedBlock(
-        sections,
-        `### Git Diff（\`${cwd}\` · \`${scopeLabel}\`）`,
-        `\`\`\`diff\n${trimmedDiff}\n\`\`\``,
-        budgetState,
-      );
-    }
-  }
-
-  const sectionsJoined = sections.join('\n\n');
-  const hasContext = sections.length > 0;
-  const inlinePrompt = hasContext ? `${basePrompt}\n\n---\n\n以下是本地上下文：\n\n${sectionsJoined}` : basePrompt;
-  if (normalizedMode === 'inline' && inlinePrompt.length > INLINE_INPUT_LIMIT) {
-    throw new Error('完整内联消息超过 12,000 字符，请使用 auto 或 file，或缩小上下文范围。');
-  }
-  const deliveryMode =
-    normalizedMode !== 'inline' &&
-    ((normalizedMode === 'file' && hasContext) || inlinePrompt.length > Math.min(fileThresholdChars, INLINE_INPUT_LIMIT))
-      ? 'file'
-      : 'inline';
-
-  let contextBundleMarkdown = null;
-  let fullPrompt = inlinePrompt;
-
-  if (deliveryMode === 'file') {
-    const promptWithHint = `${basePrompt}\n\n[相关材料已通过 Markdown 附件上传，请根据任务查阅。]`;
-    const promptInAttachment = !hasContext || promptWithHint.length > INLINE_INPUT_LIMIT;
-    const attachment = promptInAttachment ? `## 任务\n\n${basePrompt}\n\n${sectionsJoined}` : sectionsJoined;
-    contextBundleMarkdown = `# Gemini Web 上下文附件\n\n${attachment}\n`;
-    fullPrompt = promptInAttachment ? '请执行 Markdown 附件中「任务」一节的要求，并按需查阅附带材料。' : promptWithHint;
-  }
-
-  return {
-    fullPrompt,
-    inlinePrompt,
-    contextBundleMarkdown,
-    contextMeta: {
-      deliveryMode,
-      filesAttached,
-      gitDiffChars,
-      gitStatSummary,
-      contextBundleChars: contextBundleMarkdown ? contextBundleMarkdown.length : 0,
-      totalPromptChars: fullPrompt.length,
-      truncated: budgetState.truncated,
-      warnings: budgetState.warnings,
-    },
-  };
-}
-
 function toOneLineGitStat(statOut) {
   const lines = String(statOut || '')
     .split(/\r?\n/)
@@ -961,9 +746,17 @@ function toOneLineGitStat(statOut) {
 function compactContextMeta(meta, mode) {
   if (!meta || typeof meta !== 'object') return meta;
   if (mode !== 'summary' && mode !== 'path_only') return meta;
+  const { filesAttached = [], uploadedFiles = [], warnings = [], ...rest } = meta;
+  const preview = (values) => values.slice(0, 4).map((value) => String(value).slice(0, 180));
   return {
-    ...meta,
-    gitStatSummary: toOneLineGitStat(meta.gitStatSummary),
+    ...rest,
+    filesAttached: preview(filesAttached),
+    uploadedFiles: preview(uploadedFiles),
+    warnings: preview(warnings),
+    fileCount: filesAttached.length,
+    uploadCount: uploadedFiles.length,
+    warningCount: warnings.length,
+    gitStatSummary: toOneLineGitStat(meta.gitStatSummary).slice(0, 180),
   };
 }
 
@@ -1040,9 +833,10 @@ function buildStructuredSummary(fullText, cap) {
 }
 
 export function formatReturnPayload({
-  returnMode = 'full',
+  returnMode = 'summary',
   maxReturnChars,
   savedNotePath = null,
+  archive = null,
   url,
   actualModel,
   requestedModel,
@@ -1051,24 +845,27 @@ export function formatReturnPayload({
   contextMeta = null,
   complete = true,
 }) {
-  const mode = ['full', 'summary', 'path_only'].includes(returnMode) ? returnMode : 'full';
+  const mode = ['full', 'summary', 'path_only'].includes(returnMode) ? returnMode : 'summary';
   const fullText = String(responseText || '');
   const singleLinePreview = fullText.replace(/\s+/g, ' ').trim().slice(0, 180);
   const effectiveMeta = compactContextMeta(contextMeta, mode);
-  const status = complete ? 'COMPLETED' : 'PARTIAL';
+  const common = {
+    ok: archive?.status !== 'failed',
+    status: archive?.status === 'failed' ? 'ARCHIVE_FAILED' : complete ? 'COMPLETED' : 'PARTIAL',
+    returnMode: mode,
+    url,
+    actualModel,
+    requestedModel,
+    savedNotePath,
+    archive,
+    mediaFiles,
+    contextMeta: effectiveMeta,
+    responseLength: fullText.length,
+  };
 
   if (mode === 'path_only') {
     return {
-      ok: true,
-      status,
-      returnMode: mode,
-      url,
-      actualModel,
-      requestedModel,
-      savedNotePath,
-      mediaFiles,
-      contextMeta: effectiveMeta,
-      responseLength: fullText.length,
+      ...common,
       truncated: fullText.length > 0,
       preview: singleLinePreview,
       responseText: null,
@@ -1079,17 +876,8 @@ export function formatReturnPayload({
     const cap = Math.min(Math.max(Number(maxReturnChars || 900), 120), 6000);
     const structured = buildStructuredSummary(fullText, cap);
     return {
-      ok: true,
-      status,
-      returnMode: mode,
-      url,
-      actualModel,
-      requestedModel,
-      savedNotePath,
-      mediaFiles,
-      contextMeta: effectiveMeta,
+      ...common,
       headings: structured.headings,
-      responseLength: fullText.length,
       truncated: structured.truncated,
       responseText: structured.responseText,
     };
@@ -1098,91 +886,10 @@ export function formatReturnPayload({
   const fullCap = Math.min(Math.max(Number(maxReturnChars || 6000), 400), 50000);
   const isTruncated = fullText.length > fullCap;
   return {
-    ok: true,
-    status,
-    returnMode: mode,
-    url,
-    actualModel,
-    requestedModel,
-    savedNotePath,
-    mediaFiles,
-    contextMeta: effectiveMeta,
-    responseLength: fullText.length,
+    ...common,
     truncated: isTruncated,
     responseText: fullText.slice(0, fullCap),
   };
-}
-
-function slugifyTopic(text) {
-  const clean = String(text || 'note')
-    .trim()
-    .slice(0, 40)
-    .replace(/[\\/:*?"<>|\r\n]+/g, '-')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
-  return clean || 'gemini-output';
-}
-
-function todayStr() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-function saveMarkdownNote(
-  cfg,
-  { title, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta = null, complete = true },
-) {
-  const notesDir = resolveNotesDir(cfg);
-  mkdirSync(notesDir, { recursive: true });
-  const date = todayStr();
-  const slug = slugifyTopic(title || prompt);
-  const stamp = `${String(new Date().getHours()).padStart(2, '0')}${String(new Date().getMinutes()).padStart(2, '0')}`;
-  let filePath = join(notesDir, `${date}-${slug}.md`);
-  if (existsSync(filePath)) {
-    filePath = join(notesDir, `${date}-${slug}-${stamp}.md`);
-  }
-
-  const lines = [
-    `# ${title || slug}`,
-    '',
-    `- **日期**：${date}`,
-    `- **任务类型**：${taskType || '问答/调研'}`,
-    `- **来源网页**：\`${url}\``,
-    `- **使用模型**：\`${model || 'unknown'}\``,
-    `- **存储模式**：\`${cfg.knowledgeBase?.enabled ? 'knowledgeBase' : 'localNotesDir'}\``,
-  ];
-  if (!complete) lines.push('- **回复状态**：归档时回复尚未完整生成。');
-  if (
-    contextMeta &&
-    (contextMeta.filesAttached?.length > 0 || contextMeta.gitDiffChars > 0 || contextMeta.uploadedFiles?.length > 0)
-  ) {
-    lines.push('- **附带上下文**：');
-    if (contextMeta.deliveryMode) {
-      lines.push(`  - 投递方式：\`${contextMeta.deliveryMode}\``);
-    }
-    for (const f of contextMeta.filesAttached || []) {
-      lines.push(`  - 文件：\`${f}\``);
-    }
-    for (const uf of contextMeta.uploadedFiles || []) {
-      lines.push(`  - 附件上传：\`${uf}\``);
-    }
-    if (contextMeta.gitDiffChars > 0) {
-      lines.push(`  - Git Diff：已注入 ${contextMeta.gitDiffChars} 字符`);
-    }
-  }
-  if (mediaFiles.length > 0) {
-    lines.push('- **关联素材**：');
-    for (const mf of mediaFiles) {
-      lines.push(`  - \`${mf}\``);
-    }
-  }
-  lines.push('', '## 提示词', '', prompt, '', '## Gemini Web 输出内容', '', responseText, '');
-  writeFileSync(filePath, lines.join('\n'), 'utf8');
-  return filePath;
 }
 
 const FIND_STOP_BUTTON_JS = `
@@ -1196,10 +903,21 @@ const FIND_STOP_BUTTON_JS = `
   })
 `;
 
+const FIND_CONTINUE_BUTTON_JS = `
+  Array.from(document.querySelectorAll('button')).find((button) => {
+    const rect = button.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || getComputedStyle(button).visibility === 'hidden') return false;
+    const label = (button.getAttribute('aria-label') || '') + ' ' + (button.innerText || '');
+    return /continue generating|继续生成|繼續生成/i.test(label);
+  })
+`;
+
+const COMPOSER_LOCK = 'gemini-web-studio.composer';
+
 async function reserveComposer(cdp) {
   const owner = randomUUID();
   const reserved = await cdp.evalJs(`((owner) => {
-    const key = Symbol.for('gemini-web-studio.composer');
+    const key = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
     if (globalThis[key]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS})) return false;
     globalThis[key] = { owner, expires: Date.now() + 15 * 60 * 1000 };
     return true;
@@ -1207,12 +925,137 @@ async function reserveComposer(cdp) {
   return reserved ? owner : null;
 }
 
-async function releaseComposer(cdp, owner) {
+async function releaseComposer(cdp, owner, timeoutMs = 15000) {
   if (!owner) return;
   await cdp.evalJs(`((owner) => {
-    const key = Symbol.for('gemini-web-studio.composer');
+    const key = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
     if (globalThis[key]?.owner === owner) delete globalThis[key];
-  })(${JSON.stringify(owner)})`, { awaitPromise: false }).catch(() => {});
+  })(${JSON.stringify(owner)})`, { awaitPromise: false, timeoutMs }).catch(() => {});
+}
+
+async function canCloseGeminiPage(cdp, expectedUrl, savedConversation, owner) {
+  return await cdp.evalJs(`((expectedUrl, savedConversation, owner) => {
+    const here = location.origin + location.pathname.replace(/\\/$/, '');
+    const lock = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
+    if (here !== expectedUrl || document.hasFocus()) return false;
+    if (globalThis[lock]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS}) || (${FIND_CONTINUE_BUTTON_JS})) return false;
+    if (document.querySelector('[aria-modal="true"], .cdk-overlay-pane [role="menu"]')) return false;
+
+    const input = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+    const composer = input?.closest('input-area-v2, input-area, .input-area, .input-area-container');
+    if (!composer || (input.value ?? input.textContent ?? '').replace(/[\\s\\u200B]+/g, '')) return false;
+    if (input.querySelector('img, video, audio, canvas')) return false;
+    if (composer.querySelector('uploader-file-preview, .file-preview-chip, mat-progress-spinner, mat-progress-bar, [role="progressbar"]')) return false;
+    if (Array.from(composer.querySelectorAll('input[type="file"]')).some((file) => file.files?.length)) return false;
+
+    const replies = document.querySelectorAll('model-response, [data-message-author-role="model"]');
+    const lastReply = replies[replies.length - 1];
+    const lastQuery = Array.from(document.querySelectorAll('user-query')).at(-1);
+    if (savedConversation) {
+      const inHistory = Array.from(document.querySelectorAll('a[aria-current="page"][href]'))
+        .some((link) => link.origin + link.pathname.replace(/\\/$/, '') === expectedUrl);
+      if (!inHistory || !lastReply || !lastQuery ||
+          !(lastQuery.compareDocumentPosition(lastReply) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+      const content = lastReply.querySelector('message-content, .markdown, .model-response-text');
+      if (!content?.textContent?.trim() && !content?.querySelector('img, video, audio')) return false;
+    } else if (lastQuery || lastReply) {
+      return false;
+    }
+
+    if (owner) globalThis[lock] = { owner, expires: Date.now() + 10000 };
+    return true;
+  })(${JSON.stringify(expectedUrl)}, ${savedConversation}, ${JSON.stringify(owner)})`, { awaitPromise: false, timeoutMs: 1800 });
+}
+
+async function pruneGeminiTabs(cfg, { keepRecent, dryRun = false, protectedTargetId } = {}) {
+  const keep = keepRecent ?? cfg.chrome.keepRecentChats ?? DEFAULT_CONFIG.chrome.keepRecentChats;
+  if (!Number.isSafeInteger(keep) || keep < 1) {
+    throw new Error('keepRecent 必须是大于或等于 1 的整数');
+  }
+  const port = Number(cfg.chrome.debugPort || DEFAULT_CONFIG.chrome.debugPort);
+  const tabs = await fetchJson(`http://127.0.0.1:${port}/json/list`, 3000);
+  // Chromium returns /json/list in descending last-activity order.
+  const pages = tabs.filter((tab) => tab.type === 'page' && tab.id && tab.webSocketDebuggerUrl);
+  const conversations = pages.filter((tab) => geminiChatUrl(tab.url));
+  const homes = pages.filter((tab) => geminiHomeUrl(tab.url));
+  const older = [...conversations.slice(keep), ...homes];
+  const result = { ok: true, dryRun, keepRecent: keep, conversationTabs: conversations.length, homeTabs: homes.length, eligible: 0, closed: 0, skipped: 0 };
+  if (!older.length) return result;
+
+  const browser = new CdpSession();
+  try {
+    const version = await fetchJson(`http://127.0.0.1:${port}/json/version`, 2000);
+    await browser.connect(version.webSocketDebuggerUrl, 1800);
+    const windowIds = await Promise.all(pages.map(async (page) => {
+      const info = await browser.send('Browser.getWindowForTarget', { targetId: page.id }, 1800).catch(() => null);
+      return info?.windowId;
+    }));
+    const firstByWindow = new Map();
+    const windowByTarget = new Map();
+    for (const [index, page] of pages.entries()) {
+      const windowId = windowIds[index];
+      if (windowId === undefined) continue;
+      windowByTarget.set(page.id, windowId);
+      if (!firstByWindow.has(windowId)) firstByWindow.set(windowId, page.id);
+    }
+    for (const tab of older) {
+      const windowId = windowByTarget.get(tab.id);
+      if (windowId === undefined || firstByWindow.get(windowId) === tab.id || tab.id === protectedTargetId) {
+        result.skipped += 1;
+        continue;
+      }
+      const page = new CdpSession();
+      const owner = dryRun ? null : randomUUID();
+      let reserved = false;
+      let closed = false;
+      try {
+        await page.connect(tab.webSocketDebuggerUrl, 1800);
+        const chatUrl = geminiChatUrl(tab.url);
+        reserved = await canCloseGeminiPage(page, chatUrl || geminiHomeUrl(tab.url), Boolean(chatUrl), owner);
+        if (!reserved) {
+          result.skipped += 1;
+          continue;
+        }
+        result.eligible += 1;
+        if (!dryRun) {
+          const response = await browser.send('Target.closeTarget', { targetId: tab.id }, 2500);
+          closed = response?.success === true;
+          if (closed) result.closed += 1;
+          else result.skipped += 1;
+        }
+      } catch {
+        result.skipped += 1;
+      } finally {
+        if (reserved && !closed) await releaseComposer(page, owner, 1500);
+        page.close();
+      }
+    }
+    return result;
+  } finally {
+    browser.close();
+  }
+}
+
+export async function cleanupGeminiTabs(args = {}) {
+  return await withLock(async () => {
+    const cfg = loadConfig();
+    const port = Number(cfg.chrome.debugPort || DEFAULT_CONFIG.chrome.debugPort);
+    if (!(await isChromeDebugReady(port))) {
+      return { ok: true, status: 'NOT_RUNNING', closed: 0 };
+    }
+    return await pruneGeminiTabs(cfg, { keepRecent: args.keepRecent, dryRun: args.dryRun === true });
+  });
+}
+
+async function pruneIdleTabsForTask(cfg, protectedTargetId) {
+  if (cfg.chrome.autoCloseIdleChats === false) return 0;
+  try {
+    const cleanup = await pruneGeminiTabs(cfg, { protectedTargetId });
+    return cleanup.closed;
+  } catch (err) {
+    process.stderr.write(`[gemini-web-studio] Could not prune idle tabs: ${err.message}\n`);
+    return 0;
+  }
 }
 
 export const EXTRACT_RESPONSE_JS = `(() => {
@@ -1274,7 +1117,10 @@ export const EXTRACT_RESPONSE_JS = `(() => {
       const langMatch = cls.match(/language-([a-z0-9_+-]+)/i);
       const lang = langMatch ? langMatch[1] : '';
       const raw = (codeEl ? codeEl.innerText : node.innerText) || '';
-      return '\\n\`\`\`' + lang + '\\n' + raw.replace(/\\n+$/, '') + '\\n\`\`\`\\n\\n';
+      const longest = (raw.match(/^ {0,3}\`{3,}/gm) || [])
+        .reduce((size, line) => Math.max(size, line.trimStart().length + 1), 3);
+      const fence = '\`'.repeat(longest);
+      return '\\n' + fence + lang + '\\n' + raw + (raw.endsWith('\\n') ? '' : '\\n') + fence + '\\n\\n';
     }
     if (tag === 'code') {
       if (node.closest('pre')) return node.innerText || '';
@@ -1296,6 +1142,9 @@ export const EXTRACT_RESPONSE_JS = `(() => {
     }
 
     const childrenMd = Array.from(node.childNodes).map(toMd).join('');
+    if (tag === 'a' && /^https?:\\/\\//i.test(node.href || '') && childrenMd.trim()) {
+      return '[' + childrenMd.trim() + '](<' + node.href.replace(/>/g, '%3E') + '>)';
+    }
     if (/^h[1-6]$/.test(tag)) {
       return '\\n' + '#'.repeat(Number(tag[1])) + ' ' + childrenMd.trim() + '\\n\\n';
     }
@@ -1318,7 +1167,7 @@ export const EXTRACT_RESPONSE_JS = `(() => {
     return childrenMd;
   }
 
-  let md = toMd(body).replace(/\\n{3,}/g, '\\n\\n').trim();
+  let md = toMd(body).trim();
   if (!md) {
     md = (body.innerText || '').trim();
   }
@@ -1606,36 +1455,44 @@ export async function askGeminiWeb(args = {}) {
 
   const returnMode = ['full', 'summary', 'path_only'].includes(args.returnMode)
     ? args.returnMode
-    : args.taskType === 'review' ? 'summary' : 'full';
+    : 'summary';
 
-  const { fullPrompt, contextBundleMarkdown, contextMeta } = buildPromptWithContext({
-    prompt,
-    contextFiles: args.contextFiles,
-    attachFiles: args.attachFiles,
-    gitDiff: args.gitDiff,
-    maxContextChars: args.maxContextChars,
-    contextMode: args.contextMode,
-    taskType: args.taskType,
-    returnMode,
-  });
+  let prepared;
+  try {
+    prepared = buildPromptWithContext({ ...args, prompt });
+  } catch (error) {
+    if (!error.status) throw error;
+    return { ok: false, status: error.status, message: error.message, ...error.details };
+  }
+  const { fullPrompt, contextBundleMarkdown, contextMeta } = prepared;
 
   const slug = slugifyTopic(args.title || prompt);
   const directUploadFiles = Array.isArray(args.uploadFiles)
-    ? args.uploadFiles.map((p) => String(p || '').trim()).filter(Boolean)
+    ? [...new Set(args.uploadFiles.map((p) => String(p || '').trim()).filter(Boolean).map((p) => resolve(p)))]
     : [];
+  for (const path of directUploadFiles) {
+    try {
+      if (statSync(path).isFile()) continue;
+    } catch {
+      // Report unusable files before opening Chrome.
+    }
+    return { ok: false, status: 'CONTEXT_UNAVAILABLE', message: '附件不存在或不可读，未发送。', source: path };
+  }
 
   return await withLock(async () => {
     const cfg = loadConfig();
     const options = chatOptions(cfg, args);
     const { launched } = await ensureChromeRunning(cfg, options.targetUrl);
-    const { cdp, status } = await getOrOpenGeminiPage(cfg, { ...options, launched, mustSelect: true });
+    const { cdp, status, targetId } = await getOrOpenGeminiPage(cfg, { ...options, launched, mustSelect: true });
     if (!cdp) {
       return { ok: false, status, message: '已打开多个 Gemini 标签页。使用 newChat 新开对话，或提供 chatUrl 续聊。' };
     }
+    let closedIdleTabs = 0;
     let tempBundlePath = null;
     let owner = null;
 
     try {
+      if (options.newChat) closedIdleTabs = await pruneIdleTabsForTask(cfg, targetId);
       let state = await inspectGeminiState(cdp);
       if (state?.hasInput && !state?.currentModel) {
         state = (await waitForGeminiReady(cdp, 5000)) || state;
@@ -1723,16 +1580,14 @@ export async function askGeminiWeb(args = {}) {
         throw new Error('无法聚焦 Gemini 输入框');
       }
 
-      for (const text of fullPrompt.match(/[\s\S]{1,4000}/gu) || []) {
-        await cdp.send('Input.insertText', { text });
-      }
+      await cdp.send('Input.insertText', { text: fullPrompt });
       await sleep(350);
 
       const inputVerified = await cdp.evalJs(
         `((expected) => {
           const input = document.activeElement;
           if (!input?.isContentEditable && input?.tagName !== 'TEXTAREA') return false;
-          const normalize = (value) => value.replace(/\\s+/g, ' ').trim();
+          const normalize = (value) => value.replace(/\\u200B/g, '').replace(/\\s+/g, ' ').trim();
           return normalize(input.value ?? input.innerText ?? '') === normalize(expected);
         })(${JSON.stringify(fullPrompt)})`,
         { awaitPromise: false },
@@ -1785,16 +1640,7 @@ export async function askGeminiWeb(args = {}) {
           if (stableTicks >= 2) {
             const continuation = await cdp.evalJs(
                 `((allowContinue) => {
-                  const isVisible = (el) => {
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
-                  };
-                  const btn = Array.from(document.querySelectorAll('button')).find((b) => {
-                    if (!isVisible(b)) return false;
-                    const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-                    return t.includes('continue generating') || t.includes('继续生成') || t.includes('繼續生成');
-                  });
+                  const btn = ${FIND_CONTINUE_BUTTON_JS};
                   if (!btn) return 'none';
                   if (!allowContinue || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return 'pending';
                   btn.click();
@@ -1828,26 +1674,35 @@ export async function askGeminiWeb(args = {}) {
         mediaFiles = await downloadResponseMedia(cdp, cfg, slug);
       }
 
-      const shouldSave = returnMode === 'path_only' ? true : args.saveNote !== false;
+      const shouldSave = returnMode !== 'full' || args.saveNote !== false;
       let savedNotePath = null;
+      let archive = { status: 'disabled' };
       if (shouldSave) {
-        savedNotePath = saveMarkdownNote(cfg, {
-          title: args.title || prompt.slice(0, 36),
-          taskType: args.taskType || '问答/调研',
-          url: finalHref,
-          model: modelInfo.actualModel,
-          prompt,
-          responseText: latestText,
-          mediaFiles,
-          contextMeta,
-          complete,
-        });
+        try {
+          const { notePath, ...destination } = saveMarkdownNote(cfg, {
+            title: args.title || prompt.slice(0, 36),
+            project: args.project || args.gitDiff?.cwd,
+            taskType: args.taskType || '问答/调研',
+            url: finalHref,
+            model: modelInfo.actualModel,
+            prompt,
+            responseText: latestText,
+            mediaFiles,
+            contextMeta,
+            complete,
+          });
+          savedNotePath = notePath;
+          archive = { status: 'saved', ...destination };
+        } catch (error) {
+          archive = { status: 'failed', reason: error.code || error.message, complete };
+        }
       }
 
-      return formatReturnPayload({
+      const result = formatReturnPayload({
         returnMode,
         maxReturnChars: args.maxReturnChars,
         savedNotePath,
+        archive,
         url: finalHref,
         actualModel: modelInfo.actualModel,
         requestedModel: modelInfo.requestedModel,
@@ -1856,6 +1711,9 @@ export async function askGeminiWeb(args = {}) {
         contextMeta,
         complete,
       });
+      if (complete && archive.status !== 'failed') closedIdleTabs += await pruneIdleTabsForTask(cfg, targetId);
+      if (closedIdleTabs) result.closedIdleTabs = closedIdleTabs;
+      return result;
     } finally {
       await releaseComposer(cdp, owner);
       if (tempBundlePath && existsSync(tempBundlePath)) {

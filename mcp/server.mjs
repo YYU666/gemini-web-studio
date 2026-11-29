@@ -3,10 +3,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   askGeminiWeb,
+  cleanupGeminiTabs,
   closeGeminiChrome,
   getGeminiWebStatus,
+  loadConfig,
   openGeminiWeb,
 } from './chrome-cdp.mjs';
+import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST_PATH = join(PLUGIN_ROOT, 'plugin.json');
@@ -52,13 +55,14 @@ const TOOLS = [
   {
     name: 'gemini_web_ask',
     description:
-      '按需调用 Gemini 网页版。提示词写目标、范围和所需结果即可，已授权的本地文件或 diff 通过路径直传。代码审阅默认回传摘要，长篇成品可只回传归档路径。',
+      '在 Gemini 网页执行任务，完整保存回复并默认返回简短回执。prompt 只写任务，已授权的代码、长文和 diff 用路径交给本地 MCP 直接作为附件上传。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
         prompt: { type: 'string', description: '写明目标、范围、关键约束和所需结果。文件正文或 diff 用对应参数传入。' },
         title: { type: 'string', description: '用于归档 Markdown 文件名与一级标题的简短主题名' },
+        project: { type: 'string', description: '归档的项目标识，便于检索。未填写时可从 gitDiff.cwd 取得。' },
         taskType: {
           type: 'string',
           enum: ['qa', 'research', 'design', 'media', 'review'],
@@ -82,7 +86,7 @@ const TOOLS = [
         contextMode: {
           type: 'string',
           enum: ['auto', 'file', 'inline'],
-          description: 'auto 默认。整条消息超过 12,000 字符时用 Markdown 附件。file 主动将附带材料放入附件。inline 超过上限会停止发送。',
+          description: 'auto 默认。文件和 diff 直接打包为 Markdown 附件，单独提示词超过 4,000 字符也使用附件。file 强制使用附件。inline 上限 12,000 字符。',
         },
         gitDiff: {
           type: 'object',
@@ -96,19 +100,19 @@ const TOOLS = [
               description: '可选限定文件/目录路径列表',
             },
             staged: { type: 'boolean', description: '是否改为读取 git diff --cached' },
-            stat: { type: 'boolean', description: '是否附带 git diff --stat 概览，默认 true' },
-            maxChars: { type: 'number', description: 'git diff 最大附加字符数（附件模式默认 1,200,000，内联模式默认 60,000）' },
+            stat: { type: 'boolean', description: '是否在回执附带 git diff --stat 概览，默认 true' },
+            maxChars: { type: 'number', description: 'git diff 字符预算，默认 1,200,000。超出预算会提示缩小范围并停止发送。' },
           },
           required: ['cwd'],
         },
         maxContextChars: {
           type: 'number',
-          description: 'contextFiles + gitDiff 合计最大字符预算（附件模式默认 1,500,000，内联模式默认 80,000）',
+          description: '任务和文本材料的合计字符预算，默认 1,500,000，上限 2,000,000。超出预算时停止发送。',
         },
         returnMode: {
           type: 'string',
           enum: ['full', 'summary', 'path_only'],
-          description: '审阅默认 summary，其他任务默认 full。path_only 强制保存并只回传归档路径和短预览。',
+          description: '默认 summary，回传简短摘录和归档路径。path_only 回传路径和短预览。full 显式回传更多正文。此设置独立于 Gemini 的输出要求。',
         },
         maxReturnChars: {
           type: 'number',
@@ -121,9 +125,48 @@ const TOOLS = [
         model: { type: 'string', description: '覆盖默认模型，默认 Neon High' },
         newChat: { type: 'boolean', description: '独立任务使用 true，在新标签页创建 Gemini 对话并发送' },
         chatUrl: { type: 'string', description: '续聊时传入上次结果的 Gemini 对话 url。与 newChat 二选一' },
-        saveNote: { type: 'boolean', description: '是否保存 Markdown 笔记，默认 true（path_only 模式下强制为 true）' },
+        saveNote: { type: 'boolean', description: '默认保存 Markdown 正文。summary、path_only 始终保存。显式 full 可选择不保存。' },
         downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
         timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，默认 180）' },
+      },
+    },
+  },
+  {
+    name: 'gemini_web_search_notes',
+    description: '按项目或关键词搜索本地和已绑定知识库中的 Gemini 归档，只返回匹配的笔记信息与路径。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '用空格分隔关键词，匹配标题、项目和正文' },
+        project: { type: 'string', description: '按项目名称或仓库路径过滤' },
+        limit: { type: 'integer', minimum: 1, maximum: 20, description: '最多返回的笔记数，默认 6' },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'gemini_web_read_note',
+    description: '按上次回执或搜索结果的绝对路径读取归档。首次返回章节目录，传入 section 可分页读取该节正文。',
+    inputSchema: {
+      type: 'object',
+      required: ['notePath'],
+      properties: {
+        notePath: { type: 'string', description: 'Gemini Markdown 归档绝对路径' },
+        section: { type: 'integer', minimum: 1, description: '章节编号。省略时只返回目录。' },
+        offset: { type: 'integer', minimum: 0, description: '分页位置，使用上次返回的 nextOffset' },
+        maxChars: { type: 'integer', minimum: 2, maximum: 6000, description: '读取正文时本页字符上限，默认 2400' },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'gemini_web_cleanup_tabs',
+    description: '清理专用 Chrome 中已完成的旧对话和空白 Gemini 标签页。保留各窗口当前页、最近对话、正在生成或有草稿的页面。dryRun 仅预览。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keepRecent: { type: 'integer', minimum: 1, description: '保留最近使用的对话数量，默认 4，可在 storage.config.json 配置' },
+        dryRun: { type: 'boolean', description: '只报告可关闭数量，不关闭标签页' },
       },
     },
   },
@@ -145,6 +188,12 @@ async function handleToolCall(name, args = {}) {
     payload = await getGeminiWebStatus();
   } else if (name === 'gemini_web_ask') {
     payload = await askGeminiWeb(args);
+  } else if (name === 'gemini_web_search_notes') {
+    payload = searchArchiveNotes(loadConfig(), args);
+  } else if (name === 'gemini_web_read_note') {
+    payload = readArchiveNote(loadConfig(), args);
+  } else if (name === 'gemini_web_cleanup_tabs') {
+    payload = await cleanupGeminiTabs(args);
   } else if (name === 'gemini_web_close') {
     payload = await closeGeminiChrome();
   } else {

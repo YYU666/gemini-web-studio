@@ -1,8 +1,8 @@
 {
   "name": "gemini-web-studio",
   "displayName": "Gemini Web Studio",
-  "version": "1.3.4",
-  "description": "Zero-dependency local Chrome MCP plugin for Google Antigravity 2.0: drive Gemini Web (Neon High) via a visible right-docked browser window with local file/git diff injection, compact return modes, media download, and Markdown archival.",
+  "version": "1.4.0",
+  "description": "Local Gemini Web MCP for Codex, Antigravity, and other stdio clients, with Markdown attachments, compact receipts, and searchable reply archives.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "YYU666",

@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-studio",
-  "version": "1.3.4",
+  "version": "1.4.0",
   "description": "按需使用独立 Chrome 将任务交给 Gemini 网页版。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

@@ -1,41 +1,20 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.3.4-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.4.0-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
 
-适用于 **Codex** 和 **Google Antigravity 2.0** 的本地 Chrome MCP 插件。按需打开独立的 Gemini 网页版，默认选择 `Neon High`，可将回复和素材归档到本地。
+一个可在 Codex、Google Antigravity、Claude Code 等本地 MCP 客户端中使用的 Gemini 网页插件。它把文件和 Git diff 直接送进 Gemini，将网页回复保存为 Markdown，并按需返回短回执或指定章节。
 
----
+## 工作方式
 
-## 为什么做这个插件？（相比内置视觉 `browser` 子代理）
-
-| 对比维度 | 内置视觉 `browser` 子代理 | Gemini Web Studio（Chrome CDP MCP） |
-| :--- | :--- | :--- |
-| **调用开销** | 每次交互需 **15 ~ 25 步**截屏看图决策 | **仅 1 次 MCP 工具调用**，**0 截屏、0 视觉 Token** |
-| **等待生成** | 生图 / 生视频期间需反复轮询截屏 | 本地 Node 静默轮询，等待期间 **0 Token 消耗** |
-| **代码终审省流** | Agent 须先把大段 diff 读入上下文再转发 | 支持 `contextFiles` 与只读 `gitDiff` 由本地 MCP 进程直传，配合 `returnMode: "summary" \| "path_only"` 省下双倍上下文 |
-| **同屏观察** | 内置右侧栏 | 独立 Chrome 窗口自动停靠屏幕右半侧，与左侧 Antigravity 并排实时可见 |
-| **登录隔离与稳定性** | 独立隔离会话 | 使用独立持久化 `chrome-profile/`（不传入 `--enable-automation`），一次手动登录后长期复用，且禁用自动翻译防 DOM 错词 |
-
----
-
-## 核心特性
-
-- **零依赖纯 Node.js ESM**：仅依赖 Node 22+ 原生 `fetch`、`WebSocket`、`execFileSync`，**无需 `npm install` 或 Playwright**。
-- **独立对话标签页**：`newChat: true` 在新标签页打开 Gemini 并发送，可以保留其他对话和正在生成的回复。续聊时用 `chatUrl` 指定上次调用返回的 `url`。
-- **语言无关的 SPA 自动选型**：通过 `button[data-test-id="bard-mode-menu-button"]`、`bard-mode-switcher` 等结构化选择器定位，默认请求 **`Neon High`**。
-- **防自动翻译污染**：冷启动前自动写入 `chrome-profile` 禁用翻译并附加 `--disable-features=Translate`，避免浏览器自动翻译篡改中文输出或模型选择器。
-- **短提示词、附件直传和精简回执**：
-  - `prompt` 写目标、范围和交付要求。已授权的文件或 diff 用 `contextFiles`、`gitDiff`，原始附件用 `uploadFiles`。续聊只补充本轮变化。
-  - 默认 `contextMode: "auto"`。提示词和材料合计超过 `12,000` 字符时转为 Markdown 附件，`file` 可主动打包材料。`inline` 超出该上限时停止发送。附件未就绪或输入框内容不完整时，插件会提示原因并停止发送。
-  - 代码审阅默认 `summary`，回传结论和要点。其他任务默认 `full`。长文档用 `path_only`，只回传归档路径和短预览。输出缩短时，`truncated` 标记回执状态，`savedNotePath` 指向本次捕获的正文。
-  - `autoContinue` 可在网页暂停时自动点击「继续生成」。到达等待上限或网页仍提示继续时，已读取的内容会标为 `PARTIAL`。
-- **干净 Markdown 提取**：支持代码围栏语言识别、GFM 表格转换，以及 KaTeX 公式读取 `<annotation encoding="application/x-tex">` 输出标准 `$...$` / `$$...$$`（避免 `.katex-mathml` 与 `.katex-html` 双份重复文本）。
-- **人工接管安全守则**：遇登录页、二次验证或人机验证（CAPTCHA）立即暂停返回 `AUTH_REQUIRED` / `VERIFICATION_REQUIRED`，绝不自动填密或绕过验证。
-
----
+- `prompt` 写任务目标、范围和交付要求。把已获授权的本地材料通过 `contextFiles`、`gitDiff` 或 `uploadFiles` 交给 MCP 处理。
+- `contextMode: "auto"` 将文件和 diff 打包为 Markdown 附件。单独提示词超过 4,000 字符时也走附件。`file` 强制使用附件，`inline` 的上限为 12,000 字符。
+- 文本材料加任务的默认预算为 1,500,000 字符，Git diff 默认上限为 1,200,000 字符。这些是插件的字符预算。超过预算会返回 `CONTEXT_BUDGET_EXCEEDED` 和相关材料范围，可按文件或 `gitDiff.paths` 分批重试。缺少指定材料会返回 `CONTEXT_UNAVAILABLE`。
+- 插件默认把网页捕获的正文完整保存，再返回 `summary` 短回执。`path_only` 给出归档路径和短预览，`full` 可显式返回更多正文。设置回执长度不会改变发给 Gemini 的任务要求。
+- 生成中断或等待超时时，已有正文标记为 `PARTIAL`。回执的 `truncated` 只表示回给 Agent 的内容较短。
+- 新任务使用 `newChat: true`，续聊使用 `chatUrl`。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
 
 ## 快速安装
 
@@ -79,6 +58,23 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 2. 插件会在屏幕右半侧拉起独立 Chrome 窗口（数据保存在插件目录 `chrome-profile/`，不会影响你的日常 Chrome）。
 3. 在弹出的 Chrome 窗口中**手动登录一次** Google 账号与二次验证。之后登录态会持久保存，后续调用自动复用。
 
+### Claude Code 和其他支持本地 stdio 的客户端
+
+将本仓库克隆到本机。在客户端的 MCP 设置中使用 `node` 启动仓库中的 `mcp/server.mjs`，填写实际的绝对路径。支持 `mcpServers` JSON 的客户端可以使用以下配置：
+
+```json
+{
+  "mcpServers": {
+    "gemini-web-studio": {
+      "command": "node",
+      "args": ["/absolute/path/to/gemini-web-studio/mcp/server.mjs"]
+    }
+  }
+}
+```
+
+通用配置默认读取仓库里的 `storage.config.json`，也可在 MCP 服务器的环境变量中设置 `GEMINI_WEB_STUDIO_CONFIG` 指向已有配置的绝对路径。想复用本机已登录的 Codex 专用窗口与配置，可以在同一 MCP 环境设置 `GEMINI_WEB_STUDIO_HOST=codex`。不同浏览器配置使用独立的 `chrome.profileDir` 和 `chrome.debugPort`。建议把客户端的工具超时设得比 `timeoutSeconds` 略长，给网页准备和归档留出时间。
+
 ---
 
 ## MCP 工具一览
@@ -87,7 +83,10 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 | :--- | :--- |
 | `gemini_web_open` | 启动或聚焦独立 Chrome，检查登录状态，支持打开新对话或指定对话 |
 | `gemini_web_status` | 只读检查 Chrome 运行状态、登录状态、当前模型及归档路径（不弹窗） |
-| `gemini_web_ask` | 单次调用 Gemini 网页版：支持 `contextFiles`、`gitDiff`、`returnMode`、媒体下载与自动保存 `.md` |
+| `gemini_web_ask` | 发送 Gemini 网页任务、上传材料并归档回复，默认返回简短回执 |
+| `gemini_web_search_notes` | 按关键词或项目搜索本地和已绑定知识库中的 Gemini 笔记 |
+| `gemini_web_read_note` | 查看笔记目录，或分页读取指定章节 |
+| `gemini_web_cleanup_tabs` | 关闭专用 Chrome 中已结束的旧 Gemini 对话和空白标签页，`dryRun: true` 仅预览数量 |
 | `gemini_web_close` | 优雅关闭由插件控制的独立 Chrome 窗口（不影响日常 Chrome） |
 
 ### `gemini_web_ask` 常用省额度调用示例
@@ -97,6 +96,7 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
   "prompt": "请对本次变更做代码终审，指出潜在 Bug、并发隐患与边界问题。",
   "title": "PR代码终审",
   "taskType": "review",
+  "project": "my-project",
   "newChat": true,
   "gitDiff": {
     "cwd": "/path/to/your/repo",
@@ -108,24 +108,34 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 
 开始独立任务时用 `newChat: true`。跨 Codex 线程续聊时，把原来的 Gemini 对话链接交给新线程，作为 `chatUrl` 传入。打开多个 Gemini 标签页时，发送任务需要指定其中一个对话，或新开对话。
 
+开启新对话或获得完整回复时，默认保留最近使用的 4 个 Gemini 对话标签页，并清理已结束的旧对话和空白标签页。各窗口当前页、正在生成或等待继续的对话，以及有草稿或附件的页面都会保留。关闭的对话仍可通过 Gemini 历史或原链接恢复。在 `storage.config.json` 里可用 `chrome.autoCloseIdleChats: false` 关闭自动清理，用 `chrome.keepRecentChats` 调整保留数量。也可以说「清理旧的 Gemini 标签页，保留最近 4 个」手动清理。
+
 ---
 
 ## 自定义配置与知识库绑定
 
-插件默认将笔记保存到 `~/GeminiWebAssets/notes/`，图片和视频保存到 `~/GeminiWebAssets/media/`。Codex 的配置路径见上方。Antigravity 可在其插件目录复制模板：
+笔记默认存入 `~/GeminiWebAssets/notes/`，图片和视频存入 `~/GeminiWebAssets/media/`。可复制 `storage.config.example.json` 到对应客户端的配置位置，再修改 `knowledgeBase`：
 
-```bash
-cp storage.config.example.json storage.config.json
+```json
+{
+  "knowledgeBase": {
+    "enabled": true,
+    "root": "/absolute/path/to/your/markdown-knowledge-base",
+    "notesSubdir": "docs/knowledge/gemini-web"
+  }
+}
 ```
 
-也可直接把你的本地知识库目录路径发给 Antigravity，让它帮你写入 `storage.config.json` 的 `knowledgeBase` 字段（开启后 `enabled: true`，所有 `.md` 笔记将自动归档至 `<root>/<notesSubdir>/`）。
+支持以文件夹接收 Markdown 的知识库，例如 Obsidian Vault 或项目资料库。归档写入 `<root>/<notesSubdir>/`。如果绑定目录不可用，插件会把正文保存在本地并在回执的 `archive.fallbackReason` 标明原因。第三方知识库自己的索引或导入配置由该知识库管理。插件可用 `gemini_web_search_notes` 直接搜索归档正文，只返回命中的笔记信息。
+
+拿到 `savedNotePath` 或搜索结果中的 `notePath` 后，可先调用 `gemini_web_read_note` 查看章节目录。传入 `section` 编号即可读取对应章节，较长章节用 `nextOffset` 分页。打开 Markdown 文件可直接阅读全文。
 
 ---
 
 ## 本地测试
 
 ```bash
-node --test tests/smoke.test.mjs
+node --test
 ```
 
 ---

@@ -7,6 +7,8 @@
     "debugPort": 9333,
     "url": "https://gemini.google.com/app",
     "defaultModel": "Neon High",
+    "autoCloseIdleChats": true,
+    "keepRecentChats": 4,
     "window": {
       "x": 1280,
       "y": 0,
@@ -16,9 +18,7 @@
   },
   "knowledgeBase": {
     "enabled": false,
-    "type": "markdown",
     "root": "",
-    "notesSubdir": "docs/knowledge/gemini-web",
-    "importScript": ""
+    "notesSubdir": "docs/knowledge/gemini-web"
   }
 }
