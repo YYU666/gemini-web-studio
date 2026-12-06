@@ -84,7 +84,7 @@ const TOOLS = [
             inScope: stringList,
             outOfScope: stringList,
             allowedPaths: { ...stringList, description: '可提出修改建议的文件或目录。空数组表示禁止对任何路径提修改建议。' },
-            referenceOnlyFiles: { ...stringList, description: '自动附带的只读 UTF-8 背景文件。' },
+            referenceOnlyFiles: { ...stringList, description: '自动附带的只读 UTF-8 背景文件，目录路径用于标记请求已提供的只读材料。' },
             strict: { type: 'boolean', default: true },
           },
         },

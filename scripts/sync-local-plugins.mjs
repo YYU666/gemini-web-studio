@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,8 @@ import { parseArgs } from 'node:util';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const SOURCE = resolve(dirname(SCRIPT), '..');
+const DEFAULT_CODEX_CACHE = join(process.env.CODEX_HOME || join(homedir(), '.codex'),
+  'plugins', 'cache', 'gemini-web-studio-local', 'gemini-web-studio');
 const COMMON_FILES = [
   'plugin.json', 'README.md', 'storage.config.example.json', 'assets/logo.svg', 'examples/AGENTS.auto.md',
   'mcp/archive.mjs', 'mcp/brief.mjs', 'mcp/chrome-cdp.mjs', 'mcp/context.mjs', 'mcp/server.mjs',
@@ -17,6 +19,7 @@ const HOST_FILES = {
   codex: [...COMMON_FILES, '.codex-plugin/plugin.json', '.mcp.json'],
 };
 const PROTECTED = ['storage.config.json', 'skills/zhixia-local-docs/'];
+const MCP_CONFIG = 'mcp_config.json';
 
 function checkedPath(path, kind, { missing = false } = {}) {
   const absolute = resolve(path);
@@ -44,9 +47,11 @@ function checkedPath(path, kind, { missing = false } = {}) {
 
 function identity(root) {
   const path = checkedPath(join(root, 'plugin.json'), 'file');
-  if (JSON.parse(readFileSync(path, 'utf8')).name !== 'gemini-web-studio') {
+  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  if (manifest.name !== 'gemini-web-studio') {
     throw new Error(`Expected a Gemini Web Studio installation: ${root}`);
   }
+  return manifest;
 }
 
 function whitelistPath(root, name) {
@@ -58,28 +63,38 @@ function whitelistPath(root, name) {
   return join(root, name);
 }
 
-export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true }) {
+export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true, overwriteMcpConfig = false, codexCacheRoot }) {
   const source = checkedPath(sourceRoot, 'directory');
-  identity(source);
+  const { version } = identity(source);
+  const useVersionedCache = !Object.hasOwn(targets, 'codex') && codexCacheRoot !== undefined;
+  const destinations = useVersionedCache ? { ...targets, codex: versionedCodexDir(version, codexCacheRoot) } : targets;
   const seen = [source];
   const plan = [];
-  for (const [host, target] of Object.entries(targets)) {
+  let newCacheDir;
+  for (const [host, target] of Object.entries(destinations)) {
     if (!Object.hasOwn(HOST_FILES, host)) throw new Error(`Unknown sync host: ${host}`);
-    const root = checkedPath(target, 'directory');
+    const existingRoot = checkedPath(target, 'directory', { missing: host === 'codex' && useVersionedCache });
+    const root = existingRoot || resolve(target);
     if (seen.some((path) => !relative(path, root))) throw new Error(`Duplicate sync root: ${root}`);
     seen.push(root);
-    identity(root);
+    if (existingRoot) identity(root);
+    else newCacheDir = root;
     for (const name of HOST_FILES[host]) {
       const contents = readFileSync(checkedPath(whitelistPath(source, name), 'file'));
       const destination = whitelistPath(root, name);
       const current = checkedPath(destination, 'file', { missing: true });
-      const action = !current ? 'add' : contents.equals(readFileSync(current)) ? 'unchanged' : 'update';
-      plan.push({ host, root, name, destination, contents, action });
+      const preserve = host === 'antigravity' && name === MCP_CONFIG && !overwriteMcpConfig;
+      const action = !current ? 'add' : preserve ? 'preserved' : contents.equals(readFileSync(current)) ? 'unchanged' : 'update';
+      plan.push({ host, root, name, destination, contents, action, preserve });
     }
   }
   if (!dryRun) {
-    for (const { action, destination, contents } of plan) {
-      if (action === 'unchanged') continue;
+    if (newCacheDir) {
+      checkedPath(dirname(newCacheDir), 'directory');
+      mkdirSync(newCacheDir);
+    }
+    for (const { action, destination, contents, preserve } of plan) {
+      if (action === 'unchanged' || action === 'preserved') continue;
       checkedPath(destination, 'file', { missing: true });
       const parent = dirname(destination);
       mkdirSync(parent, { recursive: true });
@@ -88,7 +103,16 @@ export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true }
       writeFileSync(temporary, contents, { flag: 'wx' });
       try {
         checkedPath(destination, 'file', { missing: true });
-        renameSync(temporary, destination);
+        if (preserve) {
+          // Publish a missing config atomically without overwriting one created after the plan.
+          try {
+            linkSync(temporary, destination);
+          } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+          }
+        } else {
+          renameSync(temporary, destination);
+        }
       } finally {
         rmSync(temporary, { force: true });
       }
@@ -97,25 +121,27 @@ export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true }
   return { dryRun, files: plan.map(({ host, root, name, action }) => ({ host, root, name, action })) };
 }
 
-function installedCodexDir() {
-  const base = checkedPath(join(process.env.CODEX_HOME || join(homedir(), '.codex'),
-    'plugins', 'cache', 'gemini-web-studio-local', 'gemini-web-studio'), 'directory');
-  const versions = readdirSync(base).filter((name) => /^\d+\.\d+\.\d+$/.test(name));
-  versions.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
-  if (!versions.length) throw new Error(`No installed Codex version under ${base}`);
-  return join(base, versions[0]);
+function versionedCodexDir(version, cacheRoot) {
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid package version for Codex cache');
+  return join(checkedPath(cacheRoot, 'directory'), version);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT) {
   try {
-    const { values } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, apply: { type: 'boolean' } } });
+    const { values } = parseArgs({ options: {
+      'dry-run': { type: 'boolean' }, apply: { type: 'boolean' },
+      'codex-dir': { type: 'string' }, 'overwrite-mcp-config': { type: 'boolean' },
+    } });
     if (values.apply && values['dry-run']) throw new Error('Choose --dry-run or --apply');
+    if (values['codex-dir'] !== undefined && !values['codex-dir'].trim()) throw new Error('--codex-dir requires a directory');
     const result = syncLocalPlugins({
       targets: {
         antigravity: join(homedir(), '.gemini', 'config', 'plugins', 'gemini-web-studio'),
-        codex: installedCodexDir(),
+        ...(values['codex-dir'] !== undefined && { codex: values['codex-dir'] }),
       },
       dryRun: !values.apply,
+      overwriteMcpConfig: values['overwrite-mcp-config'],
+      codexCacheRoot: DEFAULT_CODEX_CACHE,
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {

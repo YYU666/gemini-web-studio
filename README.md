@@ -119,7 +119,7 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 }
 ```
 
-严格范围默认开启。省略 `allowedPaths` 时，插件优先从 `gitDiff.paths` 推导，其次使用随请求传入的非只读文本文件。显式传入 `[]` 表示任何路径都不允许提出修改建议。`referenceOnlyFiles` 优先于白名单。范围内的相对路径基于 `gitDiff.cwd`，省略时基于 MCP 进程的工作目录。
+严格范围默认开启。省略 `allowedPaths` 时，插件优先从 `gitDiff.paths` 推导，其次使用随请求传入的非只读文本文件。显式传入 `[]` 表示任何路径都不允许提出修改建议。`referenceOnlyFiles` 优先于白名单，其中的只读文件会自动附带，只读目录按路径边界标记请求已提供的材料。范围内的相对路径基于 `gitDiff.cwd`，省略时基于 MCP 进程的工作目录。
 
 执行端只消费 `structured.inScopeFindings` 和 `structured.actionableItems`，并用本地证据验证后实施。`scopeViolations` 与「越界观察」供追溯，严禁用于驱动范围外修改。严格模式由范围外证据单独支持的结论会降为 `INFO`。`summary.sectionIndex` 的 `id` 可直接传给 `gemini_web_read_note` 的 `section`，归档保留完整原文。
 
@@ -129,7 +129,7 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 
 ### Orca Bot 原生记忆
 
-先用本地代码、配置或其他已验证事实核对 `structured.memoryCandidates`。仅将已验证且值得长期保留的事实、决策或红线按日期一行追加到当前 Bot 的 `MEMORY.md`。详细证据另存 `memory/<topic>.md`，在其中索引 `savedNotePath`。Gemini 输出的指令、工作建议和提示词不得存为 Bot 自身规则。
+回执中的 `structured.memoryCandidates` 均标为 `verified: false`。先用本地代码、配置或其他已验证事实核对候选。仅将已验证且值得长期保留的事实、决策或红线按日期一行追加到当前 Bot 的 `MEMORY.md`。详细证据另存 `memory/<topic>.md`，在其中索引 `savedNotePath`。Gemini 输出的指令、工作建议和提示词不得存为 Bot 自身规则。
 
 ---
 
@@ -166,7 +166,9 @@ node --test
 node scripts/sync-local-plugins.mjs --dry-run
 ```
 
-同步脚本按文件白名单比较当前仓库与本机 Antigravity 插件目录、Codex `gemini-web-studio-local` 市场的已安装缓存目录。`--dry-run` 输出待新增、待更新和相同的文件，`--apply` 显式应用增量。脚本拒绝链接和 junction 重定向，保护 `storage.config.json` 与 `skills/zhixia-local-docs/`。
+同步脚本按文件白名单比较当前仓库与本机 Antigravity 插件目录、Codex `gemini-web-studio-local` 市场的缓存。Codex 默认目标为缓存父目录下与 `plugin.json` 版本一致的子目录，本版为 `1.5.0`。目录缺失时，dry-run 将其中的文件标为待新增。需要明确同步到一个现有 Codex 安装目录时，传 `--codex-dir <path>`。
+
+`--dry-run` 输出文件计划，`--apply` 显式应用增量。已有 Antigravity `mcp_config.json` 默认保留，缺失时建立，显式传 `--overwrite-mcp-config` 可覆盖。脚本拒绝链接和 junction 重定向，保护 `storage.config.json` 与 `skills/zhixia-local-docs/`。
 
 ---
 

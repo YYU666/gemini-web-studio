@@ -72,6 +72,20 @@ function scopeList(value, name, { paths = false } = {}) {
   return [...new Set(value.map((item) => paths ? item.trim() : item.replace(/\s+/g, ' ').trim()).filter(Boolean))];
 }
 
+function gitDiffPaths(value = []) {
+  if (!Array.isArray(value) || value.some((path) => typeof path !== 'string' || /[\r\n\0]/.test(path))) {
+    throw new Error('非法的 gitDiff.paths 参数，须为路径字符串列表');
+  }
+  return value.map((path) => path.trim()).filter(Boolean);
+}
+
+function allowedPathKey(path, root) {
+  const key = canonicalScopePath(path, root);
+  const windowsRoot = process.platform === 'win32' || /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(root || process.cwd());
+  if (windowsRoot && (!key || /^[a-z]:(?![\\/])/i.test(path))) return null;
+  return /^(?:[a-z]:|\/\/[^/]+\/[^/]+)$/i.test(key) ? null : key;
+}
+
 export function normalizeScope(scope, { gitDiff, contextFiles = [], attachFiles = [] } = {}) {
   if (scope === undefined) return undefined;
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)) throw new Error('scope 必须是对象');
@@ -83,12 +97,14 @@ export function normalizeScope(scope, { gitDiff, contextFiles = [], attachFiles 
   const uniquePaths = (paths) => [...new Map(paths.map((path) => [canonicalScopePath(path, root), path])).values()];
   const referenceOnlyFiles = uniquePaths(scopeList(scope.referenceOnlyFiles, 'referenceOnlyFiles', { paths: true }));
   let allowedPaths = scope.allowedPaths === undefined ? undefined : uniquePaths(scopeList(scope.allowedPaths, 'allowedPaths', { paths: true }));
+  const diffPaths = gitDiffPaths(gitDiff?.paths);
   if (strict && allowedPaths === undefined) {
-    const diffPaths = (gitDiff?.paths || []).map((path) => path.trim()).filter(Boolean);
-    const referenceKeys = new Set(referenceOnlyFiles.map((path) => canonicalScopePath(path, root)));
-    const targetPaths = [...contextFiles, ...attachFiles].filter((path) => !referenceKeys.has(canonicalScopePath(path, root)));
+    const targetPaths = [...contextFiles, ...attachFiles].filter((path) => !scopePathViolation({ root, referenceOnlyFiles }, path));
     const inferred = diffPaths.length ? diffPaths : targetPaths;
     if (inferred.length) allowedPaths = uniquePaths(inferred);
+  }
+  if (allowedPaths?.some((path) => allowedPathKey(path, root) === null)) {
+    throw new Error('scope.allowedPaths 不可包含 Windows 盘根或共享根目录');
   }
   return {
     goal: scope.goal?.replace(/\s+/g, ' ').trim() || '',
@@ -101,11 +117,11 @@ export function normalizeScope(scope, { gitDiff, contextFiles = [], attachFiles 
 export function scopePathViolation(scope, path) {
   if (!scope) return null;
   const candidate = canonicalScopePath(path, scope.root);
-  const key = (value) => canonicalScopePath(value, scope.root);
-  if (scope.referenceOnlyFiles?.some((file) => candidate === key(file))) return 'reference_only';
-  if (scope.allowedPaths !== undefined && !scope.allowedPaths.some((path) => {
-    const allowed = key(path);
-    return candidate === allowed || candidate.startsWith(`${allowed}/`);
+  const coveredBy = (key) => candidate === key || candidate.startsWith(`${key}/`);
+  if (scope.referenceOnlyFiles?.some((file) => coveredBy(canonicalScopePath(file, scope.root)))) return 'reference_only';
+  if (scope.allowedPaths !== undefined && !scope.allowedPaths.some((entry) => {
+    const allowed = allowedPathKey(entry, scope.root);
+    return allowed !== null && !/^[a-z]:(?![\\/])/i.test(path) && coveredBy(allowed);
   })) return 'outside_allowed_paths';
   return null;
 }
@@ -123,7 +139,7 @@ export function buildScopeLockBlock(scope) {
   ].join('\n\n');
 }
 
-function splitScopedDiff(diff, scope, unavailable) {
+function splitScopedDiff(diff, scope, repoRoot, unavailable) {
   if (!diff) return [];
   const boundary = diff.indexOf('\0\0');
   if (boundary < 0) unavailable('gitDiff', '无法识别 Git diff 的文件边界。');
@@ -135,7 +151,7 @@ function splitScopedDiff(diff, scope, unavailable) {
     const pathCount = / [RC]\d+$/.test(status) ? 2 : 1;
     const paths = records.slice(index, index += pathCount);
     if (!status.startsWith(':') || paths.length !== pathCount) unavailable('gitDiff', '无法识别 Git diff 的文件。');
-    groups.push(paths.some((path) => scopePathViolation(scope, path)));
+    groups.push(paths.some((path) => scopePathViolation(scope, resolve(repoRoot, path))));
   }
   if (groups.length !== patches.length) unavailable('gitDiff', '无法将所有 Git diff 片段分配到对应文件。');
   return [false, true].flatMap((readonly) => {
@@ -205,14 +221,19 @@ export function buildPromptWithContext({
   }
 
   if (used > budget) outOfBudget('prompt', used);
-  const files = new Map([...contextFiles, ...attachFiles, ...(scope?.referenceOnlyFiles || [])].map((file) => {
-    const path = resolve(scope?.root || process.cwd(), file);
-    return [canonicalScopePath(path), path];
-  }));
-  for (const path of files.values()) {
+  const files = new Map();
+  for (const [paths, referenceRule] of [[contextFiles.concat(attachFiles), false], [scope?.referenceOnlyFiles || [], true]]) {
+    for (const file of paths) {
+      const path = resolve(scope?.root || process.cwd(), file);
+      const key = canonicalScopePath(path);
+      if (!referenceRule || !files.has(key)) files.set(key, { path, referenceRule });
+    }
+  }
+  for (const { path, referenceRule } of files.values()) {
     let buffer;
     try {
       const info = statSync(path);
+      if (referenceRule && info.isDirectory()) continue;
       if (!info.isFile()) unavailable(path, '路径不是常规文件');
       if (info.size > (budget - used) * 3) {
         outOfBudget(path, used + Math.ceil(info.size / 3));
@@ -241,26 +262,35 @@ export function buildPromptWithContext({
     if (!cwd) unavailable('gitDiff', '请提供 Git 仓库路径。');
     const range = String(gitDiff.range || '').trim();
     if (range.startsWith('-')) throw new Error('非法的 gitDiff.range 参数');
-    const paths = (gitDiff.paths || []).map((path) => String(path).trim()).filter(Boolean);
+    const paths = gitDiffPaths(gitDiff.paths);
     if (paths.some((path) => path.startsWith('-'))) throw new Error('非法的 gitDiff.paths 参数');
     const diffLimit = textBudget(gitDiff.maxChars, DEFAULT_DIFF_BUDGET, 2000000);
     const args = ['diff', '--no-color', '--no-ext-diff', '--no-textconv'];
     if (gitDiff.staged) args.push('--cached');
     else if (range) args.push(range);
     const tail = ['--', ...paths];
-    const readDiff = (options, maxBuffer) => execFileSync('git', [...args, ...options, ...tail], {
+    const readGit = (gitArgs, maxBuffer) => execFileSync('git', gitArgs, {
       cwd, encoding: 'utf8', maxBuffer, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const readDiff = (options, maxBuffer) => readGit([...args, ...options, ...tail], maxBuffer);
     const partition = scope && (scope.allowedPaths !== undefined || scope.referenceOnlyFiles.length);
     let diff;
     try {
-      diff = readDiff(partition ? ['--raw', '-z', '--patch', '--submodule=short'] : [],
+      diff = readDiff(partition ? ['--raw', '-z', '--patch', '--submodule=short', '--no-relative'] : [],
         Math.min(diffLimit, budget - used) * 3 + 65536);
     } catch (error) {
       if (error.code === 'ENOBUFS') outOfBudget('gitDiff', Math.min(diffLimit, budget - used) + 1, Math.min(diffLimit, budget - used));
       unavailable('gitDiff', `git diff 失败 (${error.code || error.status || 'unknown'})`);
     }
-    const patches = partition ? splitScopedDiff(diff, scope, unavailable) : [{ text: diff, readonly: false }];
+    let repoRoot = cwd;
+    if (partition && diff) {
+      try {
+        repoRoot = readGit(['rev-parse', '--show-toplevel'], 65536).replace(/\r?\n$/, '') || cwd;
+      } catch {
+        // Use the requested cwd if Git cannot report the repository root.
+      }
+    }
+    const patches = partition ? splitScopedDiff(diff, scope, repoRoot, unavailable) : [{ text: diff, readonly: false }];
     gitDiffChars = patches.reduce((chars, patch) => chars + patch.text.length, 0);
     if (gitDiffChars > diffLimit) outOfBudget('gitDiff', gitDiffChars, diffLimit);
     if (diff.length) {

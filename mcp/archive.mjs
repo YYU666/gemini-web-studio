@@ -73,7 +73,8 @@ export function saveMarkdownNote(cfg, {
   ];
   if (projectName) lines.push(`- **项目**：${projectName}`);
   if (scope) {
-    lines.push(`- **范围目标**：${scopeMetadata.scopeGoal}`, `- **严格范围**：${scopeMetadata.strictScope ? '是' : '否'}`);
+    if (scopeMetadata.scopeGoal) lines.push(`- **范围目标**：${scopeMetadata.scopeGoal}`);
+    lines.push(`- **严格范围**：${scopeMetadata.strictScope ? '是' : '否'}`);
   }
   if (!complete) lines.push('- **回复状态**：归档时回复尚未完整生成。');
   for (const file of [...(contextMeta?.filesAttached || []), ...(contextMeta?.uploadedFiles || [])]) {
