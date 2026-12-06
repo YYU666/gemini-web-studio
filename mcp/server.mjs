@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import {
   askGeminiWeb,
   cleanupGeminiTabs,
   closeGeminiChrome,
+  configureRuntime,
   getGeminiWebStatus,
   loadConfig,
   openGeminiWeb,
@@ -25,8 +27,10 @@ function getServerVersion() {
   } catch {
     // ignore
   }
-  return '1.2.0';
+  return '1.5.0';
 }
+
+const stringList = { type: 'array', items: { type: 'string' } };
 
 const TOOLS = [
   {
@@ -72,6 +76,19 @@ const TOOLS = [
           type: 'boolean',
           description: '仅当用户明确要求限制 Gemini 正文的字数或条数时设为 true。默认 false；简短回执请使用 returnMode。',
         },
+        scope: {
+          type: 'object',
+          description: '二审和定向调研的范围锁。严格模式下，未提供 allowedPaths 时优先使用 gitDiff.paths，其次使用非只读 contextFiles。',
+          properties: {
+            goal: { type: 'string' },
+            inScope: stringList,
+            outOfScope: stringList,
+            allowedPaths: { ...stringList, description: '可提出修改建议的文件或目录。空数组表示禁止对任何路径提修改建议。' },
+            referenceOnlyFiles: { ...stringList, description: '自动附带的只读 UTF-8 背景文件。' },
+            strict: { type: 'boolean', default: true },
+          },
+        },
+        responseFormat: { type: 'string', enum: ['markdown', 'bot_brief'], default: 'markdown' },
         contextFiles: {
           type: 'array',
           items: { type: 'string' },
@@ -360,4 +377,6 @@ function startStdioServer() {
   process.stdin.resume();
 }
 
+const { values } = parseArgs({ options: { config: { type: 'string' }, host: { type: 'string' } } });
+configureRuntime({ configPath: values.config, host: values.host });
 startStdioServer();

@@ -4,24 +4,31 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameS
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveNotesDir, saveMarkdownNote, slugifyTopic, todayStr } from './archive.mjs';
+import { noteSections, resolveNotesDir, saveMarkdownNote, slugifyTopic, todayStr } from './archive.mjs';
+import { briefSummary, extractStructuredBrief, hasBriefSections, omitOutOfScopeSections } from './brief.mjs';
 import { buildPromptWithContext } from './context.mjs';
 
+export { extractStructuredBrief } from './brief.mjs';
 export { buildPromptWithContext } from './context.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const isCodex = process.env.GEMINI_WEB_STUDIO_HOST === 'codex';
-const dataDir = isCodex ? join(homedir(), '.gemini-web-studio', 'codex') : PLUGIN_ROOT;
-const configOverride = process.env.GEMINI_WEB_STUDIO_CONFIG;
-const CONFIG_PATH = configOverride ? resolve(configOverride) : join(dataDir, 'storage.config.json');
+let runtime = {};
+
+export function configureRuntime({ configPath, host } = {}) {
+  if (host !== undefined && !['default', 'codex'].includes(host)) throw new Error('--host 须为 default 或 codex');
+  if (configPath !== undefined && (typeof configPath !== 'string' || !configPath.trim())) {
+    throw new Error('--config 须指定配置文件路径');
+  }
+  runtime = { configPath: configPath === undefined ? undefined : resolve(configPath), host };
+}
 
 const DEFAULT_CONFIG = {
   localNotesDir: join(homedir(), 'GeminiWebAssets', 'notes'),
   mediaArchiveDir: join(homedir(), 'GeminiWebAssets', 'media'),
   chrome: {
     executablePath: '',
-    profileDir: join(dataDir, 'chrome-profile'),
-    debugPort: isCodex ? 9334 : 9333,
+    profileDir: join(PLUGIN_ROOT, 'chrome-profile'),
+    debugPort: 9333,
     url: 'https://gemini.google.com/app',
     defaultModel: 'Neon High',
     autoCloseIdleChats: true,
@@ -53,20 +60,29 @@ function nonEmpty(val, fallback) {
 }
 
 export function loadConfig() {
+  const isCodex = (runtime.host ?? process.env.GEMINI_WEB_STUDIO_HOST) === 'codex';
+  const dataDir = isCodex ? join(homedir(), '.gemini-web-studio', 'codex') : PLUGIN_ROOT;
+  const configOverride = runtime.configPath ?? process.env.GEMINI_WEB_STUDIO_CONFIG;
+  const configPath = configOverride ? resolve(configOverride) : join(dataDir, 'storage.config.json');
+  const defaults = {
+    ...DEFAULT_CONFIG,
+    chrome: { ...DEFAULT_CONFIG.chrome, profileDir: join(dataDir, 'chrome-profile'), debugPort: isCodex ? 9334 : 9333 },
+  };
   try {
-    if (existsSync(CONFIG_PATH)) {
-      const raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+    if (existsSync(configPath)) {
+      const raw = JSON.parse(readFileSync(configPath, 'utf8'));
       const rawChrome = raw.chrome || {};
       return {
-        ...DEFAULT_CONFIG,
+        ...defaults,
         ...raw,
         localNotesDir: nonEmpty(raw.localNotesDir, DEFAULT_CONFIG.localNotesDir),
         mediaArchiveDir: nonEmpty(raw.mediaArchiveDir, DEFAULT_CONFIG.mediaArchiveDir),
         chrome: {
-          ...DEFAULT_CONFIG.chrome,
+          ...defaults.chrome,
           ...rawChrome,
+          debugPort: rawChrome.debugPort || defaults.chrome.debugPort,
           executablePath: nonEmpty(rawChrome.executablePath, DEFAULT_CONFIG.chrome.executablePath),
-          profileDir: nonEmpty(rawChrome.profileDir, DEFAULT_CONFIG.chrome.profileDir),
+          profileDir: nonEmpty(rawChrome.profileDir, defaults.chrome.profileDir),
           url: nonEmpty(rawChrome.url, DEFAULT_CONFIG.chrome.url),
           defaultModel: nonEmpty(rawChrome.defaultModel, DEFAULT_CONFIG.chrome.defaultModel),
           window: {
@@ -84,8 +100,8 @@ export function loadConfig() {
     if (configOverride) throw new Error(`无法读取 MCP 指定的配置：${err.message}`, { cause: err });
     process.stderr.write(`[gemini-web-studio] Failed to read storage.config.json: ${err.message}\n`);
   }
-  if (configOverride) throw new Error(`MCP 指定的配置文件不存在：${CONFIG_PATH}`);
-  return structuredClone(DEFAULT_CONFIG);
+  if (configOverride) throw new Error(`MCP 指定的配置文件不存在：${configPath}`);
+  return structuredClone(defaults);
 }
 
 function resolveChromeExecutable(cfg) {
@@ -859,11 +875,12 @@ function toOneLineGitStat(statOut) {
 function compactContextMeta(meta, mode) {
   if (!meta || typeof meta !== 'object') return meta;
   if (mode !== 'summary' && mode !== 'path_only') return meta;
-  const { filesAttached = [], uploadedFiles = [], warnings = [], ...rest } = meta;
+  const { filesAttached = [], referenceFilesAttached, uploadedFiles = [], warnings = [], ...rest } = meta;
   const preview = (values) => values.slice(0, 4).map((value) => String(value).slice(0, 180));
   return {
     ...rest,
     filesAttached: preview(filesAttached),
+    ...(referenceFilesAttached && { referenceFilesAttached: preview(referenceFilesAttached), referenceFileCount: referenceFilesAttached.length }),
     uploadedFiles: preview(uploadedFiles),
     warnings: preview(warnings),
     fileCount: filesAttached.length,
@@ -873,18 +890,12 @@ function compactContextMeta(meta, mode) {
   };
 }
 
-function buildStructuredSummary(fullText, cap) {
-  const lines = fullText.split(/\r?\n/);
-  const headings = lines
-    .map((l) => l.trim())
-    .filter((l) => /^#{1,4}\s+/.test(l))
-    .slice(0, 15)
-    .map((heading) => heading.slice(0, 120));
-
+function summarizeText(fullText, cap) {
   if (fullText.length <= cap) {
-    return { responseText: fullText, headings, truncated: false };
+    return fullText;
   }
 
+  const lines = fullText.split(/\r?\n/);
   // 1. Lead conclusion section: up to the 2nd heading or ~55% of budget (respecting line boundaries)
   const leadCap = Math.min(cap, Math.max(160, Math.min(480, Math.floor(cap * 0.55))));
   const leadLines = [];
@@ -938,11 +949,7 @@ function buildStructuredSummary(fullText, cap) {
     }
   }
 
-  return {
-    responseText: composed,
-    headings,
-    truncated: true,
-  };
+  return composed;
 }
 
 export function formatReturnPayload({
@@ -957,10 +964,15 @@ export function formatReturnPayload({
   mediaFiles = [],
   contextMeta = null,
   complete = true,
+  scope,
+  responseFormat = 'markdown',
+  taskType,
 }) {
   const mode = ['full', 'summary', 'path_only'].includes(returnMode) ? returnMode : 'summary';
   const fullText = String(responseText || '');
-  const singleLinePreview = fullText.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const structured = scope || responseFormat === 'bot_brief' ? extractStructuredBrief(fullText, scope, { savedNotePath }) : null;
+  const useBrief = structured && (responseFormat === 'bot_brief' || taskType === 'review' ||
+    structured.outOfScopeCount > 0 || hasBriefSections(fullText));
   const effectiveMeta = compactContextMeta(contextMeta, mode);
   const common = {
     ok: archive?.status !== 'failed',
@@ -977,22 +989,27 @@ export function formatReturnPayload({
   };
 
   if (mode === 'path_only') {
+    const previewText = useBrief ? briefSummary(structured) : fullText;
     return {
       ...common,
       truncated: fullText.length > 0,
-      preview: singleLinePreview,
+      preview: previewText.replace(/\s+/g, ' ').trim().slice(0, 180),
       responseText: null,
     };
   }
 
   if (mode === 'summary') {
     const cap = Math.min(Math.max(Number(maxReturnChars || 900), 120), 6000);
-    const structured = buildStructuredSummary(fullText, cap);
+    const safeSections = omitOutOfScopeSections(fullText, scope);
+    const summary = summarizeText(useBrief ? briefSummary(structured) : safeSections, cap);
     return {
       ...common,
-      headings: structured.headings,
-      truncated: structured.truncated,
-      responseText: structured.responseText,
+      headings: noteSections(safeSections).filter(({ level }) => level > 0 && level <= 4).slice(0, 15)
+        .map(({ start, end }) => safeSections.slice(start, end).split('\n', 1)[0].trim().slice(0, 120)),
+      sectionIndex: noteSections(fullText).slice(0, 20).map(({ id, title, level, chars }) => ({ id, title, level, chars })),
+      truncated: summary.length < fullText.length,
+      responseText: summary,
+      ...(structured && { structured }),
     };
   }
 
@@ -1002,6 +1019,7 @@ export function formatReturnPayload({
     ...common,
     truncated: isTruncated,
     responseText: fullText.slice(0, fullCap),
+    ...(structured && { structured }),
   };
 }
 
@@ -1614,7 +1632,7 @@ export async function askGeminiWeb(args = {}) {
     if (!error.status) throw error;
     return { ok: false, status: error.status, message: error.message, ...error.details };
   }
-  const { fullPrompt, contextBundleMarkdown, contextMeta } = prepared;
+  const { fullPrompt, contextBundleMarkdown, contextMeta, scope } = prepared;
 
   const slug = slugifyTopic(args.title || prompt);
   const directUploadFiles = Array.isArray(args.uploadFiles)
@@ -1851,6 +1869,7 @@ export async function askGeminiWeb(args = {}) {
             mediaFiles,
             contextMeta,
             complete,
+            scope,
           });
           savedNotePath = notePath;
           archive = { status: 'saved', ...destination };
@@ -1871,6 +1890,9 @@ export async function askGeminiWeb(args = {}) {
         mediaFiles,
         contextMeta,
         complete,
+        scope,
+        responseFormat: args.responseFormat,
+        taskType: args.taskType,
       });
       const closedIdleTabs = complete && archive.status !== 'failed' ? await pruneIdleTabsForTask(cfg, targetId) : 0;
       if (closedIdleTabs) result.closedIdleTabs = closedIdleTabs;

@@ -55,13 +55,14 @@ export function resolveNotesDir(cfg) {
 }
 
 export function saveMarkdownNote(cfg, {
-  title, project, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta, complete,
+  title, project, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta, complete, scope,
 }) {
   const date = todayStr();
   const name = singleLine(title || prompt) || 'Gemini';
   const projectName = singleLine(project, 260);
+  const scopeMetadata = scope ? { scopeGoal: singleLine(scope.goal, 512), strictScope: scope.strict ?? true } : {};
   const metadata = JSON.stringify({
-    title: name, project: projectName, taskType, url, date, complete, responseChars: responseText.length,
+    title: name, project: projectName, taskType, url, date, complete, ...scopeMetadata, responseChars: responseText.length,
   }).replace(/[<>]/g, (character) => character === '<' ? '\\u003c' : '\\u003e');
   const lines = [
     `# ${name}`, `<!-- gemini-web-studio ${metadata} -->`, '',
@@ -71,6 +72,9 @@ export function saveMarkdownNote(cfg, {
     `- **使用模型**：${singleLine(model) || 'unknown'}`,
   ];
   if (projectName) lines.push(`- **项目**：${projectName}`);
+  if (scope) {
+    lines.push(`- **范围目标**：${scopeMetadata.scopeGoal}`, `- **严格范围**：${scopeMetadata.strictScope ? '是' : '否'}`);
+  }
   if (!complete) lines.push('- **回复状态**：归档时回复尚未完整生成。');
   for (const file of [...(contextMeta?.filesAttached || []), ...(contextMeta?.uploadedFiles || [])]) {
     lines.push(`- **材料**：${singleLine(file, 512)}`);
@@ -150,14 +154,15 @@ function parseNote(path, roots) {
   };
 }
 
-function noteSections(body) {
+export function noteSections(body) {
   const sections = [];
   let start = 0;
   let title = '开头';
   let level = 0;
   let offset = 0;
   let fence = null;
-  for (const line of body.split('\n')) {
+  for (const rawLine of body.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
     const boundary = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     const heading = !fence && line.match(/^ {0,3}(#{1,6})[ \t]+(.+)$/);
     if (boundary) {
@@ -170,7 +175,7 @@ function noteSections(body) {
       level = heading[1].length;
       start = offset;
     }
-    offset += line.length + 1;
+    offset += rawLine.length + 1;
   }
   sections.push({ title: sections.length || level ? title : '正文', level, start, end: body.length });
   return sections.map(({ title, level, start, end }, index) => ({

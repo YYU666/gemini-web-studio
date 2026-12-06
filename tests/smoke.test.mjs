@@ -230,7 +230,8 @@ test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) 
   const { mcpServers } = JSON.parse(readFileSync(join(REPO_ROOT, '.mcp.json'), 'utf8'));
   const server = mcpServers['gemini-web-studio'];
   await new Promise((resolveDone, rejectDone) => {
-    const child = spawn(server.command, server.args, {
+    const stub = 'data:text/javascript,' + encodeURIComponent('globalThis.fetch = async () => { throw Error("Fixture: no Chrome"); };');
+    const child = spawn(server.command, ['--import', stub, ...server.args], {
       cwd: resolve(REPO_ROOT, server.cwd),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...server.env, GEMINI_WEB_STUDIO_CONFIG: configPath },
@@ -271,7 +272,7 @@ test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) 
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.4.3');
+        assert.equal(lines[0].result.serverInfo.version, '1.5.0');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',
@@ -283,6 +284,8 @@ test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) 
           'gemini_web_close',
         ]);
         const askProps = lines[1].result.tools[2].inputSchema.properties;
+        assert.equal(askProps.scope.properties.strict.default, true);
+        assert.deepEqual(askProps.responseFormat.enum, ['markdown', 'bot_brief']);
         assert.ok(
           askProps.contextFiles &&
             askProps.uploadFiles &&

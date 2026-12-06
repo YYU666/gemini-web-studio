@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { syncLocalPlugins } from '../scripts/sync-local-plugins.mjs';
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'gws-sync-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function installation(host) {
+    const directory = join(root, host);
+    mkdirSync(join(directory, 'skills', 'zhixia-local-docs'), { recursive: true });
+    writeFileSync(join(directory, 'plugin.json'), '{"name":"gemini-web-studio","version":"0.0.0"}');
+    writeFileSync(join(directory, 'storage.config.json'), 'local-storage-sentinel');
+    writeFileSync(join(directory, 'skills', 'zhixia-local-docs', 'SKILL.md'), 'local-skill-sentinel');
+    return directory;
+  }
+  return { root, antigravity: installation('antigravity'), codex: installation('codex') };
+}
+
+test('sync dry run plans only allowlisted files and fixture apply is incremental with protected paths preserved', (t) => {
+  const { antigravity, codex } = fixture(t);
+  const targets = { antigravity, codex };
+  const preview = syncLocalPlugins({ targets, dryRun: true });
+  assert.ok(preview.files.some(({ name, host, action }) => name === 'mcp/brief.mjs' && host === 'antigravity' && action === 'add'));
+  assert.ok(preview.files.some(({ name, host, action }) => name === 'plugin.json' && host === 'codex' && action === 'update'));
+  assert.ok(!preview.files.some(({ name }) => name === 'storage.config.json' || name.startsWith('skills/zhixia-local-docs/')));
+  assert.ok(!existsSync(join(antigravity, 'mcp')));
+  assert.match(readFileSync(join(codex, 'plugin.json'), 'utf8'), /0\.0\.0/);
+
+  assert.deepEqual(syncLocalPlugins({ targets, dryRun: false }).files, preview.files);
+  assert.ok(syncLocalPlugins({ targets }).files.every(({ action }) => action === 'unchanged'));
+  assert.ok(existsSync(join(codex, '.codex-plugin', 'plugin.json')));
+  assert.ok(!existsSync(join(antigravity, '.codex-plugin')));
+  for (const directory of Object.values(targets)) {
+    assert.equal(readFileSync(join(directory, 'storage.config.json'), 'utf8'), 'local-storage-sentinel');
+    assert.equal(readFileSync(join(directory, 'skills', 'zhixia-local-docs', 'SKILL.md'), 'utf8'), 'local-skill-sentinel');
+  }
+});
+
+test('sync refuses redirected destination roots, directory junctions, and hardlinked allowlisted files', (t) => {
+  const { root, codex, antigravity } = fixture(t);
+  const alias = join(root, 'alias');
+  symlinkSync(codex, alias, 'junction');
+  assert.throws(() => syncLocalPlugins({ targets: { codex: alias } }), /Redirected path/);
+
+  const protectedDir = join(codex, 'skills', 'zhixia-local-docs');
+  symlinkSync(protectedDir, join(codex, 'skills', 'gemini-web'), 'junction');
+  assert.throws(() => syncLocalPlugins({ targets: { antigravity, codex }, dryRun: false }), /Redirected path/);
+  assert.ok(!existsSync(join(antigravity, 'mcp')), 'all destinations are checked before any write');
+
+  linkSync(join(antigravity, 'storage.config.json'), join(antigravity, 'README.md'));
+  assert.throws(() => syncLocalPlugins({ targets: { antigravity } }), /Unexpected path type/);
+  assert.equal(readFileSync(join(protectedDir, 'SKILL.md'), 'utf8'), 'local-skill-sentinel');
+  assert.equal(readFileSync(join(antigravity, 'storage.config.json'), 'utf8'), 'local-storage-sentinel');
+});
