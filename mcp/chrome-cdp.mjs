@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,9 +149,39 @@ async function ensureChromeRunning(cfg, targetUrl) {
     return { launched: false, port };
   }
 
-  const exe = resolveChromeExecutable(cfg);
   const profileDir = cfg.chrome?.profileDir || DEFAULT_CONFIG.chrome.profileDir;
   mkdirSync(profileDir, { recursive: true });
+  const guard = join(profileDir, 'gemini-web-studio-chrome-starting');
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    if (await isChromeDebugReady(port)) return { launched: false, port };
+    try {
+      writeFileSync(guard, String(process.pid), { flag: 'wx' });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const info = statSync(guard, { throwIfNoEntry: false });
+      if (info && Date.now() - info.mtimeMs > 60000) {
+        try {
+          unlinkSync(guard);
+        } catch (cleanupError) {
+          if (cleanupError.code !== 'ENOENT') throw cleanupError;
+        }
+      }
+      await sleep(300);
+      continue;
+    }
+    try {
+      if (await isChromeDebugReady(port)) return { launched: false, port };
+      return await launchChrome(cfg, targetUrl, profileDir, port);
+    } finally {
+      unlinkSync(guard);
+    }
+  }
+  throw new Error('等待专用 Chrome 启动超时，请确认默认 Gemini 页已打开。');
+}
+
+async function launchChrome(cfg, targetUrl, profileDir, port) {
+  const exe = resolveChromeExecutable(cfg);
   disableProfileTranslate(profileDir);
 
   const win = cfg.chrome?.window || DEFAULT_CONFIG.chrome.window;
@@ -360,7 +390,7 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
   while (Date.now() < deadline) {
     try {
       const state = await inspectGeminiState(cdp);
-      if (state?.status === 'AUTH_REQUIRED' || state?.status === 'VERIFICATION_REQUIRED') {
+      if (['AUTH_REQUIRED', 'VERIFICATION_REQUIRED', 'BREAK_REMINDER'].includes(state?.status)) {
         return state;
       }
       if (state?.hasInput && state?.currentModel) {
@@ -406,55 +436,80 @@ function geminiHomeUrl(value) {
     : null;
 }
 
-function chatOptions(cfg, args) {
-  const chatUrl = args.chatUrl === undefined ? null : geminiChatUrl(args.chatUrl);
-  if (args.chatUrl !== undefined && !chatUrl) {
-    throw new Error('chatUrl 必须是 Gemini 的已有对话链接');
+function chatOptions(cfg, args, forAsk = false) {
+  const defaultUrl = geminiHomeUrl(cfg.chrome.url) || geminiChatUrl(cfg.chrome.url) || DEFAULT_GEMINI_URL;
+  const requestedUrl = args.chatUrl ?? args.url;
+  const chatUrl = geminiChatUrl(requestedUrl);
+  if (requestedUrl !== undefined && !chatUrl && (args.chatUrl !== undefined || geminiHomeUrl(requestedUrl) !== defaultUrl)) {
+    throw new Error('请使用配置的 Gemini 默认主页，或通过 chatUrl 提供 Gemini 对话链接');
   }
   if (args.newChat && chatUrl) {
     throw new Error('newChat 和 chatUrl 只能选其一');
   }
-  const url = args.url || cfg.chrome?.url || DEFAULT_GEMINI_URL;
-  const configured = parseUrl(url);
-  const welcomePath = configured?.origin === GEMINI_ORIGIN && CHAT_PATH.exec(configured.pathname)?.[1];
-  const targetUrl = chatUrl || (args.newChat && welcomePath ? GEMINI_ORIGIN + welcomePath : url);
-  return { targetUrl, chatUrl, newChat: Boolean(args.newChat) };
+  return { defaultUrl, chatUrl, newChat: !chatUrl && (args.newChat === true || args.newChat === undefined && forAsk) };
 }
 
-export function chooseGeminiTarget(targets, { targetUrl, chatUrl, newChat, launched, mustSelect, allowCreate = true }) {
-  const pages = (Array.isArray(targets) ? targets : []).filter(
-    (target) => target.type === 'page' && target.webSocketDebuggerUrl,
-  );
-  const gemini = pages.filter((target) => parseUrl(target.url)?.origin === GEMINI_ORIGIN);
-  const authentication = pages.find((target) => parseUrl(target.url)?.origin === 'https://accounts.google.com');
-
-  if (chatUrl || newChat) {
-    const existing = chatUrl
-      ? gemini.find((target) => geminiChatUrl(target.url) === chatUrl)
-      : launched && (gemini.find((target) => target.url === targetUrl) || authentication);
-    return existing ? { target: existing } : { create: targetUrl };
-  }
-  if (mustSelect && gemini.length > 1) {
-    return { status: 'CHAT_SELECTION_REQUIRED' };
-  }
-  const existing = gemini[0] || authentication || pages.find((target) => target.url === targetUrl);
-  if (existing) return { target: existing };
-  return allowCreate ? { create: targetUrl } : { status: 'NO_GEMINI_TAB' };
+function defaultTabPath(cfg) {
+  return join(cfg.chrome.profileDir, 'gemini-web-studio-default-tab.json');
 }
 
-async function getOrOpenGeminiPage(cfg, options) {
+function readDefaultTab(cfg) {
+  try {
+    return JSON.parse(readFileSync(defaultTabPath(cfg), 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  }
+}
+
+function bindDefaultTab(cfg, browserSession, targetId) {
+  const path = defaultTabPath(cfg);
+  const temporary = path + '.' + randomUUID() + '.tmp';
+  mkdirSync(cfg.chrome.profileDir, { recursive: true });
+  try {
+    writeFileSync(temporary, JSON.stringify({ browserSession, targetId }), { flag: 'wx' });
+    renameSync(temporary, path);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
+}
+
+export function chooseGeminiTarget(targets, { defaultUrl, boundId }) {
+  const pages = targets.filter((target) => target.type === 'page' && target.webSocketDebuggerUrl);
+  const isGemini = (target) => parseUrl(target.url)?.origin === GEMINI_ORIGIN;
+  const isSignIn = (target) => parseUrl(target.url)?.origin === 'https://accounts.google.com';
+  const bound = boundId && pages.find((target) => target.id === boundId);
+  if (bound) return isGemini(bound) || isSignIn(bound) ? { target: bound } : { status: 'DEFAULT_TAB_UNAVAILABLE' };
+
+  const candidates = pages.filter((target) => (geminiHomeUrl(target.url) || geminiChatUrl(target.url)) === defaultUrl);
+  if (candidates.length === 1) return { target: candidates[0] };
+  if (candidates.length > 1) return { status: 'DEFAULT_TAB_AMBIGUOUS' };
+  const authentication = boundId || pages.some(isGemini) ? [] : pages.filter(isSignIn);
+  if (authentication.length === 1) return { target: authentication[0] };
+  return { status: 'DEFAULT_TAB_UNAVAILABLE' };
+}
+
+function defaultTabUnavailable(status, defaultUrl) {
+  return {
+    ok: false, status, defaultUrl, submitted: false,
+    message: status === 'DEFAULT_TAB_AMBIGUOUS'
+      ? '有多个可作为默认页的 Gemini 标签页。请在专用 Chrome 中只保留要绑定的默认页。'
+      : '找不到可用的默认 Gemini 标签页。请在装好插件的专用 Chrome 中恢复默认 Gemini 页。',
+  };
+}
+
+async function connectDefaultGeminiPage(cfg, options) {
   const port = Number(cfg.chrome?.debugPort || DEFAULT_CONFIG.chrome.debugPort);
-  const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 3000);
-  const selection = chooseGeminiTarget(targets, options);
+  const [targets, version] = await Promise.all([
+    fetchJson(`http://127.0.0.1:${port}/json/list`, 3000),
+    fetchJson(`http://127.0.0.1:${port}/json/version`, 2000),
+  ]);
+  const browserSession = version.webSocketDebuggerUrl;
+  const binding = readDefaultTab(cfg);
+  const boundId = binding?.browserSession === browserSession ? binding.targetId : null;
+  const selection = chooseGeminiTarget(targets, { defaultUrl: options.defaultUrl, boundId });
   if (selection.status) return selection;
-  const target = selection.target || await fetchJson(
-    `http://127.0.0.1:${port}/json/new?${encodeURIComponent(selection.create)}`,
-    5000,
-    'PUT',
-  );
-  if (!target?.webSocketDebuggerUrl) {
-    throw new Error('无法获取 Chrome 页面调试地址');
-  }
+  const target = selection.target;
 
   const cdp = new CdpSession();
   try {
@@ -463,14 +518,70 @@ async function getOrOpenGeminiPage(cfg, options) {
     await cdp.send('Runtime.enable');
     if (options.focus !== false) {
       await cdp.send('Page.bringToFront').catch(() => {});
+      if (target.id !== boundId) bindDefaultTab(cfg, browserSession, target.id);
     }
-    const fresh = Boolean(selection.create || options.launched);
-    if (fresh) await waitForGeminiReady(cdp, 10000);
-    return { cdp, fresh, targetId: target.id };
+    if (options.launched) await waitForGeminiReady(cdp, 10000);
+    return { cdp, targetId: target.id };
   } catch (err) {
     cdp.close();
     throw err;
   }
+}
+
+function conversationDestination(options, href) {
+  if (options.chatUrl) return geminiChatUrl(href) === options.chatUrl ? null : options.chatUrl;
+  if (!options.newChat || geminiHomeUrl(href)) return null;
+  const path = CHAT_PATH.exec(parseUrl(href)?.pathname || '')?.[1];
+  return path ? GEMINI_ORIGIN + path : options.defaultUrl;
+}
+
+function chatUnavailable(destination) {
+  return { ok: false, status: 'CHAT_UNAVAILABLE', href: destination, submitted: false, message: '默认 Gemini 页未进入指定对话。请检查链接、登录账号和页面状态。' };
+}
+
+async function switchConversation(cdp, destination, state) {
+  if (!destination) return state;
+  const clicked = await cdp.evalJs(`((url) => {
+    const link = Array.from(document.querySelectorAll('a[href]')).find((link) => {
+      const href = new URL(link.href);
+      return href.origin + href.pathname.replace(/\\/$/, '') === url &&
+        (!link.target || link.target === '_self') && !link.hasAttribute('download') && link.getClientRects().length;
+    });
+    if (!link) return false;
+    link.click();
+    return true;
+  })(${JSON.stringify(destination)})`, { awaitPromise: false });
+  if (!clicked) {
+    const result = await cdp.send('Page.navigate', { url: destination });
+    if (result?.errorText) return null;
+  }
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    state = await inspectGeminiState(cdp).catch(() => null);
+    if (['AUTH_REQUIRED', 'VERIFICATION_REQUIRED', 'BREAK_REMINDER'].includes(state?.status)) return state;
+    if (state?.hasInput && (geminiChatUrl(state.href) || geminiHomeUrl(state.href)) === destination) return state;
+    await sleep(250);
+  }
+  return null;
+}
+
+export const FIND_BREAK_REMINDER_JS = `(() => {
+  return [...document.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"],mat-dialog-container,[aria-modal="true"]')].some((dialog) => {
+    if (!dialog.getClientRects().length || getComputedStyle(dialog).visibility === 'hidden') return false;
+    const text = (dialog.innerText || dialog.textContent || '').replace(/\\s+/g, ' ').trim();
+    return /try a short break|休息一下|短暂休息|短暫休息|休息片刻/i.test(text) &&
+      Array.from(dialog.querySelectorAll('button')).some((button) =>
+        /^(got it|知道了|明白了|我知道了|瞭解|了解了)$/i.test((button.innerText || button.textContent || '').trim()));
+  });
+})()`;
+
+function breakReminderResult(href, submitted, archiveResult = {}) {
+  return {
+    ...archiveResult, ok: false, status: 'BREAK_REMINDER', submitted, href,
+    message: submitted
+      ? 'Gemini 显示了休息提醒。请求已经提交。点「Got it」后在原对话查看进度。'
+      : 'Gemini 显示了休息提醒，提示词未发送。点「Got it」后可以继续。',
+  };
 }
 
 async function inspectGeminiState(cdp) {
@@ -516,6 +627,8 @@ async function inspectGeminiState(cdp) {
         status = 'VERIFICATION_REQUIRED';
       } else if (isAccountsHost || signInBtn) {
         status = 'AUTH_REQUIRED';
+      } else if (${FIND_BREAK_REMINDER_JS}) {
+        status = 'BREAK_REMINDER';
       } else if (!hasInput) {
         status = 'LOADING_OR_UNAVAILABLE';
       }
@@ -913,40 +1026,64 @@ const FIND_CONTINUE_BUTTON_JS = `
 `;
 
 const COMPOSER_LOCK = 'gemini-web-studio.composer';
+const COMPOSER_DRAFT_JS = `(() => {
+  const input = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+  const composer = input?.closest('input-area-v2, input-area, .input-area, .input-area-container');
+  return Boolean(input && (
+    (input.value ?? input.textContent ?? '').replace(/[\\s\\u200B]+/g, '') ||
+    input.querySelector('img, video, audio, canvas') ||
+    composer?.querySelector('uploader-file-preview, .file-preview-chip, mat-progress-spinner, mat-progress-bar, [role="progressbar"]') ||
+    Array.from(composer?.querySelectorAll('input[type="file"]') || []).some((file) => file.files?.length)
+  ));
+})()`;
 
-async function reserveComposer(cdp) {
+async function reserveComposer(cdp, protectDraft) {
   const owner = randomUUID();
-  const reserved = await cdp.evalJs(`((owner) => {
-    const key = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
-    if (globalThis[key]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS})) return false;
-    globalThis[key] = { owner, expires: Date.now() + 15 * 60 * 1000 };
-    return true;
-  })(${JSON.stringify(owner)})`, { awaitPromise: false });
-  return reserved ? owner : null;
+  const status = await cdp.evalJs(`((owner, protectDraft) => {
+    const key = ${JSON.stringify(COMPOSER_LOCK)};
+    const stored = JSON.parse(sessionStorage.getItem(key));
+    if (stored?.expires > Date.now() || globalThis[Symbol.for(key)]?.expires > Date.now() ||
+        (${FIND_STOP_BUTTON_JS}) || (${FIND_CONTINUE_BUTTON_JS})) return 'CHAT_BUSY';
+    if (protectDraft && (${COMPOSER_DRAFT_JS})) return 'UNSENT_DRAFT';
+    const lock = { owner, expires: Date.now() + 15 * 60 * 1000 };
+    sessionStorage.setItem(key, JSON.stringify(lock));
+    globalThis[Symbol.for(key)] = lock;
+    return null;
+  })(${JSON.stringify(owner)}, ${Boolean(protectDraft)})`, { awaitPromise: false });
+  return { owner: status ? null : owner, status };
+}
+
+function composerUnavailable(status, href) {
+  return {
+    ok: false, status, href, submitted: false,
+    message: status === 'UNSENT_DRAFT'
+      ? '默认 Gemini 页有未发送的草稿或附件。请先处理草稿，再重试。'
+      : '默认 Gemini 页正在生成、等待继续或被其他任务使用。请等当前任务结束后重试。',
+  };
 }
 
 async function releaseComposer(cdp, owner, timeoutMs = 15000) {
   if (!owner) return;
   await cdp.evalJs(`((owner) => {
-    const key = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
-    if (globalThis[key]?.owner === owner) delete globalThis[key];
+    const key = ${JSON.stringify(COMPOSER_LOCK)};
+    if (globalThis[Symbol.for(key)]?.owner === owner) delete globalThis[Symbol.for(key)];
+    if (JSON.parse(globalThis.sessionStorage?.getItem(key) || 'null')?.owner === owner) sessionStorage.removeItem(key);
   })(${JSON.stringify(owner)})`, { awaitPromise: false, timeoutMs }).catch(() => {});
 }
 
 async function canCloseGeminiPage(cdp, expectedUrl, savedConversation, owner) {
   return await cdp.evalJs(`((expectedUrl, savedConversation, owner) => {
     const here = location.origin + location.pathname.replace(/\\/$/, '');
-    const lock = Symbol.for(${JSON.stringify(COMPOSER_LOCK)});
+    const key = ${JSON.stringify(COMPOSER_LOCK)};
+    const lock = Symbol.for(key);
     if (here !== expectedUrl || document.hasFocus()) return false;
-    if (globalThis[lock]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS}) || (${FIND_CONTINUE_BUTTON_JS})) return false;
+    const stored = JSON.parse(globalThis.sessionStorage?.getItem(key) || 'null');
+    if (stored?.expires > Date.now() || globalThis[lock]?.expires > Date.now() || (${FIND_STOP_BUTTON_JS}) || (${FIND_CONTINUE_BUTTON_JS})) return false;
     if (document.querySelector('[aria-modal="true"], .cdk-overlay-pane [role="menu"]')) return false;
 
     const input = document.querySelector('rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
     const composer = input?.closest('input-area-v2, input-area, .input-area, .input-area-container');
-    if (!composer || (input.value ?? input.textContent ?? '').replace(/[\\s\\u200B]+/g, '')) return false;
-    if (input.querySelector('img, video, audio, canvas')) return false;
-    if (composer.querySelector('uploader-file-preview, .file-preview-chip, mat-progress-spinner, mat-progress-bar, [role="progressbar"]')) return false;
-    if (Array.from(composer.querySelectorAll('input[type="file"]')).some((file) => file.files?.length)) return false;
+    if (!composer || (${COMPOSER_DRAFT_JS})) return false;
 
     const replies = document.querySelectorAll('model-response, [data-message-author-role="model"]');
     const lastReply = replies[replies.length - 1];
@@ -985,6 +1122,9 @@ async function pruneGeminiTabs(cfg, { keepRecent, dryRun = false, protectedTarge
   const browser = new CdpSession();
   try {
     const version = await fetchJson(`http://127.0.0.1:${port}/json/version`, 2000);
+    const binding = readDefaultTab(cfg);
+    const boundId = binding?.browserSession === version.webSocketDebuggerUrl ? binding.targetId : null;
+    const defaultTargetId = chooseGeminiTarget(pages, { ...chatOptions(cfg, {}), boundId }).target?.id;
     await browser.connect(version.webSocketDebuggerUrl, 1800);
     const windowIds = await Promise.all(pages.map(async (page) => {
       const info = await browser.send('Browser.getWindowForTarget', { targetId: page.id }, 1800).catch(() => null);
@@ -1000,7 +1140,7 @@ async function pruneGeminiTabs(cfg, { keepRecent, dryRun = false, protectedTarge
     }
     for (const tab of older) {
       const windowId = windowByTarget.get(tab.id);
-      if (windowId === undefined || firstByWindow.get(windowId) === tab.id || tab.id === protectedTargetId) {
+      if (windowId === undefined || firstByWindow.get(windowId) === tab.id || tab.id === protectedTargetId || tab.id === defaultTargetId) {
         result.skipped += 1;
         continue;
       }
@@ -1246,18 +1386,28 @@ export async function openGeminiWeb(args = {}) {
   return await withLock(async () => {
     const cfg = loadConfig();
     const options = chatOptions(cfg, args);
-    const { launched, port } = await ensureChromeRunning(cfg, options.targetUrl);
-    const { cdp, fresh } = await getOrOpenGeminiPage(cfg, { ...options, launched });
+    const { launched, port } = await ensureChromeRunning(cfg, options.defaultUrl);
+    const { cdp, status } = await connectDefaultGeminiPage(cfg, { ...options, launched });
+    if (!cdp) return defaultTabUnavailable(status, options.defaultUrl);
     let owner = null;
     try {
       let state = await inspectGeminiState(cdp);
       if (state?.hasInput && !state?.currentModel) {
         state = (await waitForGeminiReady(cdp, 5000)) || state;
       }
+      if (state?.status === 'BREAK_REMINDER') return breakReminderResult(state.href, false);
       let modelResult = null;
-      if (state?.status === 'READY' && args.ensureDefaultModel !== false && (args.model || (fresh && !options.chatUrl))) {
-        owner = await reserveComposer(cdp);
-        if (!owner) return { ok: false, status: 'CHAT_BUSY', message: '此 Gemini 对话正在生成或被其他任务使用。' };
+      const destination = conversationDestination(options, state?.href);
+      const selectModel = args.ensureDefaultModel !== false && (args.model || (launched && !options.chatUrl));
+      if (state?.status === 'READY' && (destination || selectModel)) {
+        const reservation = await reserveComposer(cdp, Boolean(destination));
+        owner = reservation.owner;
+        if (!owner) return composerUnavailable(reservation.status, state.href);
+        state = await switchConversation(cdp, destination, state);
+        if (!state) return chatUnavailable(destination);
+      }
+      if (state?.status === 'BREAK_REMINDER') return breakReminderResult(state.href, false);
+      if (state?.status === 'READY' && selectModel) {
         modelResult = await ensureModelSelected(cdp, args.model || cfg.chrome?.defaultModel || 'Neon High');
       }
       return {
@@ -1295,7 +1445,7 @@ export async function getGeminiWebStatus() {
   if (!running) {
     return { ...base, status: 'NOT_RUNNING' };
   }
-  const { cdp, status } = await getOrOpenGeminiPage(cfg, { ...chatOptions(cfg, {}), allowCreate: false, focus: false });
+  const { cdp, status } = await connectDefaultGeminiPage(cfg, { ...chatOptions(cfg, {}), focus: false });
   if (!cdp) return { ...base, status };
   try {
     const state = await inspectGeminiState(cdp);
@@ -1481,21 +1631,25 @@ export async function askGeminiWeb(args = {}) {
 
   return await withLock(async () => {
     const cfg = loadConfig();
-    const options = chatOptions(cfg, args);
-    const { launched } = await ensureChromeRunning(cfg, options.targetUrl);
-    const { cdp, status, targetId } = await getOrOpenGeminiPage(cfg, { ...options, launched, mustSelect: true });
-    if (!cdp) {
-      return { ok: false, status, message: '已打开多个 Gemini 标签页。使用 newChat 新开对话，或提供 chatUrl 续聊。' };
-    }
-    let closedIdleTabs = 0;
+    const options = chatOptions(cfg, args, true);
+    const { launched } = await ensureChromeRunning(cfg, options.defaultUrl);
+    const { cdp, status, targetId } = await connectDefaultGeminiPage(cfg, { ...options, launched });
+    if (!cdp) return defaultTabUnavailable(status, options.defaultUrl);
     let tempBundlePath = null;
     let owner = null;
 
     try {
-      if (options.newChat) closedIdleTabs = await pruneIdleTabsForTask(cfg, targetId);
       let state = await inspectGeminiState(cdp);
       if (state?.hasInput && !state?.currentModel) {
         state = (await waitForGeminiReady(cdp, 5000)) || state;
+      }
+      if (state?.status === 'READY' && state.hasInput) {
+        const reservation = await reserveComposer(cdp, true);
+        owner = reservation.owner;
+        if (!owner) return composerUnavailable(reservation.status, state.href);
+        const destination = conversationDestination(options, state.href);
+        state = await switchConversation(cdp, destination, state);
+        if (!state) return chatUnavailable(destination);
       }
       if (state?.status === 'AUTH_REQUIRED' || state?.status === 'VERIFICATION_REQUIRED') {
         return {
@@ -1508,6 +1662,7 @@ export async function askGeminiWeb(args = {}) {
               : '页面出现人机验证（CAPTCHA），请先在 Chrome 窗口中手动完成后再试。',
         };
       }
+      if (state?.status === 'BREAK_REMINDER') return breakReminderResult(state.href, false);
       if (!state?.hasInput) {
         return {
           ok: false,
@@ -1517,12 +1672,9 @@ export async function askGeminiWeb(args = {}) {
         };
       }
 
-      if (options.chatUrl && geminiChatUrl(state.href) !== options.chatUrl) {
-        return { ok: false, status: 'CHAT_UNAVAILABLE', message: '网页未进入指定的 Gemini 对话，请检查链接和当前登录账号。' };
-      }
-      owner = await reserveComposer(cdp);
+      if (options.chatUrl && geminiChatUrl(state.href) !== options.chatUrl) return chatUnavailable(options.chatUrl);
       if (!owner) {
-        return { ok: false, status: 'CHAT_BUSY', message: '此 Gemini 对话正在生成或被其他任务使用。' };
+        return composerUnavailable('CHAT_BUSY', state.href);
       }
       const modelInfo = await ensureModelSelected(
         cdp,
@@ -1541,6 +1693,7 @@ export async function askGeminiWeb(args = {}) {
           const uploaded = await uploadFilesToGemini(cdp, filesToUpload);
           contextMeta.uploadedFiles = uploaded.map((file) => file === tempBundlePath ? 'context-bundle.md' : file);
         } catch (uploadErr) {
+          if (await cdp.evalJs(FIND_BREAK_REMINDER_JS)) return breakReminderResult(state.href, false);
           return { ok: false, status: 'ATTACHMENT_NOT_READY', message: `附件未确认，提示词未发送。${uploadErr.message}` };
         }
       }
@@ -1551,6 +1704,7 @@ export async function askGeminiWeb(args = {}) {
 
       const focused = await cdp.evalJs(
         `(() => {
+          if (${FIND_BREAK_REMINDER_JS}) return 'break_reminder';
           const selectors = [
             'rich-textarea div.ql-editor[contenteditable="true"]',
             'div.ql-editor[contenteditable="true"]',
@@ -1576,6 +1730,7 @@ export async function askGeminiWeb(args = {}) {
         { awaitPromise: false },
       );
 
+      if (focused === 'break_reminder') return breakReminderResult(state.href, false);
       if (!focused) {
         throw new Error('无法聚焦 Gemini 输入框');
       }
@@ -1593,11 +1748,13 @@ export async function askGeminiWeb(args = {}) {
         { awaitPromise: false },
       );
       if (!inputVerified) {
+        if (await cdp.evalJs(FIND_BREAK_REMINDER_JS)) return breakReminderResult(state.href, false);
         return { ok: false, status: 'INPUT_INCOMPLETE', message: 'Gemini 输入框内容与预期不一致，提示词未发送。' };
       }
 
       const sent = await cdp.evalJs(
         `(() => {
+          if (${FIND_BREAK_REMINDER_JS}) return 'break_reminder';
           const btns = Array.from(document.querySelectorAll('button'));
           const sendBtn = btns.find((b) => {
             const r = b.getBoundingClientRect();
@@ -1613,6 +1770,9 @@ export async function askGeminiWeb(args = {}) {
         { awaitPromise: false },
       );
 
+      if (sent === 'break_reminder' || (!sent && await cdp.evalJs(FIND_BREAK_REMINDER_JS))) {
+        return breakReminderResult(state.href, false);
+      }
       if (!sent) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
@@ -1642,7 +1802,7 @@ export async function askGeminiWeb(args = {}) {
                 `((allowContinue) => {
                   const btn = ${FIND_CONTINUE_BUTTON_JS};
                   if (!btn) return 'none';
-                  if (!allowContinue || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return 'pending';
+                  if (!allowContinue || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || ${FIND_BREAK_REMINDER_JS}) return 'pending';
                   btn.click();
                   return 'continued';
                 })(${args.autoContinue !== false && continueClicks < 2})`,
@@ -1663,11 +1823,12 @@ export async function askGeminiWeb(args = {}) {
         }
       }
 
+      const finalHref = await cdp.evalJs('location.href', { awaitPromise: false });
+      const blockedByBreak = !complete && await cdp.evalJs(FIND_BREAK_REMINDER_JS);
       if (!latestText) {
+        if (blockedByBreak) return breakReminderResult(finalHref, true);
         throw new Error('等待 Gemini 网页版回复超时或未读取到正文');
       }
-
-      const finalHref = await cdp.evalJs('location.href', { awaitPromise: false });
 
       let mediaFiles = [];
       if (args.downloadMedia || args.taskType === 'media') {
@@ -1711,9 +1872,9 @@ export async function askGeminiWeb(args = {}) {
         contextMeta,
         complete,
       });
-      if (complete && archive.status !== 'failed') closedIdleTabs += await pruneIdleTabsForTask(cfg, targetId);
+      const closedIdleTabs = complete && archive.status !== 'failed' ? await pruneIdleTabsForTask(cfg, targetId) : 0;
       if (closedIdleTabs) result.closedIdleTabs = closedIdleTabs;
-      return result;
+      return blockedByBreak ? breakReminderResult(finalHref, true, result) : result;
     } finally {
       await releaseComposer(cdp, owner);
       if (tempBundlePath && existsSync(tempBundlePath)) {

@@ -6,6 +6,12 @@ const INLINE_INPUT_LIMIT = 12000;
 const AUTO_ATTACHMENT_THRESHOLD = 4000;
 const DEFAULT_CONTEXT_BUDGET = 1500000;
 const DEFAULT_DIFF_BUDGET = 1200000;
+const REVIEW_OUTPUT_GUIDANCE = '请按章节给出完整评审。覆盖指定范围内所有有证据的重要发现，注明位置、影响和修复建议。若没有发现，说明已核查的范围和仍未验证的部分。';
+const OUTPUT_LIMIT_PATTERNS = [
+  /(?:^|[，,；;。.!?！？\n]|限[于於]|不超[过過]|最多|至多|控制在|少[于於]|[仅僅只](?:写|寫|列|给|給|输出|輸出))\s*(?:\d+|[一二两兩三四五六七八九十百千万萬]+)\s*(?:(?:个|個)?(?:字(?:符)?|词|詞)(?:[以之]?[内內])?|[条條点點](?:发现|發現|问题|問題|建[议議])?)(?=\s*(?:[。，,；;.!?！？：:\n]|$))/mu,
+  /在\s*\d+\s*(?:字(?:符)?|词|詞)[以之]?[内內]\s*(?:回复|回覆|回答|作答|完成|[说說]明)/u,
+  /(?:^|[,;.!?\n]|\b(?:write|answer|respond|list|report|keep (?:the )?(?:answer|review|response)))\s*(?:at most|up to|no more than|under|within|only|limit (?:the (?:answer|review|response) )?to)\s+\d+\s+(?:words?|characters?|findings?|items?|points?)\b/imu,
+];
 
 class ContextError extends Error {
   constructor(status, message, details) {
@@ -35,11 +41,23 @@ export function buildPromptWithContext({
   contextFiles = [],
   attachFiles = [],
   gitDiff,
+  taskType,
+  allowOutputLimits = false,
   maxContextChars,
   contextMode = 'auto',
   fileThresholdChars = AUTO_ATTACHMENT_THRESHOLD,
 } = {}) {
-  const task = String(prompt || '').trim();
+  const request = String(prompt || '').trim();
+  if (allowOutputLimits !== true && taskType !== 'media' && OUTPUT_LIMIT_PATTERNS.some((pattern) => pattern.test(request))) {
+    throw new ContextError(
+      'PROMPT_OUTPUT_LIMIT',
+      '任务提示词疑似限制 Gemini 回复的字数或条数，未发送。请移除该限制，用 returnMode 控制回执长度。如果用户明确要求限制 Gemini 的正文，请设置 allowOutputLimits: true。',
+      { submitted: false },
+    );
+  }
+  const task = taskType === 'review' && allowOutputLimits !== true
+    ? `${request}\n\n${REVIEW_OUTPUT_GUIDANCE}`
+    : request;
   const budget = textBudget(maxContextChars, DEFAULT_CONTEXT_BUDGET, 2000000);
   const sections = [];
   const filesAttached = [];

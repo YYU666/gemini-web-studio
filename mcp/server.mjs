@@ -32,13 +32,13 @@ const TOOLS = [
   {
     name: 'gemini_web_open',
     description:
-      '打开或聚焦专用 Chrome 中的 Gemini 网页版。newChat 在独立标签页打开新对话，chatUrl 打开指定对话。',
+      '打开或聚焦专用 Chrome 中固定的 Gemini 页。新对话和续聊都在同一个标签页进行。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '可选自定义网址，默认使用 storage.config.json 中的 chrome.url' },
-        newChat: { type: 'boolean', description: '在独立标签页新开对话，保留现有对话' },
-        chatUrl: { type: 'string', description: '要打开的已有 Gemini 对话链接。与 newChat 二选一' },
+        url: { type: 'string', description: '可选，使用配置的默认 Gemini 主页或已有 Gemini 对话链接。续聊推荐使用 chatUrl。' },
+        newChat: { type: 'boolean', description: '在固定的 Gemini 标签页内开启新对话' },
+        chatUrl: { type: 'string', description: '在固定的 Gemini 标签页内打开指定的已有对话。与 newChat 二选一' },
         model: { type: 'string', description: '目标模型名，默认 Neon High' },
       },
     },
@@ -60,13 +60,17 @@ const TOOLS = [
       type: 'object',
       required: ['prompt'],
       properties: {
-        prompt: { type: 'string', description: '写明目标、范围、关键约束和所需结果。文件正文或 diff 用对应参数传入。' },
+        prompt: { type: 'string', description: '写明目标、范围和交付物。用户未明确要求时，请勿限制 Gemini 正文的字数或发现条数。用 returnMode 控制回执长度；文件正文或 diff 用对应参数传入。' },
         title: { type: 'string', description: '用于归档 Markdown 文件名与一级标题的简短主题名' },
         project: { type: 'string', description: '归档的项目标识，便于检索。未填写时可从 gitDiff.cwd 取得。' },
         taskType: {
           type: 'string',
           enum: ['qa', 'research', 'design', 'media', 'review'],
-          description: '任务类型：qa / research / design / media / review',
+          description: '审计、代码审查和设计二审使用 review，默认要求完整评审。其他类型：qa / research / design / media',
+        },
+        allowOutputLimits: {
+          type: 'boolean',
+          description: '仅当用户明确要求限制 Gemini 正文的字数或条数时设为 true。默认 false；简短回执请使用 returnMode。',
         },
         contextFiles: {
           type: 'array',
@@ -123,8 +127,8 @@ const TOOLS = [
           description: '超长回复中途暂停时是否自动点击「继续生成」，默认 true',
         },
         model: { type: 'string', description: '覆盖默认模型，默认 Neon High' },
-        newChat: { type: 'boolean', description: '独立任务使用 true，在新标签页创建 Gemini 对话并发送' },
-        chatUrl: { type: 'string', description: '续聊时传入上次结果的 Gemini 对话 url。与 newChat 二选一' },
+        newChat: { type: 'boolean', description: '在固定的 Gemini 标签页内开启新对话。无 chatUrl 时默认 true。' },
+        chatUrl: { type: 'string', description: '在固定的 Gemini 标签页中恢复上次结果的对话。与 newChat 二选一' },
         saveNote: { type: 'boolean', description: '默认保存 Markdown 正文。summary、path_only 始终保存。显式 full 可选择不保存。' },
         downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
         timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，默认 180）' },
@@ -201,7 +205,7 @@ async function handleToolCall(name, args = {}) {
   }
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-    isError: payload?.ok === false && payload?.status !== 'AUTH_REQUIRED' && payload?.status !== 'VERIFICATION_REQUIRED',
+    isError: payload?.ok === false && !['AUTH_REQUIRED', 'VERIFICATION_REQUIRED', 'BREAK_REMINDER'].includes(payload?.status),
   };
 }
 

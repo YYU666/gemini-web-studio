@@ -1,6 +1,6 @@
 # Gemini Web Studio
 
-[![Version](https://img.shields.io/badge/version-1.4.0-2563EB?style=flat-square)](plugin.json)
+[![Version](https://img.shields.io/badge/version-1.4.1-2563EB?style=flat-square)](plugin.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10B981?style=flat-square)](mcp/server.mjs)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
@@ -13,8 +13,10 @@
 - `contextMode: "auto"` 将文件和 diff 打包为 Markdown 附件。单独提示词超过 4,000 字符时也走附件。`file` 强制使用附件，`inline` 的上限为 12,000 字符。
 - 文本材料加任务的默认预算为 1,500,000 字符，Git diff 默认上限为 1,200,000 字符。这些是插件的字符预算。超过预算会返回 `CONTEXT_BUDGET_EXCEEDED` 和相关材料范围，可按文件或 `gitDiff.paths` 分批重试。缺少指定材料会返回 `CONTEXT_UNAVAILABLE`。
 - 插件默认把网页捕获的正文完整保存，再返回 `summary` 短回执。`path_only` 给出归档路径和短预览，`full` 可显式返回更多正文。设置回执长度不会改变发给 Gemini 的任务要求。
+- 审计和二审使用 `taskType: "review"`，默认要求按章节完整评审。文字任务的提示词如果疑似含有常见的字数或发现条数限制，会在发送前返回 `PROMPT_OUTPUT_LIMIT`。需要短回执时设置 `returnMode`。只有用户明确要求限制 Gemini 正文时，才传入 `allowOutputLimits: true`。
 - 生成中断或等待超时时，已有正文标记为 `PARTIAL`。回执的 `truncated` 只表示回给 Agent 的内容较短。
-- 新任务使用 `newChat: true`，续聊使用 `chatUrl`。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
+- 新任务默认在专用 Chrome 中固定的 Gemini 标签页里开启新对话，续聊用 `chatUrl` 在同一页恢复。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
+- 网页显示休息提醒时返回 `BREAK_REMINDER`。`submitted` 指示请求是否已提交，点网页上的「Got it」后可在原对话查看进度。
 
 ## 快速安装
 
@@ -106,9 +108,9 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 }
 ```
 
-开始独立任务时用 `newChat: true`。跨 Codex 线程续聊时，把原来的 Gemini 对话链接交给新线程，作为 `chatUrl` 传入。打开多个 Gemini 标签页时，发送任务需要指定其中一个对话，或新开对话。
+插件优先绑定专用 Chrome 中唯一符合 `chrome.url` 的页面，后续按标签页身份复用，同一页面可以切换多个聊天。Chrome 已运行但默认页不可用时，插件返回提示，可在专用 Chrome 里恢复默认 Gemini 页后重试。独立任务默认开启新对话，跨线程续聊时把上次对话链接作为 `chatUrl` 传入。在默认页有未发送的草稿、附件或生成中的回复时，切换和发送会暂停。
 
-开启新对话或获得完整回复时，默认保留最近使用的 4 个 Gemini 对话标签页，并清理已结束的旧对话和空白标签页。各窗口当前页、正在生成或等待继续的对话，以及有草稿或附件的页面都会保留。关闭的对话仍可通过 Gemini 历史或原链接恢复。在 `storage.config.json` 里可用 `chrome.autoCloseIdleChats: false` 关闭自动清理，用 `chrome.keepRecentChats` 调整保留数量。也可以说「清理旧的 Gemini 标签页，保留最近 4 个」手动清理。
+获得完整回复时，默认保留固定 Gemini 页和最近使用的 4 个对话标签页，并清理已结束的旧对话和空白标签页。各窗口当前页、正在生成或等待继续的对话，以及有草稿或附件的页面都会保留。关闭的对话仍可通过 Gemini 历史或原链接恢复。在 `storage.config.json` 里可用 `chrome.autoCloseIdleChats: false` 关闭自动清理，用 `chrome.keepRecentChats` 调整保留数量。也可以说「清理旧的 Gemini 标签页，保留最近 4 个」手动清理。
 
 ---
 

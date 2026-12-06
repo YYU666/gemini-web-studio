@@ -1,7 +1,7 @@
 {
   "name": "gemini-web-studio",
   "displayName": "Gemini Web Studio",
-  "version": "1.4.0",
+  "version": "1.4.3",
   "description": "Local Gemini Web MCP for Codex, Antigravity, and other stdio clients, with Markdown attachments, compact receipts, and searchable reply archives.",
   "logo": "assets/logo.svg",
   "author": {

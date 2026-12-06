@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 test('global auto-routing rule is optional by default', () => {
   const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -12,6 +13,7 @@ test('global auto-routing rule is optional by default', () => {
   assert.equal(existsSync(join(pluginDir, 'examples', 'AGENTS.auto.md')), true);
 });
 import {
+  FIND_BREAK_REMINDER_JS,
   askGeminiWeb,
   buildPromptWithContext,
   chooseGeminiTarget,
@@ -21,21 +23,43 @@ import {
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-test('new requests open a separate tab and follow-ups select the exact chat', () => {
+test('detects the visible Gemini break reminder without clicking or matching other dialogs', () => {
+  function detected(text, buttonText, visible = true) {
+    return runInNewContext(FIND_BREAK_REMINDER_JS, {
+      document: { querySelectorAll: () => [{
+        innerText: text,
+        getClientRects: () => visible ? [{}] : [],
+        querySelectorAll: () => [{ innerText: buttonText }],
+      }] },
+      getComputedStyle: () => ({ visibility: 'visible' }),
+    });
+  }
+
+  assert.equal(detected('Try a short break. You’ve been chatting with Gemini for a while.', 'Got it'), true);
+  assert.equal(detected('試著休息一下。', '知道了'), true);
+  assert.equal(detected('Try a short break', 'Got it', false), false);
+  assert.equal(detected('Please verify that you are human', 'Got it'), false);
+  assert.equal(detected('Try a short break', 'Cancel'), false);
+});
+
+test('only binds the default Gemini tab and keeps it after the conversation changes', () => {
   const home = 'https://gemini.google.com/app';
-  const first = { type: 'page', url: home + '/first', webSocketDebuggerUrl: 'ws://localhost/first' };
-  const second = { type: 'page', url: home + '/second?hl=en', webSocketDebuggerUrl: 'ws://localhost/second' };
-  const pages = [first, second];
-  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home, newChat: true }), { create: home });
-  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home, mustSelect: true }), { status: 'CHAT_SELECTION_REQUIRED' });
-  assert.deepEqual(chooseGeminiTarget(pages, { chatUrl: home + '/second' }), { target: second });
-  assert.deepEqual(chooseGeminiTarget(pages, { targetUrl: home + '/closed', chatUrl: home + '/closed' }), {
-    create: home + '/closed',
+  const first = { type: 'page', id: 'first', url: home, webSocketDebuggerUrl: 'ws://localhost/first' };
+  const second = { type: 'page', id: 'second', url: home + '/second?hl=en', webSocketDebuggerUrl: 'ws://localhost/second' };
+  assert.deepEqual(chooseGeminiTarget([second, first], { defaultUrl: home }), { target: first });
+  assert.deepEqual(chooseGeminiTarget([second, { ...first, url: home + '/first' }], {
+    defaultUrl: home, boundId: 'first',
+  }).target.id, 'first');
+  assert.deepEqual(chooseGeminiTarget([first, { ...second, url: home }], { defaultUrl: home }), {
+    status: 'DEFAULT_TAB_AMBIGUOUS',
   });
+  assert.deepEqual(chooseGeminiTarget([second], { defaultUrl: home, boundId: 'closed' }), {
+    status: 'DEFAULT_TAB_UNAVAILABLE',
+  });
+  assert.deepEqual(chooseGeminiTarget([second], { defaultUrl: home }), { status: 'DEFAULT_TAB_UNAVAILABLE' });
   assert.deepEqual(chooseGeminiTarget([{ ...first, url: 'https://gemini.google.com.example.org/app' }], {
-    targetUrl: home,
-    allowCreate: false,
-  }), { status: 'NO_GEMINI_TAB' });
+    defaultUrl: home,
+  }), { status: 'DEFAULT_TAB_UNAVAILABLE' });
 });
 
 test('loadConfig falls back cleanly when storage.config.json is absent', () => {
@@ -46,14 +70,14 @@ test('loadConfig falls back cleanly when storage.config.json is absent', () => {
   assert.equal(cfg.chrome.defaultModel, 'Neon High');
 });
 
-test('default uses Markdown attachments without changing Gemini output instructions', () => {
+test('default uses Markdown attachments and requests a complete review in each return mode', () => {
   const prompt = '请详细审查此配置';
   const args = { prompt, contextFiles: [join(REPO_ROOT, 'plugin.json')], taskType: 'review' };
   const built = buildPromptWithContext({ ...args, returnMode: 'summary' });
   const full = buildPromptWithContext({ ...args, returnMode: 'full' });
   assert.equal(built.fullPrompt, full.fullPrompt);
   assert.match(built.fullPrompt, new RegExp(prompt));
-  assert.doesNotMatch(built.fullPrompt, /输出格式约定/);
+  assert.match(built.fullPrompt, /完整评审/);
   assert.equal(built.contextMeta.deliveryMode, 'file');
   assert.equal(built.contextMeta.filesAttached.length, 1);
   assert.match(built.contextBundleMarkdown, /"name": "gemini-web-studio"/);
@@ -66,6 +90,32 @@ test('default uses Markdown attachments without changing Gemini output instructi
   assert.throws(() => buildPromptWithContext({
     prompt, gitDiff: { cwd: REPO_ROOT, paths: ['--ext-diff'] },
   }), /非法的 gitDiff\.paths/);
+});
+
+test('blocks agent-added output caps before accessing the browser', async (t) => {
+  const chromeFetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('unexpected browser access');
+  });
+  for (const prompt of [
+    '请指出可复现的问题，若无请简述，180字内。',
+    '請檢查頁面。最多 300 字。',
+    '請檢查頁面。只列 3 條問題。',
+    '请在180字内回答。',
+    'Review this diff. List only 3 findings.',
+  ]) {
+    const blocked = await askGeminiWeb({ prompt, returnMode: 'path_only' });
+    assert.equal(blocked.status, 'PROMPT_OUTPUT_LIMIT', prompt);
+    assert.equal(blocked.submitted, false);
+  }
+  assert.equal(chromeFetch.mock.callCount(), 0);
+
+  const prompt = '请指出可复现的问题，若无请简述，180字内。';
+  const explicit = buildPromptWithContext({ prompt, taskType: 'review', allowOutputLimits: true });
+  assert.equal(explicit.fullPrompt, prompt);
+  const longReview = buildPromptWithContext({ prompt: '目标'.repeat(3000), taskType: 'review' });
+  assert.match(longReview.contextBundleMarkdown, /完整评审/);
+  const report = '审计这里的 180 字符输入校验。判断库存 under 3 items 时的行为。';
+  assert.ok(buildPromptWithContext({ prompt: report, taskType: 'review' }).fullPrompt.startsWith(report));
 });
 
 test('over-budget and missing context abort before opening Chrome', async (t) => {
@@ -172,14 +222,18 @@ test('oversize and interrupted replies report separate return and generation sta
   assert.equal(full.responseLength, longLine.length);
 });
 
-test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async () => {
+test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'gws-mcp-config-test-'));
+  const configPath = join(folder, 'storage.config.json');
+  writeFileSync(configPath, '{}');
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
   const { mcpServers } = JSON.parse(readFileSync(join(REPO_ROOT, '.mcp.json'), 'utf8'));
   const server = mcpServers['gemini-web-studio'];
   await new Promise((resolveDone, rejectDone) => {
     const child = spawn(server.command, server.args, {
       cwd: resolve(REPO_ROOT, server.cwd),
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...server.env },
+      env: { ...process.env, ...server.env, GEMINI_WEB_STUDIO_CONFIG: configPath },
     });
     child.on('error', rejectDone);
     let out = '';
@@ -217,7 +271,7 @@ test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async () =
           .filter(Boolean)
           .map((l) => JSON.parse(l));
         assert.equal(lines.length, 3);
-        assert.equal(lines[0].result.serverInfo.version, '1.4.0');
+        assert.equal(lines[0].result.serverInfo.version, '1.4.3');
         const toolNames = lines[1].result.tools.map((t) => t.name);
         assert.deepEqual(toolNames, [
           'gemini_web_open',
