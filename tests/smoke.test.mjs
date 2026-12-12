@@ -222,7 +222,7 @@ test('oversize and interrupted replies report separate return and generation sta
   assert.equal(full.responseLength, longLine.length);
 });
 
-test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) => {
+test('MCP stdio handshake exposes all 8 tools and gemini_web_status', async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'gws-mcp-config-test-'));
   const configPath = join(folder, 'storage.config.json');
   writeFileSync(configPath, '{}');
@@ -278,6 +278,7 @@ test('MCP stdio handshake exposes all 7 tools and gemini_web_status', async (t) 
           'gemini_web_open',
           'gemini_web_status',
           'gemini_web_ask',
+          'gemini_web_read_active',
           'gemini_web_search_notes',
           'gemini_web_read_note',
           'gemini_web_cleanup_tabs',

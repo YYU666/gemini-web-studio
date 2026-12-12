@@ -172,7 +172,7 @@ export function buildPromptWithContext({
   maxContextChars,
   contextMode = 'auto',
   fileThresholdChars = AUTO_ATTACHMENT_THRESHOLD,
-} = {}) {
+} = {}, { deadline } = {}) {
   const request = String(prompt || '').trim();
   if (allowOutputLimits !== true && taskType !== 'media' && OUTPUT_LIMIT_PATTERNS.some((pattern) => pattern.test(request))) {
     throw new ContextError(
@@ -271,6 +271,7 @@ export function buildPromptWithContext({
     const tail = ['--', ...paths];
     const readGit = (gitArgs, maxBuffer) => execFileSync('git', gitArgs, {
       cwd, encoding: 'utf8', maxBuffer, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      ...(deadline && { timeout: Math.max(1, Math.min(15000, deadline - Date.now())) }),
     });
     const readDiff = (options, maxBuffer) => readGit([...args, ...options, ...tail], maxBuffer);
     const partition = scope && (scope.allowedPaths !== undefined || scope.referenceOnlyFiles.length);

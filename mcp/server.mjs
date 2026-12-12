@@ -151,9 +151,26 @@ const TOOLS = [
         chatUrl: { type: 'string', description: '在固定的 Gemini 标签页中恢复上次结果的对话。与 newChat 二选一' },
         saveNote: { type: 'boolean', description: '默认保存 Markdown 正文。summary、path_only 始终保存。显式 full 可选择不保存。' },
         downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
-        timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，Chrome 默认 180，桌面默认 600）' },
+        waitForCompletion: { type: 'boolean', default: true, description: '桌面长任务推荐 false。确认新提问后返回 PENDING 和 turnId，只用 gemini_web_read_active 续查，禁止重发。' },
+        timeoutSeconds: { type: 'number', description: 'Chrome 等待 15~600 秒，默认 180。桌面整次调用最多 135 秒，超时后已确认轮次返回 PENDING。' },
       },
     },
+  },
+  {
+    name: 'gemini_web_read_active',
+    description: '仅连接当前 Windows Gemini.exe。读取最新轮，不启动、聚焦、切换或发送。完成时原生复制覆盖剪贴板，保存并返回完整 Markdown。PENDING 时用同一 turnId 续查。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        target: { type: 'string', enum: ['desktop'], default: 'desktop' },
+        turnId: { type: 'string', pattern: '^[a-f0-9]{64}$', description: '原回执中的标识。仅在明确授权读取当前最新轮且没有标识时省略。' },
+        timeoutSeconds: { type: 'number', exclusiveMinimum: 0, maximum: 135, default: 20 },
+        title: { type: 'string' },
+        project: { type: 'string' },
+      },
+    },
+    annotations: { destructiveHint: false, idempotentHint: true },
   },
   {
     name: 'gemini_web_search_notes',
@@ -204,10 +221,10 @@ const TOOLS = [
   },
 ];
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, started) {
   let payload;
-  if (['gemini_web_open', 'gemini_web_status', 'gemini_web_ask'].includes(name)) {
-    payload = await routeGemini(name.slice('gemini_web_'.length), args);
+  if (['gemini_web_open', 'gemini_web_status', 'gemini_web_ask', 'gemini_web_read_active'].includes(name)) {
+    payload = await routeGemini(name.slice('gemini_web_'.length), args, loadConfig(), { started });
   } else if (name === 'gemini_web_search_notes') {
     payload = searchArchiveNotes(loadConfig(), args);
   } else if (name === 'gemini_web_read_note') {
@@ -227,7 +244,7 @@ async function handleToolCall(name, args = {}) {
   };
 }
 
-async function handleMessage(msg, serverVersion) {
+async function handleMessage(msg, serverVersion, started) {
   if (!msg || typeof msg !== 'object') return null;
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
   if (!hasId) return null;
@@ -258,7 +275,7 @@ async function handleMessage(msg, serverVersion) {
     if (method === 'tools/call') {
       const toolName = String(msg.params?.name || '');
       const toolArgs = msg.params?.arguments || {};
-      const result = await handleToolCall(toolName, toolArgs);
+      const result = await handleToolCall(toolName, toolArgs, started);
       return { jsonrpc: '2.0', id, result };
     }
     if (method === 'resources/list') {
@@ -303,17 +320,18 @@ function startStdioServer() {
   }
 
   function enqueuePayload(parsed, mode) {
+    const started = Date.now();
     queue = queue.then(async () => {
       if (Array.isArray(parsed)) {
         const outs = [];
         for (const item of parsed) {
-          const r = await handleMessage(item, serverVersion);
+          const r = await handleMessage(item, serverVersion, started);
           if (r) outs.push(r);
         }
         if (outs.length > 0) writeFrame(outs, mode);
         return;
       }
-      const res = await handleMessage(parsed, serverVersion);
+      const res = await handleMessage(parsed, serverVersion, started);
       if (res) writeFrame(res, mode);
     });
   }
@@ -343,8 +361,8 @@ function startStdioServer() {
         rawBuffer = rawBuffer.subarray(total);
         try {
           enqueuePayload(JSON.parse(body), 'lsp');
-        } catch (err) {
-          process.stderr.write(`[gemini-web-studio] Bad LSP JSON: ${err.message}\n`);
+        } catch {
+          process.stderr.write('[gemini-web-studio] Bad LSP JSON\n');
         }
         continue;
       }
@@ -356,8 +374,8 @@ function startStdioServer() {
       if (!line) continue;
       try {
         enqueuePayload(JSON.parse(line), framingMode);
-      } catch (err) {
-        process.stderr.write(`[gemini-web-studio] Bad line JSON: ${err.message}\n`);
+      } catch {
+        process.stderr.write('[gemini-web-studio] Bad line JSON\n');
       }
     }
   }
@@ -369,7 +387,7 @@ function startStdioServer() {
   });
 
   const shutdown = () => {
-    queue.finally(() => process.exit(0));
+    queue.finally(() => process.stdout.end(() => process.exit(0)));
   };
   process.stdin.on('end', shutdown);
   process.stdin.on('close', shutdown);

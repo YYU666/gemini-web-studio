@@ -7,7 +7,8 @@ description: Use Gemini Web Studio when the user asks to use Gemini 网页版 or
 
 通过 Gemini Web Studio 提供的 `gemini_web_*` MCP 工具，默认在独立 Chrome 中使用 Gemini 网页版。Codex 中使用 `$gemini-web-studio:gemini-web`，Antigravity 中使用 `/gemini-web`。其他本地 MCP 客户端可直接调用同名工具。
 
-- 指定 Windows Gemini.exe 时，状态、打开和发送三次调用都传 `target: "desktop"`。先检查 `backend: "windows-uia"` 和连接状态。桌面发送只支持独立新对话，可传 `model: "Gemini 4 Carbon"` 和已有技能的完整名称 `skill: "refmuse-智囊"`。附件仅限明确授权的文件。不要替用户选择应用或开启屏幕分享。原生复制会把回复写入剪贴板。遇到失败先核对窗口，`submitted: true` 时禁止重发。不要切换到网页补发。
+- 指定 Windows Gemini.exe 时，状态、打开和发送均传 `target: "desktop"`。先检查 `backend: "windows-uia"` 和连接状态。桌面发送只支持独立新对话，可传 `model: "Gemini 4 Carbon High"` 和已有技能的完整名称 `skill: "refmuse-智囊"`。附件仅限明确授权的文件。不要替用户选择应用或开启屏幕分享。原生复制会把回复写入剪贴板。
+- 桌面长任务用 `gemini_web_ask` 加 `waitForCompletion: false` 和 `timeoutSeconds: 90`。收到 PENDING 后只调用 `gemini_web_read_active`，传原 `turnId` 和 `timeoutSeconds: 60` 分段等待。单次上限 135 秒。断线丢失标识且用户授权读取当前最新轮时，可直接传 `{"target":"desktop","timeoutSeconds":30}`。勿切换对话或绕过失配。完成会自动归档并返回完整正文。`submitted: true` 或 `submission` 为 unknown、confirmed 时禁止重发或改用网页补发。
 
 - 只检查浏览器和登录状态时，调用 `gemini_web_status`。需要打开专用窗口时，调用 `gemini_web_open`。
 - 用户要求清理旧 Gemini 标签页时，调用 `gemini_web_cleanup_tabs`，通过 `keepRecent` 设置保留数量。只问能清理多少时使用 `dryRun: true`。

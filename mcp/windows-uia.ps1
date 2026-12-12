@@ -145,10 +145,14 @@ function Connect-Window($request) {
     if (!$exe) { $info.status = 'NOT_INSTALLED'; return $info }
     $signature = Get-AuthenticodeSignature -LiteralPath $exe
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Google LLC(,|$)') { throw 'TARGET_UNTRUSTED' }
-    if (!$request.readOnly) {
+    $script:recover = [bool]$request.recover
+    if ($recover -and !$request.readOnly) { throw 'INVALID_MODE' }
+    if (!$request.readOnly -or $recover) {
         $script:mutex = [Threading.Mutex]::new($false, 'Local\GeminiWebStudio.Desktop')
         try { $script:locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $script:locked = $true }
         if (!$locked) { throw 'CHAT_BUSY' }
+    }
+    if (!$request.readOnly) {
         if (!$running.Count) {
             Start-Process -FilePath $exe
             $info.launched = $true
@@ -165,6 +169,7 @@ function Connect-Window($request) {
     $p = Require-One $windows 'AMBIGUOUS_TARGET'
     $script:processId = $p.Id
     $script:handle = $p.MainWindowHandle
+    $script:windowKey = "$processId/$handle/$($p.StartTime.ToFileTimeUtc())"
     $script:window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     if ($window.Current.ClassName -ne 'Chrome_WidgetWin_1' -or $window.Current.ProcessId -ne $processId) { throw 'TARGET_MISMATCH' }
     $info.running = $true
@@ -211,8 +216,8 @@ function Connect-Window($request) {
     return $info
 }
 
-$sendLabels = @('傳送訊息','发送消息','Send message','Send')
-$stopLabels = @('停止回覆','停止生成','停止回應','停止回答','停止回复','Stop response','Stop generating')
+$sendLabels = @('傳送訊息','發送訊息','发送消息','傳送','发送','Send message','Send')
+$stopLabels = @('停止回覆','停止生成','停止回應','停止回答','停止回复','停止產生','停止响应','停止','Stop','Stop response','Stop generating','Stop generating response')
 function Check-Empty {
     if (Find-Label $composer $stopLabels) { throw 'CHAT_BUSY' }
     if ($composer.Current.ClassName -match 'with-file-preview' -or (Find-Type $composer Menu) -or
@@ -281,7 +286,8 @@ function Verify-Skill($name) {
             $groups = @(Find-Label $composer @('技能','Skills') | Where-Object {
                 $_.Current.ClassName -match '\bat-mentions-v2-group\b'
             })
-            if ($groups.Count -ne 1) { continue }
+            if ($groups.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+            if (!$groups.Count) { continue }
             $options = @(Find-Type $groups[0] MenuItem | Where-Object {
                 $_.Current.ClassName -match '\bat-mentions-v2-item\b' -and
                 $_.Current.Name -cmatch ('^' + [regex]::Escape($name) + '(?:, |，|$)')
@@ -381,7 +387,8 @@ function Verify-Composition {
     if ((Current-Model) -cne $model) { throw 'MODEL_MISMATCH' }
     if (!(Check-Files)) { throw 'ATTACHMENT_NOT_READY' }
     if (!$expected -or !$value.Current.Value.Equals($expected) -or (Find-Type $composer Menu)) { throw 'INPUT_INCOMPLETE' }
-    if ($skill -and !(Find-Label $edit $skill)) { throw 'SKILL_MISMATCH' }
+    if ($skill -and @(Find-Label $edit $skill | Where-Object { $_.Current.Name -ceq $skill }).Count -ne 1) { throw 'SKILL_MISMATCH' }
+    if (Find-Label $composer $stopLabels) { throw 'CHAT_BUSY' }
 }
 function Compose-Message($text) {
     Verify-Window
@@ -397,17 +404,30 @@ function Compose-Message($text) {
     $edit.SetFocus()
     if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
     $value.SetValue($raw)
-    Start-Sleep -Milliseconds 700
-    if ($skill -and $value.Current.Value.Equals($raw)) {
-        $group = Require-One (Find-Label $composer @('技能','Skills') | Where-Object {
+    $selected = $false
+    for ($i = 0; $i -lt 24; $i++) {
+        Start-Sleep -Milliseconds 250
+        $actual = $value.Current.Value
+        if ($actual.Equals($expected) -and !(Find-Type $composer Menu) -and
+            (!$skill -or (Find-Label $edit $skill)) -and (Find-Label $composer $sendLabels)) { break }
+        if (!$skill -or $selected -or !$actual.Equals($raw)) { continue }
+        $groups = @(Find-Label $composer @('技能','Skills') | Where-Object {
             $_.Current.ClassName -match '\bat-mentions-v2-group\b'
-        }) 'SKILL_NOT_FOUND'
-        $option = Require-One (Find-Type $group MenuItem | Where-Object {
+        })
+        if ($groups.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+        if (!$groups.Count) { continue }
+        $options = @(Find-Type $groups[0] MenuItem | Where-Object {
+            $_.Current.ClassName -match '\bat-mentions-v2-item\b' -and
             $_.Current.Name -cmatch ('^' + [regex]::Escape($skill) + '(?:, |，|$)')
-        }) 'SKILL_NOT_FOUND'
-        Invoke-Control $option
-        Start-Sleep -Milliseconds 400
+        })
+        if ($options.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+        if ($options.Count -and $value.Current.Value.Equals($raw)) {
+            Verify-Window
+            Invoke-Control $options[0]
+            $selected = $true
+        }
     }
+    if ($skill -and !$value.Current.Value.Equals($expected)) { throw 'SKILL_MISMATCH' }
     Verify-Composition
     return @{verified=$true; files=$files.Count; model=$model; skill=$skill}
 }
@@ -417,29 +437,48 @@ function Submit-Message {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and !$_.Current.IsOffscreen
     }) 'SEND_NOT_FOUND'
     Verify-Composition
+    Assert-Usable $send
+    $pattern = $send.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    if ($send.Current.Name -notin $sendLabels -or $send.Current.ClassName -match '\bstop-button\b') { throw 'SEND_NOT_FOUND' }
     $script:invoked = $true
-    Invoke-Control $send
+    $pattern.Invoke()
     return @{invoked=$true}
 }
-$copyLabels = @('複製回覆','複製回應','複製回答','复制回答','复制回复','Copy response','Copy answer')
+$copyLabels = @('複製回覆','複製回應','複製回答','复制回答','复制回复','复制响应','複製答案','复制答案','Copy response','Copy answer')
 function Observe-Turn {
-    if (!$invoked) { throw 'SUBMISSION_UNCONFIRMED' }
+    if (!$invoked -and !$recover) { throw 'SUBMISSION_UNCONFIRMED' }
     Verify-Window
+    if ($recover -and (!$expectedId) -and (!(Blank-Input) -or $composer.Current.ClassName -match 'with-file-preview')) {
+        throw 'UNSENT_DRAFT'
+    }
     $state = & (Join-Path $PSScriptRoot 'windows-turn.ps1')
     $script:copyButton = $state.button
+    $script:fragments = $state.fragments
+    $state.Remove('fragments')
     $state.Remove('button')
     return $state
 }
 function Copy-Response($request) {
     $state = Observe-Turn
     if (!$state.finished -or $request.turn -cne $state.turn -or $request.signature -cne $state.signature) { throw 'TURN_CHANGED' }
+    # A response can end below the viewport. Only invoke the verified footer by identity.
+    $pattern = $copyButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    if (!$copyButton.Current.IsEnabled -or $copyButton.Current.Name -notin ($copyLabels + @('複製','复制','Copy'))) { throw 'MARKDOWN_UNAVAILABLE' }
     $before = [Native]::GetClipboardSequenceNumber()
-    Invoke-Control $copyButton
+    $pattern.Invoke()
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 100
         $text = [Native]::ReadCopy($before,$processId)
         if ($text) {
+            $after = Observe-Turn
+            if (!$after.finished -or $after.turn -cne $state.turn -or $after.signature -cne $state.signature) { throw 'TURN_CHANGED' }
+            $state.fragments = $fragments
             $state.markdown = $text
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($text.Replace("`r`n", "`n"))
+                $state.sourceSha256 = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+            } finally { $sha.Dispose() }
             return $state
         }
     }
@@ -454,6 +493,8 @@ try {
         try {
             $request = ConvertFrom-Json -InputObject $line
             if ($request.action -ne 'connect' -and !$locked) { throw 'CHAT_BUSY' }
+            if ($recover -and $request.action -notin 'observe','copy') { throw 'READ_ONLY' }
+            $expectedId = $request.turnId
             $reply = switch ($request.action) {
                 'connect' { Connect-Window $request }
                 'prepare' { Prepare-Chat $request }

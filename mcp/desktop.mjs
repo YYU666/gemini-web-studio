@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -30,24 +30,18 @@ function startUIA() {
   child.on('error', onError);
   child.stdin.on('error', onError);
   return {
-    async call(action, data = {}, timeout = 30000) {
+    async call(action, data = {}) {
       check(!failed && child.stdin.writable, 'UIA_UNAVAILABLE');
       child.stdin.write(JSON.stringify({ action, ...data }) + '\n');
-      let timer;
-      try {
-        const line = await Promise.race([lines.next(), new Promise((_, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error(), { status: 'UIA_TIMEOUT' })), timeout);
-        })]);
-        check(!line.done, 'UIA_UNAVAILABLE');
-        const reply = JSON.parse(line.value);
-        if (reply.error) {
-          throw Object.assign(new Error(reply.error), { status: reply.error, invoked: reply.invoked });
-        }
-        return reply;
-      } finally {
-        clearTimeout(timer);
+      const line = await lines.next();
+      check(!line.done, 'UIA_UNAVAILABLE');
+      const reply = JSON.parse(line.value);
+      if (reply.error) {
+        throw Object.assign(new Error(reply.error), { status: reply.error, invoked: reply.invoked });
       }
+      return reply;
     },
+    abort() { child.kill(); }, // The private PowerShell process only, never Gemini.
     close() {
       child.stdin.end();
       const guard = setTimeout(() => child.kill(), 2000);
@@ -59,10 +53,12 @@ function startUIA() {
 
 export async function routeGemini(operation, args = {}, cfg = loadConfig(), options = {}) {
   const { target = 'chrome' } = cfg;
-  const selected = args.target === undefined ? target : args.target;
+  const selected = args.target === undefined ? (operation === 'read_active' ? 'desktop' : target) : args.target;
+  if (operation === 'read_active' && selected !== 'desktop') return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
   if (!['desktop', 'chrome'].includes(selected)) return { ok: false, status: 'INVALID_TARGET', submitted: false };
   if (selected === 'chrome') {
     if (args.skill !== undefined) return { ok: false, status: 'DESKTOP_SKILL_ONLY', submitted: false };
+    if (args.waitForCompletion === false || args.turnId !== undefined) return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
     const result = await (options.chrome || chrome)[operation](args);
     return {
       ...result, target: selected, backend: 'chrome-cdp',
@@ -91,7 +87,7 @@ function validateFiles(files) {
   });
 }
 
-function saveAnswer(cfg, args, prepared, actualModel, requestedModel, responseText) {
+function saveAnswer(cfg, args, prepared, actualModel, requestedModel, responseText, turnId) {
   const { contextMeta, scope } = prepared;
   const url = 'gemini://desktop';
   let savedNotePath = null;
@@ -101,7 +97,7 @@ function saveAnswer(cfg, args, prepared, actualModel, requestedModel, responseTe
       const { notePath, ...destination } = saveMarkdownNote(cfg, {
         title: args.title || args.prompt.slice(0, 36), project: args.project || args.gitDiff?.cwd,
         taskType: args.taskType || '问答/调研', url, model: actualModel,
-        prompt: args.prompt, responseText, contextMeta, scope, complete: true,
+        prompt: args.prompt, responseText, contextMeta, scope, complete: true, turnId,
       });
       savedNotePath = notePath;
       archive = { status: 'saved', ...destination };
@@ -116,44 +112,47 @@ function saveAnswer(cfg, args, prepared, actualModel, requestedModel, responseTe
   });
 }
 
-// Require three identical, finished observations of the *same* new turn.
-// A paused stream or a previous answer is never archived as complete.
-async function waitForAnswer(bridge, timeout, pause) {
-  const deadline = Date.now() + timeout;
-  let last, stable = 0;
-  while (Date.now() < deadline) {
-    const state = await bridge.call('observe', {}, Math.min(10000, deadline - Date.now())).catch((error) => {
-      if (error.status === 'UIA_TIMEOUT' && Date.now() >= deadline) check(false, 'GENERATION_TIMEOUT');
-      throw error;
-    });
-    check(!state.changed, 'TURN_CHANGED');
-    check(!state.interrupted, 'GENERATION_INCOMPLETE');
-    if (state.finished && state.turn && state.signature) {
-      stable = last?.turn === state.turn && last.signature === state.signature ? stable + 1 : 1;
-      last = state;
-      if (stable >= 3 && Date.now() < deadline) {
-        const result = await bridge.call('copy', { turn: state.turn, signature: state.signature });
-        check(result.turn === state.turn && result.signature === state.signature, 'TURN_CHANGED');
-        check(typeof result.markdown === 'string' && result.markdown.trim(), 'MARKDOWN_UNAVAILABLE');
-        return result.markdown.replace(/\r\n/g, '\n');
-      }
-    } else {
-      stable = 0;
-    }
-    await pause(800);
+// Compare UI text with the newly copied Markdown. Formatting, citation controls and
+// whitespace may differ. Require ordered anchors throughout, including both ends.
+function verifyMarkdown(markdown, fragments) {
+  check(Array.isArray(fragments) && fragments.length, 'MARKDOWN_UNAVAILABLE');
+  const canon = (s) => s.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  const text = canon(markdown);
+  const tokens = fragments.map(canon).filter(Boolean);
+  let offset = 0;
+  for (const token of tokens) {
+    const next = text.indexOf(token, offset);
+    check(next >= 0, 'MARKDOWN_MISMATCH');
+    offset = next + token.length;
   }
-  check(false, 'GENERATION_TIMEOUT');
+  check(offset > 0, 'MARKDOWN_MISMATCH');
 }
 
-async function runDesktop(operation, args, cfg, { platform = process.platform, connect = startUIA, pause = sleep }) {
+async function runDesktop(operation, args, cfg, {
+  platform = process.platform, connect = startUIA, pause = sleep, started = Date.now(),
+}) {
+  const read = operation === 'read_active';
+  const ask = operation === 'ask';
+  const diagnostics = { stage: 'validate', stagesMs: {}, elapsedMs: 0 };
+  let stageStart = started;
+  function stage(name) {
+    const now = Date.now();
+    const prev = diagnostics.stage;
+    diagnostics.stagesMs[prev] = (diagnostics.stagesMs[prev] || 0) + (now - stageStart);
+    diagnostics.stage = name;
+    diagnostics.elapsedMs = now - started;
+    stageStart = now;
+  }
   const base = {
     target: 'desktop', backend: 'windows-uia', running: false, connected: false,
-    notesDir: resolveNotesDir(cfg), submitted: false,
+    notesDir: resolveNotesDir(cfg), submitted: false, submission: read ? 'read_only' : 'not_sent', diagnostics,
   };
   let bridge, bundle;
   try {
     check(platform === 'win32', 'DESKTOP_WINDOWS_ONLY');
-    const ask = operation === 'ask';
+    check(args.waitForCompletion === undefined || (ask && typeof args.waitForCompletion === 'boolean'), 'DESKTOP_UNSUPPORTED_OPTION');
+    check(args.turnId === undefined || (read && typeof args.turnId === 'string' && /^[a-f0-9]{64}$/.test(args.turnId)), 'INVALID_TURN_ID');
+    if (read) check(Object.keys(args).every((key) => ['target', 'turnId', 'timeoutSeconds', 'title', 'project'].includes(key)), 'DESKTOP_UNSUPPORTED_OPTION');
     check(args.chatUrl === undefined && args.url === undefined && !(ask && args.newChat === false)
       && !args.downloadMedia && args.taskType !== 'media' && (ask || args.skill === undefined), 'DESKTOP_UNSUPPORTED_OPTION');
     const model = args.model ?? cfg.desktop?.defaultModel ?? '';
@@ -161,12 +160,31 @@ async function runDesktop(operation, args, cfg, { platform = process.platform, c
     check(typeof model === 'string' && (args.model === undefined || model.trim()), 'MODEL_NOT_FOUND');
     check(typeof skill === 'string' && (args.skill === undefined || /^[\p{L}\p{N}_.-]{2,80}$/u.test(skill)), 'SKILL_NOT_FOUND');
     check(args.newChat === undefined || typeof args.newChat === 'boolean', 'DESKTOP_UNSUPPORTED_OPTION');
-    const timeout = Math.max(15, Math.min(600, Number(args.timeoutSeconds ?? 600))) * 1000;
-    check(Number.isFinite(timeout), 'INVALID_TIMEOUT');
-    let prepared, files;
+    const seconds = args.timeoutSeconds ?? (read ? 20 : 135);
+    check(Number.isFinite(seconds) && seconds > 0, 'INVALID_TIMEOUT');
+    const deadline = started + Math.min(135, seconds) * 1000;
+    const remaining = () => deadline - Date.now();
+    async function call(action, data = {}, cap = 30000) {
+      stage(action);
+      const budget = Math.floor(Math.min(remaining(), cap));
+      check(budget > 0, 'UIA_TIMEOUT');
+      let timer;
+      try {
+        return await Promise.race([bridge.call(action, data, budget), new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            bridge.abort?.();
+            reject(Object.assign(new Error(), { status: 'UIA_TIMEOUT' }));
+          }, budget);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    stage('context');
+    let prepared = {}, files;
     if (ask) {
       check(typeof args.prompt === 'string' && args.prompt.trim(), 'PROMPT_REQUIRED');
-      prepared = buildPromptWithContext(args);
+      prepared = buildPromptWithContext(args, { deadline });
       files = validateFiles(args.uploadFiles ?? []);
       if (prepared.contextBundleMarkdown) {
         const path = join(tmpdir(), 'gemini-context-' + randomUUID() + '.md');
@@ -176,48 +194,107 @@ async function runDesktop(operation, args, cfg, { platform = process.platform, c
       }
     }
 
+    check(remaining() > 0, 'UIA_TIMEOUT');
     bridge = connect();
-    const info = await bridge.call('connect', {
-      executable: cfg.desktop?.executablePath || '', readOnly: operation === 'status',
+    const info = await call('connect', {
+      executable: cfg.desktop?.executablePath || '', readOnly: operation === 'status' || read, ...(read && { recover: true }),
     });
     Object.assign(base, info);
     if (operation === 'status') return base;
-    check(info.connected && info.running && info.focused, info.status === 'READY' ? 'FOCUS_FAILED' : info.status);
-    if (ask || args.newChat || model) {
-      const ready = await bridge.call('prepare', { newChat: ask || Boolean(args.newChat), model, skill });
+    check(info.connected && info.running && (read || info.focused), info.status === 'READY' ? 'FOCUS_FAILED' : info.status);
+    if (!read && (ask || args.newChat || model)) {
+      const ready = await call('prepare', { newChat: ask || Boolean(args.newChat), model, skill });
       check(!ready.draft, 'UNSENT_DRAFT');
       check(!(ask || args.newChat) || ready.fresh, 'NEW_CHAT_UNCONFIRMED');
       check(ready.currentModel && (!model || ready.modelVerified), 'MODEL_NOT_FOUND');
       check(!skill || ready.skill === skill, 'SKILL_NOT_FOUND');
       Object.assign(base, { currentModel: ready.currentModel, newChat: ready.fresh });
     }
-    if (!ask) return { ...base, ok: true };
-
-    for (const file of files) {
-      const ack = await bridge.call('attach', { file }, 45000);
-      check(ack.ready && ack.file === basename(file), 'ATTACHMENT_NOT_READY');
+    if (!ask && !read) return { ...base, ok: true };
+    if (ask) {
+      for (const file of files) {
+        const ack = await call('attach', { file }, 45000);
+        check(ack.ready && ack.file === basename(file), 'ATTACHMENT_NOT_READY');
+      }
+      if (files.length) prepared.contextMeta.uploadedFiles = files.map((file) => file === bundle ? 'context-bundle.md' : file);
+      const composed = await call('compose', { prompt: prepared.fullPrompt });
+      check(composed.verified && composed.files === files.length, 'INPUT_INCOMPLETE');
+      check(composed.model === base.currentModel, 'MODEL_MISMATCH');
+      check(composed.skill === skill, 'SKILL_MISMATCH');
+      base.skill = skill || null;
+      check(remaining() >= 5000, 'INSUFFICIENT_SUBMIT_TIME');
+      // The legacy flag is conservative. Only a matched query confirms submission.
+      base.submitted = true;
+      base.submission = 'unknown';
+      const sent = await call('submit', {}, 12000);
+      if (sent.invoked === false) {
+        base.submitted = false;
+        base.submission = 'not_sent';
+      }
+      check(sent.invoked === true, 'SUBMISSION_UNCONFIRMED');
     }
-    if (files.length) prepared.contextMeta.uploadedFiles = files.map((file) => file === bundle ? 'context-bundle.md' : file);
-    const composed = await bridge.call('compose', { prompt: prepared.fullPrompt });
-    check(composed.verified && composed.files === files.length, 'INPUT_INCOMPLETE');
-    check(composed.model === base.currentModel, 'MODEL_MISMATCH');
-    check(composed.skill === skill, 'SKILL_MISMATCH');
-    base.skill = skill || null;
-    // Once invoke is requested even transport failure must never trigger a resend.
-    base.submitted = true;
-    const sent = await bridge.call('submit');
-    check(sent.invoked, 'SUBMISSION_UNCONFIRMED');
-    const markdown = await waitForAnswer(bridge, timeout, pause);
-    return { ...base, ...saveAnswer(cfg, args, prepared, base.currentModel, model, markdown) };
+
+    const confirmBy = Math.min(deadline, Date.now() + 15000);
+    let last, stable = 0;
+    const pending = () => ({ ...base, ok: true, status: 'PENDING', complete: false });
+    while (remaining() > 0) {
+      const expected = base.turnId || args.turnId;
+      const state = await call('observe', { turnId: expected }, !base.turnId && ask ? confirmBy - Date.now() : 15000);
+      diagnostics.observations = (diagnostics.observations || 0) + 1;
+      diagnostics.phase = state.finished ? 'stabilizing' : state.phase;
+      check(!state.changed, 'TURN_CHANGED');
+      check(!state.interrupted, 'GENERATION_INCOMPLETE');
+      check(!expected || state.turnId === expected, 'TURN_CHANGED');
+      if (state.turnId) {
+        check(/^[a-f0-9]{64}$/.test(state.turnId), 'INVALID_TURN_ID');
+        base.turnId = state.turnId;
+        if (ask) base.submission = 'confirmed';
+        if (ask && args.waitForCompletion === false) return pending();
+      }
+      if (read && !base.turnId) check(false, 'NO_ACTIVE_TURN');
+      if (state.finished && state.turnId && state.turn && state.signature) {
+        stable = last?.turn === state.turn && last.signature === state.signature ? stable + 1 : 1;
+        last = state;
+        if (stable >= 3 && remaining() > 0) {
+          const result = await call('copy', { turnId: base.turnId, turn: state.turn, signature: state.signature }, 20000);
+          check(result.turnId === base.turnId && result.turn === state.turn && result.signature === state.signature, 'TURN_CHANGED');
+          check(typeof result.markdown === 'string' && result.markdown.trim(), 'MARKDOWN_UNAVAILABLE');
+          const markdown = result.markdown.replace(/\r\n/g, '\n');
+          verifyMarkdown(markdown, result.fragments);
+          const markdownSha256 = createHash('sha256').update(markdown).digest('hex');
+          check(result.sourceSha256 === markdownSha256, 'MARKDOWN_MISMATCH');
+          diagnostics.phase = 'verified';
+          stage('archive');
+          const receipt = saveAnswer(cfg, read ? {
+            ...args, returnMode: 'full', title: args.title || 'Gemini Desktop', prompt: '',
+          } : args, prepared, base.currentModel, read ? undefined : model, markdown, base.turnId);
+          return { ...base, ...receipt, complete: true,
+            ...(read && { responseText: markdown, truncated: false }),
+            markdownSha256 };
+        }
+      } else stable = 0;
+      if (ask && !base.turnId && Date.now() >= confirmBy) break;
+      stage('wait');
+      await pause(Math.max(0, Math.min(800, remaining())));
+    }
+    if (base.turnId) return pending();
+    check(false, 'GENERATION_TIMEOUT');
   } catch (error) {
-    if (error.invoked === false) base.submitted = false;
+    if (error.invoked === false && diagnostics.stage === 'submit') {
+      base.submitted = false;
+      base.submission = 'not_sent';
+    }
+    if (error.status === 'UIA_TIMEOUT' && base.turnId) {
+      return { ...base, ok: true, status: 'PENDING', complete: false, reason: 'UIA_TIMEOUT' };
+    }
     return {
       ...base, ok: false, status: error.status || 'DESKTOP_BRIDGE_FAILED',
-      message: error.details ? error.message : base.submitted
+      message: read ? '无法安全读取当前轮次，请核对原窗口，勿重发。' : error.details ? error.message : base.submitted
         ? '可能已提交，请在原窗口核对，勿重发。' : '桌面操作已停止，未提交。请检查 Gemini 窗口和输入框。',
       ...error.details,
     };
   } finally {
+    stage(diagnostics.stage);
     bridge?.close();
     if (bundle) {
       try { unlinkSync(bundle); } catch { /* Best effort after the picker releases the file. */ }

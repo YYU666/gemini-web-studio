@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 
@@ -55,7 +55,7 @@ export function resolveNotesDir(cfg) {
 }
 
 export function saveMarkdownNote(cfg, {
-  title, project, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta, complete, scope,
+  title, project, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta, complete, scope, turnId,
 }) {
   const date = todayStr();
   const name = singleLine(title || prompt) || 'Gemini';
@@ -83,15 +83,38 @@ export function saveMarkdownNote(cfg, {
   for (const file of mediaFiles) lines.push(`- **素材**：${singleLine(file, 512)}`);
   if (contextMeta?.gitDiffChars) lines.push(`- **Git diff**：${contextMeta.gitDiffChars} 字符`);
   const content = `${lines.join('\n')}\n\n## 提示词\n\n${prompt}\n${RESPONSE_HEADING}${responseText}\n`;
-  const filename = `${date}-${slugifyTopic(name)}-${randomUUID().slice(0, 12)}.md`;
+  if (turnId !== undefined && !/^[a-f0-9]{64}$/.test(turnId)) throw new Error('Invalid desktop turn');
+  const filename = turnId ? `desktop-${turnId}.md` : `${date}-${slugifyTopic(name)}-${randomUUID().slice(0, 12)}.md`;
 
+  let reused = false;
   function writeNote(dir) {
     mkdirSync(dir, { recursive: true });
     const notePath = join(dir, filename);
-    const tempPath = `${notePath}.tmp`;
+    const tempPath = `${notePath}.${randomUUID()}.tmp`;
+    function verifyExisting() {
+      try {
+        const file = lstatSync(notePath);
+        if (file.isFile() && file.nlink === 1) {
+          const note = parseNote(notePath, [realpathSync(dir)]);
+          if (note.complete && note.url === url && note.body === responseText) {
+            reused = true;
+            return notePath;
+          }
+        }
+      } catch { /* A damaged or unreadable note must not produce a second copy. */ }
+      throw Object.assign(new Error('Archive conflict'), { code: 'ARCHIVE_CONFLICT' });
+    }
+    if (turnId && existsSync(notePath)) return verifyExisting();
     try {
       writeFileSync(tempPath, content, { encoding: 'utf8', flag: 'wx' });
-      renameSync(tempPath, notePath);
+      if (turnId) {
+        // Publish a complete file without clobbering a concurrent read or a user edit.
+        try { linkSync(tempPath, notePath); }
+        catch (error) {
+          if (error.code === 'EEXIST') return verifyExisting();
+          throw error;
+        }
+      } else renameSync(tempPath, notePath);
     } finally {
       rmSync(tempPath, { force: true });
     }
@@ -101,11 +124,15 @@ export function saveMarkdownNote(cfg, {
   let fallbackReason;
   try {
     const dir = knowledgeDirectory(cfg);
-    if (dir) return { notePath: writeNote(dir), destination: 'knowledgeBase' };
+    if (turnId && dir && !existsSync(join(dir, filename)) && existsSync(join(localDirectory(cfg), filename))) {
+      return { notePath: writeNote(localDirectory(cfg)), destination: 'local', reused: true };
+    }
+    if (dir) return { notePath: writeNote(dir), destination: 'knowledgeBase', ...(reused && { reused }) };
   } catch (error) {
+    if (error.code === 'ARCHIVE_CONFLICT') throw error;
     fallbackReason = error.code || error.message;
   }
-  return { notePath: writeNote(localDirectory(cfg)), destination: 'local', fallbackReason };
+  return { notePath: writeNote(localDirectory(cfg)), destination: 'local', fallbackReason, ...(reused && { reused }) };
 }
 
 function archiveRoots(cfg) {

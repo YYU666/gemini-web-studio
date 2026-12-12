@@ -15,7 +15,7 @@
 - 插件默认把网页捕获的正文完整保存，再返回 `summary` 短回执。`path_only` 给出归档路径和短预览，`full` 可显式返回更多正文。设置回执长度不会改变发给 Gemini 的任务要求。
 - 二审和定向调研必传 `scope`、`responseFormat: "bot_brief"` 和 `returnMode: "summary"`。审计和代码、设计评审使用 `taskType: "review"`。背景材料放在 `scope.referenceOnlyFiles`，由插件读取并标为只读。
 - 文字任务的原始 `prompt` 如果疑似含有常见的字数或发现条数限制，会在发送前返回 `PROMPT_OUTPUT_LIMIT`。只有用户明确要求限制 Gemini 正文时，才传入 `allowOutputLimits: true`。短回执长度由 `returnMode` 和 `maxReturnChars` 控制。
-- 生成中断或等待超时时，已有正文标记为 `PARTIAL`。回执的 `truncated` 只表示回给 Agent 的内容较短。
+- Chrome 生成中断或等待超时时，已有正文标记为 `PARTIAL`。桌面只归档完整正文。回执的 `truncated` 只表示回给 Agent 的内容较短。
 - 新任务默认在专用 Chrome 中固定的 Gemini 标签页里开启新对话，续聊用 `chatUrl` 在同一页恢复。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
 - 网页显示休息提醒时返回 `BREAK_REMINDER`。`submitted` 指示请求是否已提交，点网页上的「Got it」后可在原对话查看进度。
 
@@ -36,16 +36,37 @@
 ```json
 {
   "target": "desktop",
-  "model": "Gemini 4 Carbon",
+  "model": "Gemini 4 Carbon High",
   "skill": "refmuse-智囊",
   "prompt": "请用 Markdown 解释为什么松树四季常青。",
-  "returnMode": "full"
+  "waitForCompletion": false,
+  "timeoutSeconds": 90
 }
 ```
 
 桌面发送会单独开启新对话。可选模型为 Gemini 4 Carbon、Neon、Hydrogen，保留当前思考程度。可选技能按「技能」分组中的完整名称校验，使用原生 @ 标记。插件逐个核验文件预览，保护已有草稿和附件。桌面不接受对话链接、续聊或媒体下载，暂停生成时不会自动继续。清理标签页与关闭工具仅供专用 Chrome 使用。
 
-发送期间请勿编辑或切换对话。桌面默认等待 600 秒，可通过 `timeoutSeconds` 缩短。插件核对本轮提问和回答，等待生成结束并稳定后调用原生复制回覆按钮。该操作会将回复写入系统剪贴板。插件只读取本次 Gemini 进程刚写入的文本。完整 Markdown 沿用 `localNotesDir` 和知识库归档规则，回执长度独立控制。若遇到 `UNSENT_DRAFT`、`ATTACHMENT_NOT_READY` 或控件不匹配，请在原窗口核对草稿。若 `submitted: true`，即使生成超时或复制失败也请勿重发，先在该对话中查看结果。
+#### 在 Antigravity 中分段等待
+
+上例传给 `gemini_web_ask`。指定 High 会核对当前思考程度，未匹配就停止。长任务建议用 `waitForCompletion: false`。确认本轮提问和输入框状态后会返回 `PENDING`、`submission: "confirmed"` 和 `turnId`。省略时仍会同步等待。桌面 `timeoutSeconds` 覆盖启动、选技能、附件、发送、等待和提取，默认和上限均为 135 秒，为 180 秒断线预留时间。旧的 600 秒参数自动收窄。超时只结束本次桥接，绝不停止 Gemini。请逐次调用，期间保持原窗口和对话不变。
+
+将回执中的标识原样传给 `gemini_web_read_active`。下例的示意值须替换。每次仍是 `PENDING` 时，只用同一标识继续调用此工具。默认读取预算 20 秒，最长 135 秒。
+
+```json
+{"target":"desktop","turnId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","timeoutSeconds":60}
+```
+
+若 MCP 断线、重启且没有标识，确认已授权读取**当前窗口最新一轮**后，可直接调用 `gemini_web_read_active`。
+
+```json
+{"target":"desktop","timeoutSeconds":30}
+```
+
+此工具仅连接现有窗口，不启动、聚焦、切换、编辑、发送或翻查历史。无标识的结果不能证明属于某次旧请求。有标识时会检查 Gemini 进程、窗口、对话和提问控件。切换、重载或 Gemini 重启可能使标识失效。遇到 `TURN_CHANGED` 或目标不唯一时停止，勿删除标识绕过校验。仅有媒体播放器时返回 `MEDIA_RESPONSE_UNSUPPORTED`。
+
+插件检查停止控件、回复级复制按钮及连续三次一致的非空正文。原生复制会覆盖系统剪贴板，只读本次 Gemini 进程新写入的文本，并复核复制前后轮次、正文和可见文字顺序。读取成功返回 `COMPLETED`、完整 Markdown `responseText`、`markdownSha256`、`savedNotePath`。沿用 `notesDir` 对应的知识库和本地回退规则。相同轮次复用同一笔记。恢复时不重建原始提示词、附件或项目元数据，可传 `title`、`project`。同步 ask 的 `returnMode`、`saveNote` 规则不变。
+
+桌面 ask 的 `submission` 用于判断发送状态。`not_sent` 表示未调用发送，先检查草稿和附件。`unknown` 表示无法确认，`confirmed` 表示已核对新提问。后两种情况均禁止重发。兼容字段 `submitted: true` 同样表示可能已经发出。错误、暂停、空白和不完整内容不会当作完成。排障只需提供状态和 `diagnostics` 中的阶段、耗时、观察次数，勿记录提示词或回复。
 
 ### Codex
 
