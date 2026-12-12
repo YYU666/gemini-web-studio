@@ -390,8 +390,16 @@ function startStdioServer() {
     drainBuffer();
   });
 
+  let stopping = false;
   const shutdown = () => {
-    queue.finally(() => process.stdout.end(() => process.exit(0)));
+    if (stopping) return;
+    stopping = true;
+    queue.finally(() => {
+      process.stdin.pause();
+      process.stdout.end();
+      // Give outstanding Chrome sockets time to drain on Windows.
+      setTimeout(() => process.exit(0), 2500).unref();
+    });
   };
   process.stdin.on('end', shutdown);
   process.stdin.on('close', shutdown);

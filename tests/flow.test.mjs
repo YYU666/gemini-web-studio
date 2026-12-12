@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,73 @@ function temporary(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('9333 mode requires explicit local selection and the exact installed profile and port', t => {
+  const home = temporary(t);
+  const modeDir = join(home, '.gemini-web-studio', 'flow');
+  const root = join(home, '.gemini', 'config', 'plugins', 'gemini-web-studio');
+  const profileDir = join(root, 'chrome-profile');
+  mkdirSync(modeDir, { recursive: true });
+  mkdirSync(join(profileDir, 'Default'), { recursive: true });
+  const choose = () => spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import {flowProfile} from "./mcp/flow-browser.mjs";try{console.log(flowProfile().debugPort)}catch{console.log("blocked")}'],
+  { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } }).stdout.trim();
+  const set = (dir, port) => writeFileSync(join(root, 'storage.config.json'),
+    JSON.stringify({ chrome: { profileDir: dir, debugPort: port } }));
+  assert.equal(choose(), '9435');
+  writeFileSync(join(modeDir, 'browser-mode'), 'gemini-studio-9333');
+  set(profileDir, 9333);
+  assert.equal(choose(), '9333');
+  set(profileDir, 9334);
+  assert.equal(choose(), 'blocked');
+  set(join(home, 'Google', 'Chrome', 'User Data'), 9333);
+  assert.equal(choose(), 'blocked');
+  writeFileSync(join(modeDir, 'browser-mode'), 'unknown');
+  assert.equal(choose(), 'blocked');
+});
+
+test('9333 refuses an unverified or changed owner and foreign debugger', async t => {
+  let endpoint = 'ws://127.0.0.1:9333/devtools/browser/ab-cd';
+  const http = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, 'http://127.0.0.1:9333/json/version');
+    return { json: async () => ({ webSocketDebuggerUrl: endpoint }) };
+  });
+  await assert.rejects(verifiedEndpoint(7, () => 8, 9333), /ISOLATION_UNVERIFIED/);
+  assert.equal(http.mock.callCount(), 0);
+  assert.equal(await verifiedEndpoint(7, () => 7, 9333), endpoint);
+  endpoint = 'ws://127.0.0.1:9435/devtools/browser/ab-cd';
+  await assert.rejects(verifiedEndpoint(7, () => 7, 9333), /ISOLATION_UNVERIFIED/);
+});
+
+test('9333 requires a matching account, separate mu name and Ultra entitlement', async () => {
+  const user = 'mu@example.test';
+  const verify = (name, plan, header = user) => dom({ user: header, panel: name + '\n' + user, plan })('verify', { shared: true });
+  assert.equal((await verify('Z', 'ULTRA')).status, 'ACCOUNT_UNCONFIRMED');
+  assert.equal((await verify('mu', 'ULTRA', 'wrong@example.test')).status, 'ACCOUNT_MISMATCH');
+  assert.equal((await verify('mu', 'PRO')).status, 'ULTRA_UNCONFIRMED');
+  const valid = await verify('mu', 'ULTRA\n1,000 點 Google Flow 點數\n500 AI credits');
+  assert.equal(valid.status, 'OK');
+  assert.equal(valid.planBalance, 1000);
+});
+
+test('only explicit bounded Flow plan quotes, never ambiguous costs, extra AI credits or price changes', async () => {
+  const read = async (quote, extra) => (await dom({ user: 'mu@example.test', url: FLOW + '/project/fresh',
+    compose: { ratio: '16:9', icon: 'crop_16_9', count: 'x1', quote } })('check',
+    { project: 'fresh', aspectRatio: '16:9', ...extra })).status;
+  const cap = { maxPlanCredits: 3, planBalance: 5 };
+  const quote = 'Generating will use 3 Google Flow credits';
+  assert.equal(await read('生成內容會使用 0 點'), 'OK');
+  assert.equal(await read(quote), 'CREDIT_LIMIT_EXCEEDED');
+  assert.equal(await read(quote, cap), 'OK');
+  assert.equal(await read('生成內容會使用 3 點 Google Flow 點數', cap), 'OK');
+  assert.equal(await read(quote, { ...cap, planBalance: 2 }), 'PLAN_CREDITS_UNVERIFIED');
+  assert.equal(await read(quote, { ...cap, cost: 0 }), 'COST_CHANGED');
+  assert.equal(await read('Generating will use 3 credits', cap), 'PLAN_CREDITS_UNVERIFIED');
+  for (const value of ['Buy 3 credits', 'Generating will use 1 AI credit', '$1', '', 'Generating will use 0 credits plus tax']) {
+    assert.equal(await read(value, cap), 'SETTINGS_UNVERIFIED');
+  }
+});
+
 
 test('only the exact new Flow origin is a valid tab', () => {
   assert.equal(FLOW, 'https://flow.google.com');
@@ -71,6 +139,9 @@ test('unsupported video, overrides, malformed inputs and no user binding never t
     ['generate_image', { prompt: ' ' }, 'INVALID_ARGUMENT'],
     ['generate_image', { prompt, timeoutSeconds: Infinity }, 'INVALID_ARGUMENT'],
     ['generate_image', { prompt, account }, 'INVALID_ARGUMENT'],
+    ['generate_image', { prompt, maxPlanCredits: -1 }, 'INVALID_ARGUMENT'],
+    ['generate_image', { prompt, maxPlanCredits: 1.5 }, 'INVALID_ARGUMENT'],
+    ['generate_image', { prompt, maxPlanCredits: '1' }, 'INVALID_ARGUMENT'],
     ['generate_image', { prompt }, 'ACCOUNT_UNCONFIRMED'],
     ['open', { profileDir: 'Default' }, 'INVALID_ARGUMENT'],
     ['status', { debugPort: 9333 }, 'INVALID_ARGUMENT'],
@@ -105,7 +176,7 @@ function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media =
       { ...element('', 'Start generation'), click });
     selectors['[role=textbox][contenteditable=true]'] = [{ ...element(prompt), querySelector: () => null }];
     selectors['[role=radio]'] = ['Image', count, '1k'].map(name => ({ ...element(name), ariaChecked: 'true' }));
-    selectors['span,p,div'] = [element('Generating will use ' + cost + ' credits')];
+    selectors['flow-credit-cost-label'] = [element(compose.quote ?? ('Generating will use ' + cost + ' credits'))];
   }
   return (action, params = {}) => runInNewContext('(' + flowUI.toString() + ')(action, params)', {
     action, params: { account, ...params }, crypto, TextEncoder, location: new URL(url),
@@ -129,17 +200,20 @@ test('classifies reachable, signed-in, login, challenge, restricted and manual s
 test('actual composer requires image, zero credits, x1 and the requested ratio at the click', async () => {
   for (const ratio of ['1:1', '9:16', '16:9']) {
     let clicks = 0;
-    const state = { project: 'fresh', prompt, aspectRatio: ratio };
+    const state = { project: 'fresh', prompt, aspectRatio: ratio, cost: 0 };
     const fixture = overrides => dom({
       body: 'Start creating or drop media', user: 'mu@example.test', url: FLOW + '/project/fresh',
       compose: { cost: 0, count: 'x1', ratio, icon: 'crop_' + ratio.replace(':', '_'), click: () => clicks++, ...overrides },
     });
-    assert.equal((await fixture({ cost: 1 })('check', state)).status, 'SETTINGS_UNVERIFIED');
+    assert.equal((await fixture({ cost: 1 })('check', state)).status, 'CREDIT_LIMIT_EXCEEDED');
     assert.equal((await fixture({ count: 'x2' })('submit', state)).status, 'SETTINGS_UNVERIFIED');
     assert.equal((await fixture({ icon: 'crop_4_3' })('submit', state)).status, 'SETTINGS_UNVERIFIED');
     assert.equal((await fixture()('check', state)).status, 'OK');
-    assert.equal((await fixture()('submit', state)).status, 'OK');
-    assert.equal(clicks, 1);
+    const position = await fixture()('submit', state);
+    assert.equal(position.status, 'OK');
+    assert.equal(position.x, 0.5);
+    assert.equal(position.y, 0.5);
+    assert.equal(clicks, 0);
   }
 });
 
@@ -149,7 +223,7 @@ test('account identity, visible account panel and Ultra proof must all agree', a
     ['other@example.test', user, 'ULTRA', 'ACCOUNT_MISMATCH'],
     [undefined, user, 'ULTRA', 'ACCOUNT_UNCONFIRMED'],
     [user, 'other@example.test', 'ULTRA', 'ACCOUNT_MISMATCH'],
-    [user, undefined, 'ULTRA', 'ACCOUNT_UNCONFIRMED'],
+    [user, undefined, 'ULTRA', 'ACCOUNT_LOADING'],
     [user, user, 'PRO', 'ULTRA_UNCONFIRMED'],
     [user, user, 'Upgrade to Ultra', 'ULTRA_UNCONFIRMED'],
     [user, user, 'ULTRA', 'OK'],
@@ -172,7 +246,7 @@ function transaction(overrides = {}) {
   const log = [];
   let now = 0;
   const defaults = { status: 'SIGNED_IN', new: { status: 'OK', existing: [] }, project: { status: 'OK', project: 'fresh' },
-    result: { status: 'OK', asset: 'tile', x: 1, y: 1 } };
+    submit: { status: 'OK', x: 1, y: 1 }, result: { status: 'OK', asset: 'tile', x: 1, y: 1 } };
   const page = {
     async evalJs(expression) {
       const step = JSON.parse(expression.split(')(').at(-1).split(',')[0]);
@@ -181,7 +255,11 @@ function transaction(overrides = {}) {
       if (reply instanceof Error) throw reply;
       return typeof reply === 'string' ? { status: reply } : reply;
     },
-    send() {}, close() { log.push('close'); },
+    send(method, event) {
+      assert.equal(method, 'Input.dispatchMouseEvent');
+      log.push(event.type);
+      if (overrides[event.type]) throw overrides[event.type];
+    }, close() { log.push('close'); },
   };
   const deps = {
     connect: async () => ({ page }), readBinding: () => account, lock: () => () => log.push('release'),
@@ -210,13 +288,15 @@ test('one click, three ratios, default and explicit destination', async () => {
     assert.equal(result.dir, outputDir || DEFAULT_DIR);
     assert.equal(result.ratio, aspectRatio);
     assert.equal(tx.log.filter(s => s === 'submit').length, 1);
+    assert.deepEqual(tx.log.filter(s => s.startsWith('mouse')), ['mousePressed', 'mouseReleased', 'mouseMoved']);
     assert.equal(tx.log.filter(s => s === 'verify').length, 2);
     assert.ok(tx.log.includes('release'));
   }
 });
 
 test('lost click reply, timeout, failed generation and unavailable original keep the lock without retry', async () => {
-  for (const [failure, expected] of [[{ submit: new Error('private text') }, 'FLOW_ERROR'],
+  for (const [failure, expected] of [[{ mousePressed: new Error('private text') }, 'FLOW_ERROR'],
+    [{ mouseReleased: new Error('private text') }, 'FLOW_ERROR'],
     [{ result: 'PENDING' }, 'TIMEOUT'], [{ result: 'GENERATION_FAILED' }, 'GENERATION_FAILED'],
     [{ original: 'ORIGINAL_UNAVAILABLE' }, 'ORIGINAL_UNAVAILABLE']]) {
     const tx = transaction(failure);
@@ -243,7 +323,7 @@ function png() {
     chunk('IDAT', deflateSync(Buffer.alloc(512 * (512 * 3 + 1)))), chunk('IEND', Buffer.alloc(0))]);
 }
 
-function downloadFixture(t) {
+function downloadFixture(t, shared = false) {
   const dir = temporary(t);
   const browser = new EventEmitter();
   const calls = [];
@@ -251,9 +331,27 @@ function downloadFixture(t) {
   const page = { send: () => ({ frameTree: { frame: { id: 'current' } } }) };
   const guid = randomUUID();
   const start = (frameId = 'current') => browser.emit('Browser.downloadWillBegin', { guid, frameId });
-  const end = (state, receivedBytes) => browser.emit('Browser.downloadProgress', { guid, state, receivedBytes });
-  return { dir, calls, guid, start, end, run: click => downloadOriginal({ page, browser }, dir, '1:1', click, Date.now() + 200) };
+  const end = (state, receivedBytes, filePath) => browser.emit('Browser.downloadProgress', { guid, state, receivedBytes, filePath });
+  return { dir, calls, guid, start, end, run: click => downloadOriginal({ page, browser, shared }, dir, '1:1', click, Date.now() + 200) };
 }
+
+test('shared browser keeps its download destination and original file', { skip: process.platform !== 'win32' }, async t => {
+  const f = downloadFixture(t, true);
+  const source = join(f.dir, 'download.png');
+  const bytes = png();
+  const image = await f.run(() => {
+    f.start();
+    writeFileSync(source, bytes);
+    f.end('completed', bytes.length, source);
+  });
+  assert.deepEqual(f.calls, [{ behavior: 'default', eventsEnabled: true }, { behavior: 'default', eventsEnabled: false }]);
+  assert.deepEqual(readFileSync(source), readFileSync(image.path));
+  const missing = downloadFixture(t, true);
+  await assert.rejects(missing.run(() => {
+    missing.start();
+    missing.end('completed', bytes.length);
+  }), /DOWNLOAD_PATH_UNKNOWN/);
+});
 
 test('rejects unrelated or multiple downloads, cancellations and timeout and resets download behavior', async t => {
   for (const [action, status] of [

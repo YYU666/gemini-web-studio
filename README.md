@@ -21,11 +21,13 @@
 
 ## Google Flow 图片（Windows）
 
-三个 `gemini_flow_*` 工具只用 [Google Flow](https://flow.google.com) 的正常页面和单独的 Chrome。它们不读取 Gemini 的浏览器或桌面配置，不能传入端口、用户目录、账号或其他 URL。专用目录固定为 `%USERPROFILE%\.gemini-web-studio\flow\chrome-profile`，端口为 `127.0.0.1:9435`。不要将 Gemini 或日常浏览器的资料复制到此处。仅支持 Windows 上的 Google 签名 Chrome、Windows PowerShell 和英文 Flow 界面。目录无专属标记、路径重定向、进程签名、用户、参数或端口归属不明时停止。
+三个 `gemini_flow_*` 工具在专用 Chrome 的独立页面使用 [Google Flow](https://flow.google.com)。支持 Windows 签名版 Google Chrome、Windows PowerShell、繁体中文或英文 Flow 界面。禁止复制登录资料、连接日常 Chrome 或在 MCP 参数中指定端口、用户目录、账号或其他 URL。目录、路径、进程签名、用户、启动参数或回环端口归属不符时会停止。
+
+默认使用独立目录 `%USERPROFILE%\.gemini-web-studio\flow\chrome-profile` 和端口 9435。主人明确许可复用现有 Gemini Web Studio 专用 Chrome 时，可在 `%USERPROFILE%\.gemini-web-studio\flow\browser-mode` 写入单行 `gemini-studio-9333`。仅接受 `%USERPROFILE%\.gemini\config\plugins\gemini-web-studio\chrome-profile` 和配置一致的 9333 端口，不会回退到其他浏览器。复用时 open 新建独立页，不跳转或关闭已有对话。已配置且已登录的用户无需重复登录。
 
 ### 首次使用
 
-1. 调用 `gemini_flow_open({})`。只在新开的 Flow 专属窗口中由主人手动登录指定的 **mu Ultra**，自行处理验证、地区限制或首次使用提示。不要把密码、验证码、Cookie 或账户截图发给助手。
+1. 调用 `gemini_flow_open({})`。若未登录，只在新开的 Flow 页面由主人手动登录指定的 **mu Ultra**，自行处理验证、地区限制或首次使用提示。不要把密码、验证码、Cookie 或账户截图发给助手。
 2. 主人亲自查看 Flow 账号菜单，确认完整账号和 Ultra 套餐。以下命令由主人在本机 PowerShell 执行一次，用确认过的邮箱在本地写入 SHA-256 指纹。命令不覆盖已有绑定。插件不自动绑定首个登录账号，也不需要把邮箱交给 MCP。
 
    ```powershell
@@ -56,7 +58,7 @@
 
 仅 `prompt` 必填。画幅支持 `1:1`（默认）、`9:16` 和 `16:9`。目录默认如上，支持本地绝对路径。等待预算为 30 到 300 秒，另有文件解码和收尾时间。预留 `mode: "video"`，会直接返回 `VIDEO_UNSUPPORTED`，不连接浏览器。
 
-按 [官方图片流程](https://support.google.com/flow/answer/16729550?hl=en) 使用新标签和空白项目、标准图片模式、单张和可见的 0 credits 提示。仅在账号、套餐、项目、提示词和设置都能核验时点击一次生成。操作期间请勿切换账号、编辑项目或同时下载。项目会保留。界面变化、仅有缩略图、产物提示词不符、多张结果或无法确认原图选项时会停止。下载仅使用对应卡片的 Original 选项，不做放大、截图或转码。专属 Chrome 临时将下载定向到独立子目录，按页面帧和下载 GUID 校验后恢复默认下载行为。仅接收可完整解码的 PNG 或 JPEG，成功返回 `path`、`width`、`height`、`bytes` 和 `sha256`，使用唯一文件名且禁止覆盖。
+按 [官方图片流程](https://support.google.com/flow/answer/16729550?hl=en) 使用新标签和空白项目、Nano Banana 3 标准图片模式和单张输出。默认单次套餐积分上限 `maxPlanCredits` 为 0。仅在主人明确指定额度时才传非负整数。两次报价须一致。非零时还须明确标注 Google Flow 积分，且 Ultra 面板显示的 Google Flow 余额充足。普通 AI 点数、模糊正数报价、加购和付费均不允许，详见 [官方积分说明](https://support.google.com/flow/answer/16526234?hl=en)。仅在账号、套餐、项目、提示词和设置都能核验时点击一次生成。操作期间请勿切换账号、编辑项目或同时下载。项目会保留。界面变化、仅有缩略图、产物提示词不符、多张结果或无法确认原图选项时会停止。下载仅使用对应卡片的 Original 选项，不做放大、截图或转码。9333 模式沿用浏览器默认下载路径，保留原文件。9435 模式临时将下载定向到独立子目录，按页面帧和下载 GUID 校验后恢复默认下载行为。仅接收可完整解码的 PNG 或 JPEG，成功返回 `path`、`width`、`height`、`bytes` 和 `sha256`，使用唯一文件名且禁止覆盖。
 
 `submitted: true` 或 `submission` 为 `unknown`、`confirmed` 时禁止重发。断线或超时不代表未提交。生成过程中使用专属目录上一级的 `generation.lock` 跨进程互斥。若中断或提交后失败，保留锁和可能的下载临时文件。由主人在原 Flow 项目核对产物和消费后，才能人工处理残留锁并授权新的请求。不要自动清锁或补单。
 

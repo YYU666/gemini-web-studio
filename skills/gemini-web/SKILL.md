@@ -5,7 +5,7 @@ description: Use Gemini Web Studio when the user explicitly asks for Google Flow
 
 # Gemini Web Studio
 
-明确指定 Google Flow 时仅使用 `gemini_flow_status`、`gemini_flow_open` 和 `gemini_flow_generate_image`。入口固定为 https://flow.google.com，使用全新的 Flow 专属 Chrome，禁止复用 Gemini 或日常 Chrome。首次使用请主人按 README 亲自登录并绑定 mu Ultra。已登录或头像相似都不足以授权。仅在明确授权下生成一张图片，账号或套餐不明、需要人工处理、超时或提交结果不明均停止。禁止自动补单、清锁、切换账号、购买额度或改用其他后端。视频尚未支持。
+明确指定 Google Flow 时仅使用 `gemini_flow_status`、`gemini_flow_open` 和 `gemini_flow_generate_image`。入口固定为 https://flow.google.com，默认使用独立 Chrome。仅主人明确指定时才可使用已配置的 Gemini Web Studio 9333 专用目录。禁止连接日常 Chrome。首次使用由主人核对并绑定 mu Ultra。已登录或头像相似都不足以授权。仅在明确授权下用 Nano Banana 3 生成一张图片，`maxPlanCredits` 默认 0，只有主人明确指定单次套餐积分上限才可提高。账号、套餐、费用不明、需要人工处理、超时或提交结果不明均停止。禁止自动补单、清锁、切换账号、购买额度或改用其他后端。视频尚未支持。
 
 通过 Gemini Web Studio 提供的 `gemini_web_*` MCP 工具，默认在独立 Chrome 中使用 Gemini 网页版。Codex 中使用 `$gemini-web-studio:gemini-web`，Antigravity 中使用 `/gemini-web`。其他本地 MCP 客户端可直接调用同名工具。
 

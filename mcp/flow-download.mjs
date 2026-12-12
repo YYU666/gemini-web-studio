@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { check, plainDirectory } from './flow-browser.mjs';
 
@@ -68,9 +68,10 @@ export async function saveOriginal(source, output, ratio) {
 
 // Correlate the original menu click to a single completed browser GUID from
 // this frame. Ignore filenames from the page and never scan the Downloads folder.
-export async function downloadOriginal({ browser, page }, output, ratio, click, deadline) {
+export async function downloadOriginal({ browser, page, shared }, output, ratio, click, deadline) {
   const { frameTree } = await page.send('Page.getFrameTree');
-  const stage = mkdtempSync(join(output, '.flow-'));
+  const stage = shared ? null : mkdtempSync(join(output, '.flow-'));
+  const started = Date.now();
   let guid, error, completed, requested = false;
   const start = event => {
     if (!requested || event.frameId !== frameTree.frame.id || guid || !/^[a-f0-9-]{36}$/i.test(event.guid)) {
@@ -86,7 +87,10 @@ export async function downloadOriginal({ browser, page }, output, ratio, click, 
   browser.on('Browser.downloadProgress', progress);
   try {
     try {
-      await browser.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', eventsEnabled: true, downloadPath: stage });
+      // With the Gemini profile, leave the user's normal download destination
+      // alone and copy only the file identified by the matching completion event.
+      await browser.send('Browser.setDownloadBehavior', shared ? { behavior: 'default', eventsEnabled: true } :
+        { behavior: 'allowAndName', eventsEnabled: true, downloadPath: stage });
       check(!error && Date.now() < deadline, error || 'DOWNLOAD_TIMEOUT');
       requested = true;
       await click();
@@ -95,15 +99,20 @@ export async function downloadOriginal({ browser, page }, output, ratio, click, 
       await browser.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: false });
     }
     check(!error && completed, error || 'DOWNLOAD_TIMEOUT');
-    const source = join(stage, guid);
+    const source = shared ? completed.filePath : join(stage, guid);
+    if (shared) {
+      check(source && isAbsolute(source) && !source.startsWith('\\\\') && !source.slice(2).includes(':'), 'DOWNLOAD_PATH_UNKNOWN');
+      plainDirectory(dirname(source));
+      check(lstatSync(source).birthtimeMs >= started - 1000, 'DOWNLOAD_MISMATCH');
+    }
     check((!completed.filePath || relative(source, completed.filePath) === '') &&
       lstatSync(source).size === completed.receivedBytes, 'DOWNLOAD_MISMATCH');
     const image = await saveOriginal(source, output, ratio);
-    unlinkSync(source);
+    if (!shared) unlinkSync(source);
     return image;
   } finally {
     browser.off('Browser.downloadWillBegin', start);
     browser.off('Browser.downloadProgress', progress);
-    try { rmdirSync(stage); } catch { /* Keep incomplete or ambiguous files for manual recovery. */ }
+    if (stage) try { rmdirSync(stage); } catch { /* Keep incomplete or ambiguous files for manual recovery. */ }
   }
 }
