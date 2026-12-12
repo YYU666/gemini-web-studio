@@ -86,7 +86,7 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     let value = text(field);
     if (field.tagName === 'DT') {
       const dd = field.nextElementSibling;
-      if (dd?.tagName !== 'DD' || !visible(dd) || dd.querySelector(excluded)) return fail('ULTRA_UNCONFIRMED');
+      if (dd?.tagName !== 'DD' || !visible(dd) || dd.closest(excluded) || dd.querySelector(excluded)) return fail('ULTRA_UNCONFIRMED');
       value += ' ' + text(dd);
     } else if (field.ariaLabel && /^(?:Google AI )?Ultra$/i.test(value)) value = field.ariaLabel + ' ' + value;
     if (!/^(?:Current plan|Subscribed plan|Current subscription|目前方案|目前訂閱|当前方案|当前订阅)(?:\s*[:：]\s*|\s+)(?:Google AI )?Ultra$/i.test(value) ||

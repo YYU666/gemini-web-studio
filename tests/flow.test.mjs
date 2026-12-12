@@ -49,20 +49,32 @@ test('R2 final submit rechecks the live quote, source and account after both suc
     { quote: 'Buy AI credits' }, { detached: true }, { currentBalance: 2 }, { obscured: true },
     { field: 'Current plan: Pro' }, { otherAccount: 'mismatch@example.test' },
   ];
+  const results = await finalSubmitSamples(cases);
+  t.diagnostic(JSON.stringify(results));
+  assert.ok(results.every(r => r.checks === 2 && r.stage === 'submit' && !r.coords && r.mouse === 0 && !r.submitted));
+});
+
+async function finalSubmitSamples(cases) {
   const results = [];
   for (const change of cases) {
-    let now = 0, checks = 0, mouse = 0, coords = false;
+    let now = 0, verifies = 0, checks = 0, mouse = 0, coords = false;
     const page = {
       async evalJs(expr) {
         const [step, state] = JSON.parse('[' + expr.split(')(').at(-1).slice(0, -1) + ']');
         if (step === 'status') return { status: 'SIGNED_IN' };
         if (step === 'new') return { status: 'OK', existing: [] };
         if (step === 'project') return { status: 'OK', project: 'fresh' };
-        if (step === 'verify') return { status: 'OK', planBalance: 5 };
+        if (step === 'verify') {
+          const reply = await dom({ url: state.project ? FLOW + '/project/fresh' : FLOW,
+            user: 'mu@example.test', panel: 'mu\nmu@example.test',
+            plan: '5 Google Flow credits', dd: {} })(step, state);
+          if (reply.status === 'OK') verifies++;
+          return reply;
+        }
         if (step === 'check' || step === 'submit') {
           const changed = step === 'submit' ? change : {};
           const ui = dom({ user: 'mu@example.test', url: FLOW + '/project/fresh',
-            body: 'Start creating or drop media', field: 'Current plan: Ultra', ...changed,
+            body: 'Start creating or drop media', field: 'Current plan: Ultra', dd: change.dd && {}, ...changed,
             compose: { ratio: '16:9', count: 'x1', icon: 'crop_16_9', quote: 'Generating will use 3 Google Flow credits', ...changed } });
           const reply = await ui(step, state);
           if (step === 'check' && reply.status === 'OK') checks++;
@@ -76,10 +88,29 @@ test('R2 final submit rechecks the live quote, source and account after both suc
       connect: async () => ({ page }), readBinding: () => account, lock: () => () => {}, output: () => 'tmp',
       now: () => now, delay: async ms => { now += ms; },
     });
-    results.push({ checks, stage: reply.stage, coords, mouse, submitted: reply.submitted });
+    results.push({ verifies, checks, stage: reply.stage, status: reply.status, coords, mouse, submitted: reply.submitted });
   }
-  t.diagnostic(JSON.stringify(results));
-  assert.ok(results.every(r => r.checks === 2 && r.stage === 'submit' && !r.coords && r.mouse === 0 && !r.submitted));
+  return results;
+}
+
+const excludedDDs = ['[data-promo]', '[role=button]', '[data-other-account]'];
+
+test('R3 verify rejects a marked DD itself, its descendants and ancestors, but accepts the current plan', async t => {
+  const verify = async dd => (await dom({ user: 'mu@example.test', panel: 'mu\nmu@example.test',
+    plan: '5 Google Flow credits', dd })('verify', { shared: true })).status;
+  assert.equal(await verify({}), 'OK');
+  assert.equal(await verify({ descendant: '[role=button]' }), 'ULTRA_UNCONFIRMED');
+  assert.equal(await verify({ ancestor: '[data-promo]' }), 'ULTRA_UNCONFIRMED');
+  const statuses = await Promise.all(excludedDDs.map(self => verify({ self })));
+  t.diagnostic(JSON.stringify(Object.fromEntries(excludedDDs.map((s, i) => [s, statuses[i]]))));
+  assert.deepEqual(statuses, excludedDDs.map(() => 'ULTRA_UNCONFIRMED'));
+});
+
+test('R3 submit blocks each newly marked DD after valid preflight without coordinates or mouse events', async t => {
+  const results = await finalSubmitSamples(excludedDDs.map(self => ({ dd: { self } })));
+  t.diagnostic(JSON.stringify(Object.fromEntries(excludedDDs.map((s, i) => [s, results[i]]))));
+  for (const result of results) assert.deepEqual(result, { verifies: 2, checks: 2, stage: 'submit',
+    status: 'ULTRA_UNCONFIRMED', coords: false, mouse: 0, submitted: false });
 });
 
 test('a visible, associated and unchanged plan quote is accepted through final submit', async () => {
@@ -245,7 +276,7 @@ test('unsupported video, overrides, malformed inputs and no user binding never t
   assert.equal(calls, 0);
 });
 
-function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media = [], compose,
+function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media = [], compose, dd,
   field, promo = false, otherAccount, currentBalance = 5 } = {}) {
   const element = (innerText, ariaLabel) => ({
     innerText, ariaLabel, isConnected: true, getClientRects: () => [{}], closest: () => null,
@@ -254,9 +285,17 @@ function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media =
   });
   const avatar = user && element('', 'Google Account: Test (' + user + ')');
   const dialog = panel && element('Switch account\n' + panel + '\n' + plan);
-  const current = element((otherAccount || panel || user) + '\n' + (field || '') + '\n' +
+  const current = element((otherAccount || panel || user) + '\n' + (dd ? 'Current plan\nULTRA' : field || '') + '\n' +
     (compose ? currentBalance + ' Google Flow credits' : plan));
-  const planNode = field && { ...element(field), closest: () => promo ? element('promo') : null };
+  let planNode = field && { ...element(field), closest: () => promo ? element('promo') : null };
+  if (dd) {
+    const matches = (selector, mark) => mark && selector.split(',').includes(mark);
+    const ancestor = selector => matches(selector, dd.ancestor) ? current : null;
+    const value = { ...element('ULTRA'), tagName: 'DD',
+      closest: selector => matches(selector, dd.self) ? value : ancestor(selector),
+      querySelector: selector => matches(selector, dd.descendant) ? element('ULTRA') : null };
+    planNode = { ...element('Current plan'), tagName: 'DT', nextElementSibling: value, closest: ancestor };
+  }
   current.querySelectorAll = selector => {
     if (selector.includes('data-current-plan') && planNode) return [planNode];
     if (selector.includes('data-flow-credit-balance')) {
