@@ -19,6 +19,16 @@ function fixture(t) {
   return { root, antigravity: installation('antigravity'), codex: installation('codex') };
 }
 
+test('Antigravity-only installation includes all desktop runtime files and leaves Codex alone', (t) => {
+  const { antigravity, codex } = fixture(t);
+  const plan = syncLocalPlugins({ targets: { antigravity }, dryRun: false });
+  assert.ok(plan.files.every(({ host }) => host === 'antigravity'));
+  for (const file of ['desktop.mjs', 'windows-uia.ps1', 'windows-turn.ps1']) {
+    assert.ok(existsSync(join(antigravity, 'mcp', file)));
+    assert.ok(!existsSync(join(codex, 'mcp', file)));
+  }
+});
+
 test('sync dry run plans only allowlisted files and fixture apply is incremental with protected paths preserved', (t) => {
   const { antigravity, codex } = fixture(t);
   const targets = { antigravity, codex };

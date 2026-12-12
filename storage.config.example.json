@@ -1,4 +1,9 @@
 {
+  "target": "chrome",
+  "desktop": {
+    "executablePath": "",
+    "defaultModel": ""
+  },
   "localNotesDir": "",
   "mediaArchiveDir": "",
   "chrome": {

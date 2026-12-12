@@ -12,6 +12,7 @@ const DEFAULT_CODEX_CACHE = join(process.env.CODEX_HOME || join(homedir(), '.cod
 const COMMON_FILES = [
   'plugin.json', 'README.md', 'storage.config.example.json', 'assets/logo.svg', 'examples/AGENTS.auto.md',
   'mcp/archive.mjs', 'mcp/brief.mjs', 'mcp/chrome-cdp.mjs', 'mcp/context.mjs', 'mcp/server.mjs',
+  'mcp/desktop.mjs', 'mcp/windows-uia.ps1', 'mcp/windows-turn.ps1',
   'skills/gemini-web/SKILL.md', 'skills/gemini-web/agents/openai.yaml',
 ];
 const HOST_FILES = {
@@ -130,9 +131,11 @@ if (process.argv[1] && resolve(process.argv[1]) === SCRIPT) {
   try {
     const { values } = parseArgs({ options: {
       'dry-run': { type: 'boolean' }, apply: { type: 'boolean' },
+      'antigravity-only': { type: 'boolean' },
       'codex-dir': { type: 'string' }, 'overwrite-mcp-config': { type: 'boolean' },
     } });
     if (values.apply && values['dry-run']) throw new Error('Choose --dry-run or --apply');
+    if (values['antigravity-only'] && values['codex-dir'] !== undefined) throw new Error('Conflicting sync targets');
     if (values['codex-dir'] !== undefined && !values['codex-dir'].trim()) throw new Error('--codex-dir requires a directory');
     const result = syncLocalPlugins({
       targets: {
@@ -141,7 +144,7 @@ if (process.argv[1] && resolve(process.argv[1]) === SCRIPT) {
       },
       dryRun: !values.apply,
       overwriteMcpConfig: values['overwrite-mcp-config'],
-      codexCacheRoot: DEFAULT_CODEX_CACHE,
+      codexCacheRoot: values['antigravity-only'] ? undefined : DEFAULT_CODEX_CACHE,
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {

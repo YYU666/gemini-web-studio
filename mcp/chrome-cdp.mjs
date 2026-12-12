@@ -23,6 +23,8 @@ export function configureRuntime({ configPath, host } = {}) {
 }
 
 const DEFAULT_CONFIG = {
+  target: 'chrome',
+  desktop: { executablePath: '', defaultModel: '' },
   localNotesDir: join(homedir(), 'GeminiWebAssets', 'notes'),
   mediaArchiveDir: join(homedir(), 'GeminiWebAssets', 'media'),
   chrome: {
@@ -75,6 +77,7 @@ export function loadConfig() {
       return {
         ...defaults,
         ...raw,
+        desktop: { ...defaults.desktop, ...raw.desktop },
         localNotesDir: nonEmpty(raw.localNotesDir, DEFAULT_CONFIG.localNotesDir),
         mediaArchiveDir: nonEmpty(raw.mediaArchiveDir, DEFAULT_CONFIG.mediaArchiveDir),
         chrome: {

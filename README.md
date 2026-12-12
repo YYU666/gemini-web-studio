@@ -5,7 +5,7 @@
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
 
-一个可在 Codex、Google Antigravity、Claude Code 等本地 MCP 客户端中使用的 Gemini 网页插件。它把文件和 Git diff 直接送进 Gemini，将网页回复保存为 Markdown，并按需返回短回执或指定章节。
+一个可在 Codex、Google Antigravity、Claude Code 等本地 MCP 客户端中使用的 Gemini 插件。默认连接专用 Chrome，也可显式连接 Windows Gemini 客户端。插件可附带授权文件和 Git diff，将回复保存为 Markdown，并按需返回短回执或指定章节。
 
 ## 工作方式
 
@@ -23,7 +23,29 @@
 
 ### 环境要求
 - **Node.js `>= 22.0`**（需内置全局 `WebSocket` 与 `fetch`）
-- 本机已安装 **Google Chrome**（支持 Windows / macOS / Linux 自动探测，也可在配置中手动指定）
+- Chrome 模式需安装 **Google Chrome**（支持 Windows / macOS / Linux 自动探测，也可在配置中手动指定）
+
+### Windows Gemini 桌面客户端
+
+`gemini_web_status`、`gemini_web_open` 和 `gemini_web_ask` 接受 `target: "desktop"` 或 `target: "chrome"`。单次参数优先于配置文件的 `target`，旧配置继续使用 Chrome。两个后端不互相回退。桌面使用 Windows PowerShell 5.1 和 UI Automation，需要已解锁的交互式 Windows 会话。请在 Gemini.exe 中手动登录并展开侧栏。已适配繁体中文界面，其他界面或版本的控件名称变化可能导致安全停止。
+
+插件从 `%LOCALAPPDATA%\Google\Gemini\app-*\Gemini.exe` 中优先使用运行中的 Google 签名版本。可在配置的 `desktop.executablePath` 中固定该目录下的版本。留空自动探测，`desktop.defaultModel` 留空保留当前模型。状态检查只读，返回 `running`、`connected`、`backend`、`currentModel`、`notesDir` 等字段。打开时按需启动并聚焦。应用原生分享屏幕和选择应用功能仍由用户手动操作，插件不触发分享。
+
+以下参数用于一次新的桌面对话。按需加入 `uploadFiles` 的本地文件绝对路径，或使用原有的上下文附件参数。
+
+```json
+{
+  "target": "desktop",
+  "model": "Gemini 4 Carbon",
+  "skill": "refmuse-智囊",
+  "prompt": "请用 Markdown 解释为什么松树四季常青。",
+  "returnMode": "full"
+}
+```
+
+桌面发送会单独开启新对话。可选模型为 Gemini 4 Carbon、Neon、Hydrogen，保留当前思考程度。可选技能按「技能」分组中的完整名称校验，使用原生 @ 标记。插件逐个核验文件预览，保护已有草稿和附件。桌面不接受对话链接、续聊或媒体下载，暂停生成时不会自动继续。清理标签页与关闭工具仅供专用 Chrome 使用。
+
+发送期间请勿编辑或切换对话。桌面默认等待 600 秒，可通过 `timeoutSeconds` 缩短。插件核对本轮提问和回答，等待生成结束并稳定后调用原生复制回覆按钮。该操作会将回复写入系统剪贴板。插件只读取本次 Gemini 进程刚写入的文本。完整 Markdown 沿用 `localNotesDir` 和知识库归档规则，回执长度独立控制。若遇到 `UNSENT_DRAFT`、`ATTACHMENT_NOT_READY` 或控件不匹配，请在原窗口核对草稿。若 `submitted: true`，即使生成超时或复制失败也请勿重发，先在该对话中查看结果。
 
 ### Codex
 
@@ -84,9 +106,9 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
-| `gemini_web_open` | 启动或聚焦独立 Chrome，检查登录状态，支持打开新对话或指定对话 |
-| `gemini_web_status` | 只读检查 Chrome 运行状态、登录状态、当前模型及归档路径（不弹窗） |
-| `gemini_web_ask` | 发送 Gemini 网页任务、上传材料并归档回复，默认返回简短回执 |
+| `gemini_web_open` | 启动或聚焦目标，支持打开新对话，Chrome 支持指定对话 |
+| `gemini_web_status` | 只读检查目标运行和连接状态、当前模型及归档路径（不弹窗） |
+| `gemini_web_ask` | 发送 Gemini 任务、上传材料并归档回复，默认返回简短回执 |
 | `gemini_web_search_notes` | 按关键词或项目搜索本地和已绑定知识库中的 Gemini 笔记 |
 | `gemini_web_read_note` | 查看笔记目录，或分页读取指定章节 |
 | `gemini_web_cleanup_tabs` | 关闭专用 Chrome 中已结束的旧 Gemini 对话和空白标签页，`dryRun: true` 仅预览数量 |
@@ -164,6 +186,8 @@ node --test
 
 ```powershell
 node scripts/sync-local-plugins.mjs --dry-run
+# 仅同步 Antigravity 安装，不访问 Codex 缓存
+node scripts/sync-local-plugins.mjs --antigravity-only --apply
 ```
 
 同步脚本按文件白名单比较当前仓库与本机 Antigravity 插件目录、Codex `gemini-web-studio-local` 市场的缓存。Codex 默认目标为缓存父目录下与 `plugin.json` 版本一致的子目录，本版为 `1.5.0`。目录缺失时，dry-run 将其中的文件标为待新增。需要明确同步到一个现有 Codex 安装目录时，传 `--codex-dir <path>`。

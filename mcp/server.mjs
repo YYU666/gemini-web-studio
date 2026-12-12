@@ -3,14 +3,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  askGeminiWeb,
   cleanupGeminiTabs,
   closeGeminiChrome,
   configureRuntime,
-  getGeminiWebStatus,
   loadConfig,
-  openGeminiWeb,
 } from './chrome-cdp.mjs';
+import { routeGemini } from './desktop.mjs';
 import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,39 +29,44 @@ function getServerVersion() {
 }
 
 const stringList = { type: 'array', items: { type: 'string' } };
+const target = { type: 'string', enum: ['chrome', 'desktop'], description: '覆盖配置 target。默认 chrome，desktop 仅连接 Windows Gemini.exe，不回退到网页。' };
+const model = { type: 'string', description: 'Chrome 默认 Neon High。桌面可指定 Gemini 4 Carbon 等，默认保留当前模型。' };
 
 const TOOLS = [
   {
     name: 'gemini_web_open',
     description:
-      '打开或聚焦专用 Chrome 中固定的 Gemini 页。新对话和续聊都在同一个标签页进行。',
+      '启动或聚焦 Gemini。默认专用 Chrome，desktop 使用 Windows 客户端，仅 Chrome 支持续聊链接。',
     inputSchema: {
       type: 'object',
       properties: {
+        target,
         url: { type: 'string', description: '可选，使用配置的默认 Gemini 主页或已有 Gemini 对话链接。续聊推荐使用 chatUrl。' },
-        newChat: { type: 'boolean', description: '在固定的 Gemini 标签页内开启新对话' },
+        newChat: { type: 'boolean', description: '在目标窗口内开启新对话' },
         chatUrl: { type: 'string', description: '在固定的 Gemini 标签页内打开指定的已有对话。与 newChat 二选一' },
-        model: { type: 'string', description: '目标模型名，默认 Neon High' },
+        model,
       },
     },
   },
   {
     name: 'gemini_web_status',
     description:
-      '只读检查专用 Chrome 窗口运行状态、Gemini 登录就绪状态、当前模型与 storage.config.json 归档目录配置（不会主动弹窗启动浏览器）。',
+      '只读检查 Gemini 目标、后端、运行及连接状态、当前模型和归档目录，不启动或聚焦窗口。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: { target },
     },
   },
   {
     name: 'gemini_web_ask',
     description:
-      '在 Gemini 网页执行任务，完整保存回复并默认返回简短回执。prompt 只写任务，已授权的代码、长文和 diff 用路径交给本地 MCP 直接作为附件上传。',
+      '在专用 Chrome 或 Windows Gemini 新对话中执行任务，保存回复并默认返回简短回执。仅附带已获授权的材料。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
       properties: {
+        target,
+        skill: { type: 'string', description: '仅桌面，按完整名称选择已有技能，例如 refmuse-智囊。' },
         prompt: { type: 'string', description: '写明目标、范围和交付物。用户未明确要求时，请勿限制 Gemini 正文的字数或发现条数。用 returnMode 控制回执长度；文件正文或 diff 用对应参数传入。' },
         title: { type: 'string', description: '用于归档 Markdown 文件名与一级标题的简短主题名' },
         project: { type: 'string', description: '归档的项目标识，便于检索。未填写时可从 gitDiff.cwd 取得。' },
@@ -141,14 +144,14 @@ const TOOLS = [
         },
         autoContinue: {
           type: 'boolean',
-          description: '超长回复中途暂停时是否自动点击「继续生成」，默认 true',
+          description: 'Chrome 超长回复中途暂停时是否自动点击「继续生成」，默认 true。桌面暂停时直接报错。',
         },
-        model: { type: 'string', description: '覆盖默认模型，默认 Neon High' },
-        newChat: { type: 'boolean', description: '在固定的 Gemini 标签页内开启新对话。无 chatUrl 时默认 true。' },
+        model,
+        newChat: { type: 'boolean', description: '无 chatUrl 时默认 true。桌面仅支持新对话。' },
         chatUrl: { type: 'string', description: '在固定的 Gemini 标签页中恢复上次结果的对话。与 newChat 二选一' },
         saveNote: { type: 'boolean', description: '默认保存 Markdown 正文。summary、path_only 始终保存。显式 full 可选择不保存。' },
         downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
-        timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，默认 180）' },
+        timeoutSeconds: { type: 'number', description: '等待生成超时秒数（15~600，Chrome 默认 180，桌面默认 600）' },
       },
     },
   },
@@ -203,19 +206,17 @@ const TOOLS = [
 
 async function handleToolCall(name, args = {}) {
   let payload;
-  if (name === 'gemini_web_open') {
-    payload = await openGeminiWeb(args);
-  } else if (name === 'gemini_web_status') {
-    payload = await getGeminiWebStatus();
-  } else if (name === 'gemini_web_ask') {
-    payload = await askGeminiWeb(args);
+  if (['gemini_web_open', 'gemini_web_status', 'gemini_web_ask'].includes(name)) {
+    payload = await routeGemini(name.slice('gemini_web_'.length), args);
   } else if (name === 'gemini_web_search_notes') {
     payload = searchArchiveNotes(loadConfig(), args);
   } else if (name === 'gemini_web_read_note') {
     payload = readArchiveNote(loadConfig(), args);
   } else if (name === 'gemini_web_cleanup_tabs') {
+    if (args.target !== undefined && args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await cleanupGeminiTabs(args);
   } else if (name === 'gemini_web_close') {
+    if (args.target !== undefined && args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await closeGeminiChrome();
   } else {
     throw new Error(`Unknown tool: ${name}`);
