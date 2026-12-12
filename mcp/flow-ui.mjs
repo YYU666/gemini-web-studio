@@ -1,7 +1,7 @@
 // Executed only on the Flow page. Return decisions, never account labels, signed
 // URLs, prompts, body text or account chooser contents to MCP.
 export async function flowUI(action, { account, project, prompt, aspectRatio, asset,
-  maxPlanCredits = 0, planBalance, cost, shared, preparing } = {}) {
+  maxPlanCredits = 0, planBalance, cost, expectedQuote, shared, preparing } = {}) {
   const fail = status => ({ status });
   if (location.origin === 'https://accounts.google.com') {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
@@ -10,8 +10,9 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     return fail(location.href === 'about:blank' ? 'LOADING' : 'UNAVAILABLE');
   }
   if (!document.body) return fail('LOADING');
-  const visible = el => el.getClientRects().length && !el.closest('[inert],[aria-hidden=true]') &&
-    getComputedStyle(el).visibility === 'visible' && getComputedStyle(el).display !== 'none';
+  const visible = el => el.getClientRects().length && !el.closest('[inert],[aria-hidden=true],[hidden]') &&
+    getComputedStyle(el).visibility === 'visible' && getComputedStyle(el).display !== 'none' &&
+    getComputedStyle(el).opacity !== '0' && el.checkVisibility?.({ opacityProperty: true }) !== false;
   const all = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
   const one = list => list.length === 1 ? list[0] : null;
   const text = el => el?.innerText?.trim().replace(/\s+/g, ' ') || '';
@@ -67,6 +68,35 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
   if (!account || !identity) return fail('ACCOUNT_UNCONFIRMED');
   if (await digest(identity) !== account) return fail('ACCOUNT_MISMATCH');
   if (!avatar.isConnected || identity !== email(avatar.ariaLabel)) return fail('ACCOUNT_UNCONFIRMED');
+  // A bare product name anywhere in a dialog is not evidence of subscription.
+  // Require one current-account section and a labelled, non-interactive field
+  // in that same section. Unknown markup must fail closed.
+  function entitlement(root) {
+    const active = one(all('[data-current-account],flow-current-account,.current-account', root));
+    if (!active || email(active.innerText) !== identity) return fail('ACCOUNT_UNCONFIRMED');
+    if (shared && !/^mu\b/im.test(active.innerText.split('\n').filter(s => !s.includes('@')).join('\n'))) {
+      return fail('ACCOUNT_UNCONFIRMED');
+    }
+    const excluded = 'button,a,[role=button],[role=link],[role=option],[data-promo],[class*="promo" i],' +
+      '[class*="upgrade" i],[data-other-account],.other-account,[data-current-account="false"]';
+    const field = one(all('[data-current-plan],.current-plan,flow-current-plan,dt,' +
+      '[aria-label="Current plan"],[aria-label="目前方案"],[aria-label="当前订阅"]', active)
+      .filter(el => el.tagName !== 'DT' || /^(?:Current plan|Subscribed plan|Current subscription|目前方案|目前訂閱|当前方案|当前订阅)$/i.test(text(el))));
+    if (!field || active.closest(excluded) || field.closest(excluded) || field.querySelector?.(excluded)) return fail('ULTRA_UNCONFIRMED');
+    let value = text(field);
+    if (field.tagName === 'DT') {
+      const dd = field.nextElementSibling;
+      if (dd?.tagName !== 'DD' || !visible(dd) || dd.querySelector(excluded)) return fail('ULTRA_UNCONFIRMED');
+      value += ' ' + text(dd);
+    } else if (field.ariaLabel && /^(?:Google AI )?Ultra$/i.test(value)) value = field.ariaLabel + ' ' + value;
+    if (!/^(?:Current plan|Subscribed plan|Current subscription|目前方案|目前訂閱|当前方案|当前订阅)(?:\s*[:：]\s*|\s+)(?:Google AI )?Ultra$/i.test(value) ||
+        /upgrade\s+to|升級至|升级到|(?:^|\s)(?:Pro|Plus|Free)(?:\s|$)/i.test(text(active))) return fail('ULTRA_UNCONFIRMED');
+    const source = one(all('[data-flow-credit-balance],.flow-credit-balance,flow-credit-balance', active));
+    const balance = source && !source.closest(excluded) && !source.querySelector?.(excluded) &&
+      text(source).match(/^(\d{1,3}(?:,\d{3})+|\d+) (?:Google Flow credits?|點 Google Flow 點數)$/i);
+    const planBalance = balance ? Number(balance[1].replaceAll(',', '')) : 0;
+    return { status: 'OK', planBalance };
+  }
   if (action === 'account') return panel ? { status: 'OK' } :
     click(one(all('flow-header-user-icon .header-user-button')) || label('帳戶詳細資料') ||
       label('Account details') || (buttons.includes(avatar) && avatar), 'ACCOUNT_UNCONFIRMED');
@@ -75,13 +105,9 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     const current = email(panel.innerText);
     if (!current) return fail('ACCOUNT_UNCONFIRMED');
     if (current !== identity) return fail('ACCOUNT_MISMATCH');
-    if (!/^\s*(?:Google AI )?ULTRA\s*$/im.test(panel.innerText) ||
-        /^\s*(?:Google AI )?(?:PRO|PLUS|FREE)\s*$/im.test(panel.innerText)) return fail('ULTRA_UNCONFIRMED');
-    if (shared && !/^mu\b/im.test(panel.innerText.split('\n').filter(s => !s.includes('@')).join('\n'))) return fail('ACCOUNT_UNCONFIRMED');
-    const balance = one(panel.innerText.split('\n').map(line => line.trim().match(
-      /^(\d{1,3}(?:,\d{3})+|\d+) (?:Google Flow credits?|點 Google Flow 點數)$/i)).filter(Boolean));
-    const planBalance = balance ? Number(balance[1].replaceAll(',', '')) : 0;
-    return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'), planBalance };
+    const proof = entitlement(panel);
+    if (proof.status !== 'OK') return proof;
+    return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'), planBalance: proof.planBalance };
   }
   if (panel) return fail('MANUAL_REQUIRED');
   if (action === 'new') {
@@ -118,19 +144,40 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
   if (action === 'ratio') return correctRatio ? ok : click(ratio);
   if (action === 'choose') return correctRatio ? ok :
     click(one(all('[role=menuitemradio]').filter(b => text(b).split(' ')[0] === aspectRatio)));
-  if (action === 'check') {
-    const quote = text(one(all('flow-credit-cost-label')));
+  const submit = label('Start generation') || label('開始生成');
+  if (action === 'check' || action === 'submit') {
+    const composer = editor?.closest('flow-prompt-box');
+    const price = one(all('flow-credit-cost-label'));
+    const controls = trigger?.getAttribute?.('aria-controls');
+    const settings = controls && document.getElementById(controls);
+    const belongs = e => e && (composer.contains(e) || (settings && visible(settings) && settings.contains(e)));
+    if (!composer || !trigger || !composer.contains(trigger) || !belongs(price) ||
+        ![image, count, ratio].every(belongs) || (resolution && !belongs(resolution))) return fail('SETTINGS_UNVERIFIED');
+    const rect = price.getBoundingClientRect();
+    if (!price.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) {
+      return fail('SETTINGS_UNVERIFIED');
+    }
+    if (all('[role=radio]').some(el => belongs(el) && selected(el) && el !== count &&
+        /^(?:x\s*\d+|(?:videocam )?(?:video|影片))$/i.test(text(el)))) return fail('SETTINGS_UNVERIFIED');
+    const quote = text(price);
     const amount = quote.match(/^Generating will use (0|[1-9]\d*) (?:Google Flow )?credits?\.?$/i) ||
       quote.match(/^生成內容會使用 (0|[1-9]\d*) 點(?: Google Flow 點數)?$/);
     if (!selected(image) || !selected(count) || !correctRatio || (resolution && !selected(resolution)) ||
         !standard() || !amount) return fail('SETTINGS_UNVERIFIED');
     const credits = Number(amount[1]);
     if (!Number.isSafeInteger(credits) || credits > maxPlanCredits) return fail('CREDIT_LIMIT_EXCEEDED');
-    if (credits && (!/Google Flow/i.test(quote) || !Number.isSafeInteger(planBalance) || planBalance < credits)) {
+    const flowCredits = /Google Flow/i.test(quote);
+    if (credits && (!flowCredits || !Number.isSafeInteger(planBalance) || planBalance < credits)) {
       return fail('PLAN_CREDITS_UNVERIFIED');
     }
-    if (cost !== undefined && cost !== credits) return fail('COST_CHANGED');
-    return { ...click(trigger), credits };
+    if ((cost !== undefined && cost !== credits) || (expectedQuote !== undefined && expectedQuote !== quote)) return fail('COST_CHANGED');
+    // Keep the final settings open. A disappeared or obscured quote cannot
+    // authorize a click. Re-read both the quote and plan before locating it.
+    if (action === 'check') return { ...(prompt === undefined ? click(trigger) : ok), credits, quote };
+    if (!submit || !composer.contains(submit) || cost !== credits || quote !== expectedQuote) return fail('COST_CHANGED');
+    const current = entitlement(document);
+    if (current.status !== 'OK') return current;
+    if (credits && (!Number.isSafeInteger(current.planBalance) || current.planBalance < credits)) return fail('PLAN_CREDITS_UNVERIFIED');
   }
   const media = all('img').filter(e => e.naturalWidth >= 256 && e.naturalHeight >= 256 &&
     !e.closest('header,[role=dialog],a[aria-label^="Google Account"]'));
@@ -148,7 +195,7 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     if (editor.innerText.trim() !== prompt || editor.querySelector('img,video,[contenteditable=false]')) return fail('INPUT_INCOMPLETE');
     if (!Number.isSafeInteger(cost) || cost < 0 || cost > maxPlanCredits || (cost > 0 &&
         (!Number.isSafeInteger(planBalance) || planBalance < cost))) return fail('PLAN_CREDITS_UNVERIFIED');
-    return click(label('Start generation') || label('開始生成'), 'SUBMIT_DISABLED', true);
+    return click(submit, 'SUBMIT_DISABLED', true);
   }
   if (media.length > 1 || all('video').length) return fail('AMBIGUOUS_RESULT');
   const img = one(media);

@@ -22,6 +22,97 @@ function temporary(t) {
   return dir;
 }
 
+test('R2 entitlement rejects marketing, ambiguous and unbound plan fields', async t => {
+  const user = 'mu@example.test';
+  const cases = [
+    { plan: 'Upgrade to\nULTRA' }, { plan: '升級至\nULTRA' }, { plan: 'ULTRA' },
+    { plan: 'ULTRA', field: 'Current plan: Ultra', promo: true },
+    { plan: 'ULTRA', field: 'Current plan: Ultra', otherAccount: 'other@example.test' },
+    { plan: 'ULTRA', field: 'Current plan: Ultra or Pro' }, { plan: 'ULTRA', field: 'Upgrade to\nULTRA' },
+    { plan: 'ULTRA', field: 'Current plan: Pro' }, { plan: '' },
+  ];
+  const statuses = [];
+  for (const fixture of cases) {
+    statuses.push((await dom({ user, panel: 'mu\n' + user, ...fixture })('verify', { shared: true })).status);
+  }
+  t.diagnostic(JSON.stringify({ statuses, falseAccepts: statuses.filter(s => s === 'OK').length }));
+  assert.ok(statuses.every(s => s !== 'OK'));
+  for (const field of ['Current plan: Google AI Ultra', 'Subscribed plan\nULTRA', '目前方案：Google AI Ultra', '当前订阅：Ultra']) {
+    assert.equal((await dom({ user, panel: 'mu\n' + user, plan: field, field })('verify', { shared: true })).status, 'OK');
+  }
+});
+
+test('R2 final submit rechecks the live quote, source and account after both successful checks', async t => {
+  const cases = [
+    { quote: 'Generating will use 4 Google Flow credits' }, { missing: true },
+    { quote: 'Generating will use 3 credits' }, { quote: 'Generating will use 9 Google Flow credits' },
+    { quote: 'Buy AI credits' }, { detached: true }, { currentBalance: 2 }, { obscured: true },
+    { field: 'Current plan: Pro' }, { otherAccount: 'mismatch@example.test' },
+  ];
+  const results = [];
+  for (const change of cases) {
+    let now = 0, checks = 0, mouse = 0, coords = false;
+    const page = {
+      async evalJs(expr) {
+        const [step, state] = JSON.parse('[' + expr.split(')(').at(-1).slice(0, -1) + ']');
+        if (step === 'status') return { status: 'SIGNED_IN' };
+        if (step === 'new') return { status: 'OK', existing: [] };
+        if (step === 'project') return { status: 'OK', project: 'fresh' };
+        if (step === 'verify') return { status: 'OK', planBalance: 5 };
+        if (step === 'check' || step === 'submit') {
+          const changed = step === 'submit' ? change : {};
+          const ui = dom({ user: 'mu@example.test', url: FLOW + '/project/fresh',
+            body: 'Start creating or drop media', field: 'Current plan: Ultra', ...changed,
+            compose: { ratio: '16:9', count: 'x1', icon: 'crop_16_9', quote: 'Generating will use 3 Google Flow credits', ...changed } });
+          const reply = await ui(step, state);
+          if (step === 'check' && reply.status === 'OK') checks++;
+          if (step === 'submit') coords = 'x' in reply || 'y' in reply;
+          return reply;
+        }
+        return { status: 'OK' };
+      }, send() { mouse++; throw Error('unexpected mouse'); }, close() {},
+    };
+    const reply = await runFlow('generate_image', { prompt, aspectRatio: '16:9', maxPlanCredits: 5 }, {
+      connect: async () => ({ page }), readBinding: () => account, lock: () => () => {}, output: () => 'tmp',
+      now: () => now, delay: async ms => { now += ms; },
+    });
+    results.push({ checks, stage: reply.stage, coords, mouse, submitted: reply.submitted });
+  }
+  t.diagnostic(JSON.stringify(results));
+  assert.ok(results.every(r => r.checks === 2 && r.stage === 'submit' && !r.coords && r.mouse === 0 && !r.submitted));
+});
+
+test('a visible, associated and unchanged plan quote is accepted through final submit', async () => {
+  const quote = '生成內容會使用 3 點 Google Flow 點數';
+  const ui = dom({ user: 'mu@example.test', url: FLOW + '/project/fresh', body: '開始建立或將媒體拖曳到這裡',
+    field: '目前訂閱：Google AI Ultra', currentBalance: 3,
+    compose: { count: 'x1', ratio: '16:9', icon: 'crop_16_9', quote } });
+  const state = { project: 'fresh', aspectRatio: '16:9', planBalance: 3, maxPlanCredits: 3 };
+  const first = await ui('check', state);
+  Object.assign(state, { cost: first.credits, expectedQuote: first.quote, prompt });
+  assert.equal((await ui('check', state)).status, 'OK');
+  assert.equal((await ui('submit', state)).status, 'OK');
+});
+
+test('operation admission normalizes defaults, rejects conflicts and never evicts pending keys', async () => {
+  const { prepareGeneration } = await import('../mcp/flow.mjs');
+  const backend = { readBinding: () => '' };
+  const held = prepareGeneration({ prompt, opId: ' A ' }, backend);
+  const replay = prepareGeneration({ prompt, requestId: 'A', timeoutSeconds: 120, aspectRatio: '1:1' }, backend);
+  assert.equal(replay.immediate.status, 'OPERATION_IN_PROGRESS');
+  for (const change of [{ prompt: 'New' }, { timeoutSeconds: 60 }, { maxPlanCredits: 2 }, { outputDir: 'D:\\other' }]) {
+    const conflict = prepareGeneration({ prompt, requestId: 'A', ...change }, backend);
+    assert.equal(conflict.immediate.status, 'OPERATION_CONFLICT');
+  }
+  for (let i = 1; i < 4096; i++) assert.ok(prepareGeneration({ prompt, opId: String(i) }, backend).run);
+  assert.equal(prepareGeneration({ prompt, opId: 'B' }, backend).immediate.status, 'OPERATION_CACHE_FULL');
+  assert.equal(prepareGeneration({ prompt, opId: 'A' }, backend).immediate.status, 'OPERATION_IN_PROGRESS');
+  assert.equal((await held.run()).status, 'ACCOUNT_UNCONFIRMED');
+  assert.ok(prepareGeneration({ prompt, opId: 'A' }, backend).run);
+  assert.ok(prepareGeneration({ prompt, opId: 'B' }, {}).run);
+});
+
+
 test('9333 mode requires explicit local selection and the exact installed profile and port', t => {
   const home = temporary(t);
   const modeDir = join(home, '.gemini-web-studio', 'flow');
@@ -61,7 +152,8 @@ test('9333 refuses an unverified or changed owner and foreign debugger', async t
 
 test('9333 requires a matching account, separate mu name and Ultra entitlement', async () => {
   const user = 'mu@example.test';
-  const verify = (name, plan, header = user) => dom({ user: header, panel: name + '\n' + user, plan })('verify', { shared: true });
+  const verify = (name, plan, header = user) => dom({ user: header, panel: name + '\n' + user, plan,
+    field: 'Current plan: ' + plan.split('\n')[0] })('verify', { shared: true });
   assert.equal((await verify('Z', 'ULTRA')).status, 'ACCOUNT_UNCONFIRMED');
   assert.equal((await verify('mu', 'ULTRA', 'wrong@example.test')).status, 'ACCOUNT_MISMATCH');
   assert.equal((await verify('mu', 'PRO')).status, 'ULTRA_UNCONFIRMED');
@@ -153,7 +245,8 @@ test('unsupported video, overrides, malformed inputs and no user binding never t
   assert.equal(calls, 0);
 });
 
-function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media = [], compose } = {}) {
+function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media = [], compose,
+  field, promo = false, otherAccount, currentBalance = 5 } = {}) {
   const element = (innerText, ariaLabel) => ({
     innerText, ariaLabel, isConnected: true, getClientRects: () => [{}], closest: () => null,
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 1, height: 1 }), contains: () => true,
@@ -161,8 +254,22 @@ function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media =
   });
   const avatar = user && element('', 'Google Account: Test (' + user + ')');
   const dialog = panel && element('Switch account\n' + panel + '\n' + plan);
-  if (dialog) dialog.querySelectorAll = () => [element('close')];
+  const current = element((otherAccount || panel || user) + '\n' + (field || '') + '\n' +
+    (compose ? currentBalance + ' Google Flow credits' : plan));
+  const planNode = field && { ...element(field), closest: () => promo ? element('promo') : null };
+  current.querySelectorAll = selector => {
+    if (selector.includes('data-current-plan') && planNode) return [planNode];
+    if (selector.includes('data-flow-credit-balance')) {
+      const amount = compose ? currentBalance + ' Google Flow credits' : plan.split('\n').find(line => /Google Flow/.test(line));
+      return amount ? [element(amount)] : [];
+    }
+    return [];
+  };
+  const accountSelector = '[data-current-account],flow-current-account,.current-account';
+  if (dialog) dialog.querySelectorAll = selector => selector === 'button' ? [element('close')] :
+    selector === accountSelector ? [current] : [];
   const selectors = {
+    [accountSelector]: [current],
     'button,[role=button],a': [avatar, signIn && element('Sign in')].filter(Boolean),
     '[role=dialog],[role=alertdialog]': [dialog, manual && element('Terms of Service')].filter(Boolean),
     img: media.map(alt => ({ ...element(''), alt, naturalWidth: 1024, naturalHeight: 1024, complete: true,
@@ -174,15 +281,19 @@ function dom({ url = FLOW, body = '', signIn, user, panel, plan, manual, media =
       element('Nano Banana 3 ' + icon + ' ' + count, 'Settings trigger'),
       element('spark_off', 'Flow Agent'), element(ratio, 'Aspect ratio: ' + ratio),
       { ...element('', 'Start generation'), click });
-    selectors['[role=textbox][contenteditable=true]'] = [{ ...element(prompt), querySelector: () => null }];
+    const composer = { contains: el => !compose.detached || !selectors['flow-credit-cost-label'].includes(el) };
+    selectors['[role=textbox][contenteditable=true]'] = [{ ...element(prompt), querySelector: () => null,
+      closest: selector => selector === 'flow-prompt-box' ? composer : null }];
     selectors['[role=radio]'] = ['Image', count, '1k'].map(name => ({ ...element(name), ariaChecked: 'true' }));
-    selectors['flow-credit-cost-label'] = [element(compose.quote ?? ('Generating will use ' + cost + ' credits'))];
+    selectors['flow-credit-cost-label'] = compose.missing ? [] : [{
+      ...element(compose.quote ?? ('Generating will use ' + cost + ' credits')), contains: () => !compose.obscured,
+    }];
   }
   return (action, params = {}) => runInNewContext('(' + flowUI.toString() + ')(action, params)', {
     action, params: { account, ...params }, crypto, TextEncoder, location: new URL(url),
     document: { readyState: 'complete', body: { innerText: body },
       querySelectorAll: key => selectors[key] || [], elementFromPoint: () => ({}) },
-    getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
   });
 }
 
@@ -200,9 +311,9 @@ test('classifies reachable, signed-in, login, challenge, restricted and manual s
 test('actual composer requires image, zero credits, x1 and the requested ratio at the click', async () => {
   for (const ratio of ['1:1', '9:16', '16:9']) {
     let clicks = 0;
-    const state = { project: 'fresh', prompt, aspectRatio: ratio, cost: 0 };
+    const state = { project: 'fresh', prompt, aspectRatio: ratio, cost: 0, expectedQuote: 'Generating will use 0 credits' };
     const fixture = overrides => dom({
-      body: 'Start creating or drop media', user: 'mu@example.test', url: FLOW + '/project/fresh',
+      body: 'Start creating or drop media', user: 'mu@example.test', url: FLOW + '/project/fresh', field: 'Current plan: Ultra',
       compose: { cost: 0, count: 'x1', ratio, icon: 'crop_' + ratio.replace(':', '_'), click: () => clicks++, ...overrides },
     });
     assert.equal((await fixture({ cost: 1 })('check', state)).status, 'CREDIT_LIMIT_EXCEEDED');
@@ -227,7 +338,7 @@ test('account identity, visible account panel and Ultra proof must all agree', a
     [user, user, 'PRO', 'ULTRA_UNCONFIRMED'],
     [user, user, 'Upgrade to Ultra', 'ULTRA_UNCONFIRMED'],
     [user, user, 'ULTRA', 'OK'],
-  ]) assert.equal((await dom({ user: header, panel, plan })('verify')).status, status);
+  ]) assert.equal((await dom({ user: header, panel, plan, field: 'Current plan: ' + plan })('verify')).status, status);
   assert.equal((await dom({ user: 'other@example.test', url: FLOW + '/project/1' })('submit', { project: '1' })).status, 'ACCOUNT_MISMATCH');
 });
 

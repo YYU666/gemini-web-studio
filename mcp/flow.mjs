@@ -7,7 +7,11 @@ import { DEFAULT_DIR, downloadOriginal, outputDirectory } from './flow-download.
 import { flowUI } from './flow-ui.mjs';
 
 const ratios = ['1:1', '9:16', '16:9'];
+const identifier = { type: 'string', minLength: 1, maxLength: 128,
+  description: '同一连接内一次生成的稳定标识。opId 和 requestId 是别名，重放时保留原值。' };
 const inputs = {
+  opId: identifier,
+  requestId: identifier,
   prompt: { type: 'string', minLength: 1, maxLength: 4000 },
   aspectRatio: { type: 'string', enum: ratios, default: '1:1' },
   mode: { type: 'string', enum: ['image', 'video'], default: 'image', description: '视频尚未支持，不会提交。' },
@@ -46,7 +50,77 @@ function reserve() {
   return release;
 }
 
-export async function runFlow(action, args = {}, {
+const defaultBackend = {};
+const operations = new WeakMap();
+const fingerprint = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+
+function generationArgs(args) {
+  check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
+  check(args.mode !== 'video', 'VIDEO_UNSUPPORTED');
+  check(Object.keys(args).every(k => Object.hasOwn(inputs, k)), 'INVALID_ARGUMENT');
+  const ids = ['opId', 'requestId'].filter(k => Object.hasOwn(args, k)).map(k => args[k]);
+  check(ids.every(id => typeof id === 'string' && id.length <= 128 && id.trim() && !/[\x00-\x1f\x7f]/.test(id)),
+    'INVALID_ARGUMENT');
+  const [opId, alias] = ids.map(id => id.trim());
+  check(!alias || opId === alias, 'OPERATION_CONFLICT');
+  const { mode = 'image', aspectRatio = '1:1', timeoutSeconds = 120, outputDir = DEFAULT_DIR, maxPlanCredits = 0 } = args;
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  check(mode === 'image' && prompt && prompt.length <= 4000 && ratios.includes(aspectRatio) &&
+    typeof outputDir === 'string' && outputDir.trim() && Number.isSafeInteger(maxPlanCredits) && maxPlanCredits >= 0 &&
+    Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 300, 'INVALID_ARGUMENT');
+  return { opId, params: { mode, prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } };
+}
+
+function refused(status) {
+  return { url: FLOW, backend: 'flow-chrome', ok: false, status, stage: 'validate',
+    submission: 'not_sent', submitted: false, retryAutomatically: false };
+}
+
+// One backend per stdio process. Admission must be synchronous: a request
+// waiting behind another tool already owns its key. Store no raw prompts.
+export function prepareGeneration(args, backend = defaultBackend) {
+  try {
+    const { opId, params } = generationArgs(args);
+    const key = opId ? 'id:' + opId : 'legacy:' + fingerprint([params.prompt, params.aspectRatio]);
+    const signature = fingerprint(params);
+    if (!operations.has(backend)) operations.set(backend, new Map());
+    const records = operations.get(backend);
+    const prior = records.get(key);
+    if (prior) {
+      check(prior.signature === signature, 'OPERATION_CONFLICT');
+      if (prior.receipt) return { immediate: structuredClone(prior.receipt) };
+      check(!prior.pending, 'OPERATION_IN_PROGRESS');
+    }
+    // Do not silently expire an old success and turn a replay into a new job.
+    check(prior || records.size < 4096, 'OPERATION_CACHE_FULL');
+    const record = { signature, pending: true };
+    records.set(key, record);
+    let execution;
+    const execute = async () => {
+      try {
+        const result = await runOnce('generate_image', params, backend);
+        if (result.ok || result.submitted) record.receipt = structuredClone(result);
+        return result;
+      } catch {
+        record.receipt = { ...refused('FLOW_ERROR'), stage: 'execution', submitted: true, submission: 'unknown' };
+        return structuredClone(record.receipt);
+      } finally {
+        record.pending = false;
+      }
+    };
+    return { run: () => execution ??= execute() };
+  } catch (err) {
+    return { immediate: refused(err.status || 'INVALID_ARGUMENT') };
+  }
+}
+
+export async function runFlow(action, args = {}, backend = defaultBackend) {
+  if (action !== 'generate_image') return runOnce(action, args, backend);
+  const admission = prepareGeneration(args, backend);
+  return admission.immediate ?? admission.run();
+}
+
+async function runOnce(action, args, {
   connect = flowPage, readBinding = binding, lock = reserve, output = outputDirectory,
   download = downloadOriginal, delay = sleep, now = Date.now,
 } = {}) {
@@ -55,15 +129,8 @@ export async function runFlow(action, args = {}, {
   let session, release, submission = 'not_sent', stage = 'validate';
   try {
     check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
-    if (generate && args.mode === 'video') check(false, 'VIDEO_UNSUPPORTED');
-    check(Object.keys(args).every(k => generate && Object.hasOwn(inputs, k)), 'INVALID_ARGUMENT');
-    const { mode = 'image', aspectRatio = '1:1', timeoutSeconds = 120, outputDir = DEFAULT_DIR, maxPlanCredits = 0 } = args;
-    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
-    if (generate) {
-      check(mode === 'image' && prompt && prompt.length <= 4000 && ratios.includes(aspectRatio) &&
-        Number.isSafeInteger(maxPlanCredits) && maxPlanCredits >= 0 &&
-        Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 300, 'INVALID_ARGUMENT');
-    }
+    check(generate || Object.keys(args).length === 0, 'INVALID_ARGUMENT');
+    const { prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } = args;
     const account = readBinding();
     if (generate) {
       check(account, 'ACCOUNT_UNCONFIRMED');
@@ -123,7 +190,9 @@ export async function runFlow(action, args = {}, {
     state.project = (await perform('project', ['LOADING'], 18000)).project;
     check(state.project && !existing.includes(state.project), 'PROJECT_CHANGED');
     await steps('sidebar', 'standard', 'settings', 'image', 'resolution', 'count', 'ratio', 'choose');
-    state.cost = (await perform('check')).credits;
+    const quote = await perform('check');
+    state.cost = quote.credits;
+    state.expectedQuote = quote.quote;
     await delay(500);
     await verifyAccount();
     state.prompt = prompt;

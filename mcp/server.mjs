@@ -9,7 +9,7 @@ import {
   loadConfig,
 } from './chrome-cdp.mjs';
 import { routeGemini } from './desktop.mjs';
-import { flowTools, runFlow } from './flow.mjs';
+import { flowTools, prepareGeneration, runFlow } from './flow.mjs';
 import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -242,13 +242,17 @@ async function handleToolCall(name, args = {}, started) {
   } else {
     throw new Error(`Unknown tool: ${name}`);
   }
+  return toolResult(payload);
+}
+
+function toolResult(payload) {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     isError: payload?.ok === false && !['AUTH_REQUIRED', 'VERIFICATION_REQUIRED', 'BREAK_REMINDER'].includes(payload?.status),
   };
 }
 
-async function handleMessage(msg, serverVersion, started) {
+async function handleMessage(msg, serverVersion, started, generation) {
   if (!msg || typeof msg !== 'object') return null;
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
   if (!hasId) return null;
@@ -277,9 +281,11 @@ async function handleMessage(msg, serverVersion, started) {
       return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
     }
     if (method === 'tools/call') {
-      const toolName = String(msg.params?.name || '');
+      const toolName = typeof msg.params?.name === 'string' ? msg.params.name : '';
       const toolArgs = msg.params?.arguments || {};
-      const result = await handleToolCall(toolName, toolArgs, started);
+      const result = generation
+        ? toolResult(generation.immediate ?? await generation.run())
+        : await handleToolCall(toolName, toolArgs, started);
       return { jsonrpc: '2.0', id, result };
     }
     if (method === 'resources/list') {
@@ -325,18 +331,26 @@ function startStdioServer() {
 
   function enqueuePayload(parsed, mode) {
     const started = Date.now();
+    const batch = Array.isArray(parsed);
+    const requests = (batch ? parsed : [parsed]).map(msg => {
+      const isGeneration = msg?.id !== undefined && msg.method === 'tools/call' &&
+        msg.params?.name === 'gemini_flow_generate_image';
+      const generation = isGeneration ? prepareGeneration(msg.params.arguments) : null;
+      return { msg, generation };
+    });
+    // Independent responses can return immediately, even while the original
+    // operation is still running. Preserve batch framing and input order.
+    if (!batch && requests[0].generation?.immediate) {
+      writeFrame({ jsonrpc: '2.0', id: parsed.id, result: toolResult(requests[0].generation.immediate) }, mode);
+      return;
+    }
     queue = queue.then(async () => {
-      if (Array.isArray(parsed)) {
-        const outs = [];
-        for (const item of parsed) {
-          const r = await handleMessage(item, serverVersion, started);
-          if (r) outs.push(r);
-        }
-        if (outs.length > 0) writeFrame(outs, mode);
-        return;
+      const outs = [];
+      for (const { msg, generation } of requests) {
+        const result = await handleMessage(msg, serverVersion, started, generation);
+        if (result) outs.push(result);
       }
-      const res = await handleMessage(parsed, serverVersion, started);
-      if (res) writeFrame(res, mode);
+      if (outs.length) writeFrame(batch ? outs : outs[0], mode);
     });
   }
 
