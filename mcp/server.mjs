@@ -9,6 +9,7 @@ import {
   loadConfig,
 } from './chrome-cdp.mjs';
 import { routeGemini } from './desktop.mjs';
+import { flowTools, runFlow } from './flow.mjs';
 import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -219,11 +220,14 @@ const TOOLS = [
       properties: {},
     },
   },
+  ...flowTools,
 ];
 
 async function handleToolCall(name, args = {}, started) {
   let payload;
-  if (['gemini_web_open', 'gemini_web_status', 'gemini_web_ask', 'gemini_web_read_active'].includes(name)) {
+  if (flowTools.some(tool => tool.name === name)) {
+    payload = await runFlow(name.slice('gemini_flow_'.length), args);
+  } else if (['gemini_web_open', 'gemini_web_status', 'gemini_web_ask', 'gemini_web_read_active'].includes(name)) {
     payload = await routeGemini(name.slice('gemini_web_'.length), args, loadConfig(), { started });
   } else if (name === 'gemini_web_search_notes') {
     payload = searchArchiveNotes(loadConfig(), args);

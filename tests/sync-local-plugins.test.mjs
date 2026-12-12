@@ -23,7 +23,8 @@ test('Antigravity-only installation includes all desktop runtime files and leave
   const { antigravity, codex } = fixture(t);
   const plan = syncLocalPlugins({ targets: { antigravity }, dryRun: false });
   assert.ok(plan.files.every(({ host }) => host === 'antigravity'));
-  for (const file of ['desktop.mjs', 'windows-uia.ps1', 'windows-turn.ps1']) {
+  for (const file of ['desktop.mjs', 'windows-uia.ps1', 'windows-turn.ps1',
+    'flow.mjs', 'flow-browser.mjs', 'flow-ui.mjs', 'flow-download.mjs']) {
     assert.ok(existsSync(join(antigravity, 'mcp', file)));
     assert.ok(!existsSync(join(codex, 'mcp', file)));
   }

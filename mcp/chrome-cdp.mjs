@@ -107,7 +107,7 @@ export function loadConfig() {
   return structuredClone(defaults);
 }
 
-function resolveChromeExecutable(cfg) {
+export function resolveChromeExecutable(cfg) {
   const osCandidates =
     process.platform === 'win32'
       ? [
@@ -239,7 +239,7 @@ async function launchChrome(cfg, targetUrl, profileDir, port) {
   throw new Error(`启动 Chrome 调试端口 127.0.0.1:${port} 超时（15 秒），请检查端口占用或杀毒软件拦截`);
 }
 
-class CdpSession {
+export class CdpSession {
   constructor() {
     this.ws = null;
     this.nextId = 1;
