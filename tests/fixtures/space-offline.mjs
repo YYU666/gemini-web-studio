@@ -35,7 +35,7 @@ const api = {
       cdp: method => {
         assert.equal(method, 'Page.getFrameTree');
         trace.push('frame');
-        return { frameTree: { frame: { url, loaderId: loader } } };
+        return { frameTree: { frame: { id: 'root', url, loaderId: loader } } };
       },
       evaluate(fn) {
         if (fn.name === 'flowIdle') {

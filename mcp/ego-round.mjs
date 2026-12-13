@@ -9,7 +9,7 @@ import { resolveNotesDir, todayStr } from './archive.mjs';
 import { check, FLOW, pageOperation, plainDirectory } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
-import { checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, rememberIdle, verifyIdle } from './ego-space.mjs';
+import { checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
@@ -115,10 +115,26 @@ async function siteCheck(scope, p, origin, exact = false) {
   return exact ? url.href : url.origin + url.pathname;
 }
 
-// A scheduled or started navigation can leave the previous URL visible.
-function noNavigation(events) {
-  check(Array.isArray(events) && events.every(event => typeof event?.method === 'string' &&
-    !/^Page\.(?:frameNavigated|navigatedWithinDocument|frameStartedNavigating|frameScheduledNavigation|frameRequestedNavigation|frameStartedLoading|frameDetached|documentOpened)$/.test(event.method)), 'PAGE_CHANGED');
+async function watchDocument(scope, p, initial) {
+  const fence = navigationFence(initial);
+  // Begin after the expected goto / new-project commit. Pending main-frame
+  // loads in the initial batch must not disappear with that transition.
+  const prior = await scope.step(p, () => p.events());
+  const snapshot = async () => {
+    const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
+    fence.observe(frameTree);
+  };
+  await snapshot();
+  fence.begin(prior);
+  const drain = async () => fence.drain(await scope.step(p, () => p.events()));
+  return {
+    drain, initial,
+    async verify() {
+      await snapshot();
+      check(await scope.step(p, () => p.url()) === initial, 'PAGE_CHANGED');
+      await drain();
+    },
+  };
 }
 
 // A retained object is needed for strict DOM node identity across the two
@@ -127,25 +143,23 @@ async function operation(scope, p, origin, fn) {
   const adapter = new EventEmitter();
   const step = f => scope.step(p, f);
   const initial = await siteCheck(scope, p, origin, true);
-  await step(() => p.events());
+  const navigation = await watchDocument(scope, p, initial);
   adapter.send = async (method, data, timeout = 8000) => {
     const upload = method === 'DOM.setFileInputFiles' && origin === FLOW && p === scope.page && fn === flowUI;
     check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
     check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
-    if (upload) noNavigation(await step(() => p.events()));
+    if (upload) await navigation.verify();
     const reply = await step(() => p.cdp(method, data, { timeout }));
-    noNavigation(await step(() => p.events()));
+    await navigation.drain();
     return reply;
   };
   const invoke = await pageOperation(adapter, fn);
   invoke.finalCheck = async project => {
-    await scope.guard(p);
-    const href = await p.url();
     const allowed = origin === FLOW ? [FLOW + '/project/' + project, FLOW + '/project/' + project + '/'] :
       [one + '/', one + '/?g1_landing_page=1'];
-    check(invoke.valid() && initial === href && allowed.includes(href),
+    check(invoke.valid() && allowed.includes(initial),
       origin === FLOW ? 'PROJECT_CHANGED' : 'ULTRA_UNCONFIRMED');
-    noNavigation(await p.events());
+    await navigation.verify();
   };
   return invoke;
 }
@@ -307,8 +321,10 @@ async function web(scope, request, receipt) {
   const { cfg, args, action, url } = request;
   const p = scope.page;
   const account = binding();
+  let chat;
   const step = async fn => {
-    await siteCheck(scope, p, gemini);
+    const current = await siteCheck(scope, p, gemini, true);
+    if (chat && !receipt.submitted) check(current === chat.initial, 'PAGE_CHANGED');
     return scope.step(p, fn);
   };
   const evaluate = (fn, value) => step(() => p.evaluate(fn, value));
@@ -333,12 +349,13 @@ async function web(scope, request, receipt) {
     },
     async verify() {
       check(account && binding() === account, 'ACCOUNT_UNCONFIRMED');
+      await chat.verify();
       const status = await identity();
       check(status === 'OK', status);
       proof ??= await openProof(scope, account);
       return proof.verify();
     },
-    async beforeSend(expected) {
+    async sendPrompt(expected, code) {
       const verified = await this.verify();
       const current = await inspectGeminiState(this);
       check(current.status === 'READY', current.status);
@@ -348,8 +365,10 @@ async function web(scope, request, receipt) {
         return (e?.isContentEditable || e?.tagName === 'TEXTAREA') &&
           normalize(e.value ?? e.innerText ?? '') === normalize(text);
       }, expected), 'INPUT_INCOMPLETE');
+      await Promise.all([chat.verify(), proof.finalCheck()]);
       check(proof.valid() && Date.now() - verified <= 2500 && binding() === account, 'ULTRA_UNCONFIRMED');
       receipt.submitted = true;
+      return p.evaluate(code);
     },
     media: (config, slug) => media(scope, config.mediaArchiveDir, slug),
   };
@@ -359,6 +378,13 @@ async function web(scope, request, receipt) {
   const href = await siteCheck(scope, p, gemini);
   check(state?.status === 'READY', state?.status || 'UNAVAILABLE');
   check(href.replace(/\/$/, '') === url.replace(/\/$/, ''), 'CHAT_UNAVAILABLE');
+  if (action === 'ask') {
+    await scope.step(p, () => p.cdp('Page.enable', {}));
+    const initial = await siteCheck(scope, p, gemini, true);
+    const current = new URL(initial);
+    check(current.origin + current.pathname === href, 'PAGE_CHANGED');
+    chat = await watchDocument(scope, p, initial);
+  }
   const status = await identity();
   const data = { href, hasInput: state.hasInput, currentModel: state.currentModel, bound: !!account,
     identityMatched: status === 'OK', planVerified: false, notesDir: resolveNotesDir(cfg),

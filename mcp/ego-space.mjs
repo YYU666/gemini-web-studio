@@ -31,15 +31,103 @@ export function forgetSpace() {
   if (localText(marker)) unlinkSync(marker);
 }
 
+const pending = /^Page\.(frameScheduledNavigation|frameRequestedNavigation|frameStartedNavigating|frameStartedLoading)$/;
+const committed = /^Page\.(frameNavigated|navigatedWithinDocument|frameDetached|documentOpened)$/;
+
+// Frame IDs are scoped to one Page, not to a TaskSpace. Never infer a child
+// from the destination alone: the main frame could navigate to that same URL.
+export function navigationFence(href, status = 'PAGE_CHANGED') {
+  const origin = new URL(href).origin;
+  const children = new Map();
+  let root, loader;
+  const id = value => typeof value === 'string' && value.trim().length > 0;
+  const trusted = url => {
+    if (url === 'about:blank') return true;
+    if (typeof url !== 'string' || !URL.canParse(url)) return false;
+    const u = new URL(url);
+    return u.protocol === 'https:' && !u.username && !u.password &&
+      (u.origin === origin || u.origin === 'https://ogs.google.com');
+  };
+  const parentKnown = parent => parent === root || children.has(parent);
+  function detach(key) {
+    children.delete(key);
+    for (const [child, parent] of children) if (parent === key) detach(child);
+  }
+  function observe(tree) {
+    const frame = tree?.frame;
+    check(id(frame?.id) && !frame.parentId && id(frame.loaderId) &&
+      frame.url + (frame.urlFragment || '') === href &&
+      (!root || (root === frame.id && loader === frame.loaderId)), status);
+    root = frame.id;
+    loader = frame.loaderId;
+    function visit(node) {
+      for (const child of node.childFrames || []) {
+        const f = child.frame;
+        check(id(f?.id) && f.id !== root && f.parentId === node.frame.id, status);
+        if (trusted(f.url)) {
+          check(!children.has(f.id) || children.get(f.id) === f.parentId, status);
+          children.set(f.id, f.parentId);
+          visit(child);
+        } else detach(f.id);
+      }
+    }
+    visit(tree);
+  }
+  function drain(events, pendingOnly = false) {
+    check(root && Array.isArray(events), status);
+    for (const event of events) {
+      check(typeof event?.method === 'string', status);
+      const { method, params = event } = event;
+      if (method === 'Page.frameAttached') {
+        if (id(params?.frameId) && params.frameId !== root && parentKnown(params.parentFrameId)) {
+          check(params.frameId !== params.parentFrameId &&
+            (!children.has(params.frameId) || children.get(params.frameId) === params.parentFrameId), status);
+          children.set(params.frameId, params.parentFrameId);
+        }
+        continue;
+      }
+      if (!pending.test(method) && (pendingOnly || !committed.test(method))) continue;
+      const full = method === 'Page.frameNavigated' || method === 'Page.documentOpened';
+      const frame = full ? params?.frame : null;
+      const key = full ? frame?.id : params?.frameId;
+      check(id(key) && key !== root, status);
+      check([params.frameId, params.frame?.id, event.frameId, event.frame?.id]
+        .every(value => value === undefined || value === key), status);
+      if (full) {
+        check(parentKnown(frame.parentId) && frame.parentId !== key && trusted(frame.url) &&
+          (!children.has(key) || children.get(key) === frame.parentId), status);
+        children.set(key, frame.parentId);
+      }
+      check(children.has(key) && (params.url === undefined || trusted(params.url)), status);
+      if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
+    }
+  }
+  function begin(events) {
+    check(Array.isArray(events), status);
+    const committedAt = events.findLastIndex(e => {
+      const params = e?.params ?? e;
+      return (e?.method === 'Page.frameNavigated' && params.frame?.id === root &&
+        params.frame.loaderId === loader) || (e?.method === 'Page.navigatedWithinDocument' &&
+        params.frameId === root && params.url === href);
+    });
+    // An old URL may still be visible while a new top-level load is pending.
+    drain(events.slice(committedAt + 1), true);
+  }
+  return { observe, drain, begin };
+}
+
 // Only a digest of the document and Space identity crosses rounds. Never
 // persist page.targetId, a URL, an account, page text or browser credentials.
 export async function idleDocument(scope) {
   const p = scope.page;
+  let fence;
   const inspect = async () => {
     const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
     const { loaderId, url } = frameTree.frame;
     check(loaderId && /^https:\/\/flow\.google\.com\/(?:project\/[\w-]+\/?)?$/.test(url) &&
       url === await scope.step(p, () => p.url()), 'EGO_SPACE_UNVERIFIED');
+    fence ??= navigationFence(url, 'EGO_SPACE_UNVERIFIED');
+    fence.observe(frameTree);
     return digest([flowName, scope.id, loaderId, url]);
   };
   const before = await inspect();
@@ -59,9 +147,7 @@ export async function idleDocument(scope) {
   }));
   check(idle === true && before === await inspect(), 'EGO_SPACE_UNVERIFIED');
   await scope.guard(p);
-  const events = await p.events();
-  check(Array.isArray(events) && !events.some(e =>
-    /^Page\.(frameScheduledNavigation|frameRequestedNavigation|frameStartedNavigating|frameStartedLoading)$/.test(e.method)), 'EGO_SPACE_UNVERIFIED');
+  fence.drain(await p.events(), true);
   return before;
 }
 

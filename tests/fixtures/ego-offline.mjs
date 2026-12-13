@@ -25,6 +25,19 @@ const log = [];
 const spaces = new Map();
 let scenario = '', sent = false;
 
+// Keep the page's root frame distinct from the tab target and the other page.
+const rootId = tab => 'root-' + tab.label;
+const ogsFrame = tab => ({ id: 'child-' + tab.label, parentId: rootId(tab), url: 'https://ogs.google.com/widget/app' });
+
+function navigateWidget(tab) {
+  const frame = ogsFrame(tab);
+  tab.events.push(
+    { method: 'Page.frameStartedNavigating', params: { frameId: frame.id, url: frame.url } },
+    { method: 'Page.frameStartedLoading', params: { frameId: frame.id } },
+    { method: 'Page.frameNavigated', params: { frame } },
+  );
+}
+
 function makeSpace(name) {
   const spaceId = spaces.size + 1;
   const tabs = [];
@@ -39,6 +52,18 @@ function makeSpace(name) {
       if (scenario === 'one-challenge' || scenario === 'late-one-challenge') tabs[1].url = 'https://accounts.google.com/challenge';
       if (scenario === 'flow-pending' || scenario === 'late-flow-pending') tabs[0].events.push({ method: 'Page.frameStartedNavigating' });
       if (scenario === 'one-pending' || scenario === 'late-one-pending') tabs[1].events.push({ method: 'Page.frameScheduledNavigation' });
+      const event = scenario.replace(/^late-/, '');
+      if (event.startsWith('ogs')) tabs.forEach(navigateWidget);
+      // A root event in the same batch must still block, even with an OGS URL.
+      if (event === 'ogs-flow-root') tabs[0].events.push({
+        method: 'Page.frameStartedNavigating', params: { frameId: rootId(tabs[0]), url: ogsFrame(tabs[0]).url },
+      });
+      if (event === 'ogs-one-root') tabs[1].events.push({
+        method: 'Page.frameNavigated', params: { frame: { id: rootId(tabs[1]), url: tabs[1].url } },
+      });
+      if (event === 'ogs-missing-id') tabs[1].events.push({
+        method: 'Page.frameScheduledNavigation', params: { url: ogsFrame(tabs[1]).url },
+      });
       if (scenario === 'tab-replaced') tabs[1].targetId = 'other';
     }
     return tabs;
@@ -100,7 +125,11 @@ function makeSpace(name) {
         assert.fail('unexpected evaluation');
       },
       cdp(method, params) {
-        if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId: 'loader', url: tab.url } } };
+        if (method === 'Page.getFrameTree') {
+          const frameTree = { frame: { id: rootId(tab), loaderId: 'loader', url: tab.url } };
+          if (scenario.includes('ogs')) frameTree.childFrames = [{ frame: ogsFrame(tab) }];
+          return { frameTree };
+        }
         if (method === 'DOM.setFileInputFiles') {
           assert.equal(label, 'p1');
           assert.equal(params.objectId, 'pinned');
@@ -115,9 +144,30 @@ function makeSpace(name) {
         if (method === 'Runtime.evaluate') return { result: { objectId: 'test' } };
         if (!params.arguments) return {};
         assert.ok(!params.functionDeclaration.includes(prompt));
+        // Inject during the last Gemini proof check, after text entry but before send.
+        if (label === 'p2' && scenario.startsWith('ask-') && log.includes('insert') && !injected) {
+          injected = true;
+          log.push('injected');
+          const other = 'https://gemini.google.com/app/other';
+          if (scenario === 'ask-ogs') {
+            navigateWidget(tab);
+            navigateWidget(tabs[0]);
+          }
+          if (scenario === 'ask-one-root') tab.events.push({
+            method: 'Page.frameScheduledNavigation', params: { frameId: rootId(tab), url: tab.url },
+          });
+          if (scenario === 'ask-chat-switch') tabs[0].url = other;
+          if (scenario === 'ask-chat-pending') tabs[0].events.push({
+            method: 'Page.frameStartedNavigating', params: { frameId: rootId(tabs[0]), url: other },
+          });
+        }
         if (label === 'p2') return { result: { value: scenario === 'badplan' ||
           (injected && scenario === 'plan-change') ? 'ULTRA_UNCONFIRMED' : 'OK' } };
         const [action, state] = params.arguments.map(a => a.value);
+        if (action === 'account' && scenario === 'account-ogs') {
+          navigateWidget(tab);
+          log.push('account-widget');
+        }
         if (state.references) assert.ok(!JSON.stringify(state).includes(home) && !JSON.stringify(state).includes('private-name'));
         log.push(action);
         let value = { status: 'OK' };
@@ -161,6 +211,23 @@ assert.equal(reply.status, 'COMPLETED', JSON.stringify(reply));
 assert.equal(reply.finished, true);
 assert.match(readFileSync(reply.savedNotePath, 'utf8'), /\| 1 \| 2 \|/);
 assert.deepEqual(log, ['insert', 'send', 'finish']);
+for (const key of ['ask-ogs', 'ask-one-root', 'ask-chat-switch', 'ask-chat-pending']) {
+  scenario = key;
+  sent = false;
+  log.length = 0;
+  const result = await ask();
+  if (key === 'ask-ogs') {
+    assert.equal(result.status, 'COMPLETED', JSON.stringify(result));
+    assert.ok(result.finished && result.submitted);
+    assert.deepEqual(log, ['insert', 'injected', 'send', 'finish']);
+  } else {
+    assert.equal(result.status, 'PAGE_CHANGED', JSON.stringify(result));
+    assert.equal(result.submission, 'not_sent', key);
+    assert.equal(result.submitted, false, key);
+    assert.deepEqual(log, ['insert', 'injected'], key);
+  }
+  console.log(JSON.stringify({ key, status: result.status, sent, submitted: result.submitted }));
+}
 const generate = (opId, target = 'ego') => runFlow('generate_image', { target, prompt, opId, outputDir: home }, backend);
 if (process.platform === 'win32') {
   for (const [key, status] of [['login', 'AUTH_REQUIRED'], ['badplan', 'ULTRA_UNCONFIRMED'], ['changed', 'COST_CHANGED']]) {
@@ -176,7 +243,9 @@ if (process.platform === 'win32') {
   const cases = [];
   for (const key of ['project-switch', 'one-challenge', 'flow-pending', 'one-pending',
     'tab-replaced', 'plan-change', 'account-replaced', 'price-replaced', 'quote-change', 'moved',
-    'late-project-switch', 'late-one-challenge', 'late-flow-pending', 'late-one-pending']) {
+    'late-project-switch', 'late-one-challenge', 'late-flow-pending', 'late-one-pending',
+    'ogs-flow-root', 'ogs-one-root', 'ogs-missing-id',
+    'late-ogs-flow-root', 'late-ogs-one-root', 'late-ogs-missing-id']) {
     spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;
     log.length = 0;
@@ -193,11 +262,32 @@ if (process.platform === 'win32') {
     assert.equal(sample.locations, sample.key.startsWith('late-') ? 2 : 1, sample.key);
     assert.equal(sample.mouse, 0, sample.key);
     assert.notEqual(sample.status, 'FLOW_ERROR', sample.key);
+    if (sample.key.includes('ogs')) assert.equal(sample.status, 'PAGE_CHANGED', sample.key);
     assert.equal(sample.submitted, false, sample.key);
     assert.equal(sample.submission, 'not_sent', sample.key);
     assert.equal(sample.lock, false, sample.key);
   }
+  for (const key of ['ogs', 'late-ogs']) {
+    spaces.delete('GWS-flow');
+    scenario = key;
+    log.length = 0;
+    const result = await generate(key);
+    assert.equal(result.status, 'COMPLETED', JSON.stringify(result));
+    assert.equal(result.submission, 'confirmed');
+    assert.ok(result.finished && result.submitted && !existsSync(lock));
+    const order = log.filter(x => ['located', 'injected', 'click'].includes(x));
+    assert.deepEqual(order, key === 'ogs' ? ['located', 'injected', 'located', 'click'] :
+      ['located', 'located', 'injected', 'click']);
+    console.log(JSON.stringify({ key, order, status: result.status, submitted: result.submitted }));
+  }
   spaces.delete('GWS-flow');
+  scenario = 'account-ogs';
+  log.length = 0;
+  const accountWidget = await generate('account-ogs');
+  assert.equal(accountWidget.status, 'COMPLETED', JSON.stringify(accountWidget));
+  assert.ok(accountWidget.finished && accountWidget.submitted && !existsSync(lock));
+  assert.deepEqual(log.filter(x => ['account-widget', 'click'].includes(x)), ['account-widget', 'account-widget', 'click']);
+  console.log(JSON.stringify({ key: scenario, accountChecks: 2, click: 1, status: accountWidget.status }));
   scenario = 'success';
   log.length = 0;
   const success = await generate('once');

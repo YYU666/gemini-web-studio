@@ -1786,8 +1786,9 @@ export async function askGeminiWeb(args = {}, task) {
         return { ok: false, status: 'INPUT_INCOMPLETE', message: 'Gemini 输入框内容与预期不一致，提示词未发送。' };
       }
 
-      if (task) await cdp.beforeSend(fullPrompt);
-      const sent = await cdp.evalJs(
+      const send = task ? code => cdp.sendPrompt(fullPrompt, code) :
+        code => cdp.evalJs(code, { awaitPromise: false });
+      const sent = await send(
         `(() => {
           if (${FIND_BREAK_REMINDER_JS}) return 'break_reminder';
           const btns = Array.from(document.querySelectorAll('button'));
@@ -1802,7 +1803,6 @@ export async function askGeminiWeb(args = {}, task) {
           if (sendBtn) { sendBtn.click(); return true; }
           return false;
         })()`,
-        { awaitPromise: false },
       );
 
       if (sent === 'break_reminder' || (!sent && await cdp.evalJs(FIND_BREAK_REMINDER_JS))) {
