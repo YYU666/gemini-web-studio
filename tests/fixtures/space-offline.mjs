@@ -105,6 +105,8 @@ assert.deepEqual(trace.slice(-7), ['round:finish', ...verification, 'finish:' + 
 // Exercise the real flowIdle callback with the icon and title on separate lines.
 const buttonCases = [
   ['add\nNew project', true], ['add\n新增專案', true],
+  ['New Project', true], ['ADD New project', true],
+  ['add\nNew Project', true], ['new project', true],
   ['addNew project', false], ['add\n新增專案說明', false],
 ];
 const outcomes = [];
