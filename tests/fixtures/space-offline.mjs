@@ -13,6 +13,7 @@ const lock = join(FLOW_HOME, 'generation.lock');
 const marker = join(FLOW_HOME, 'ego-space.sha256');
 const trace = [];
 let checkpoint;
+let projectButton = 'New project';
 const spaces = new Map();
 const historical = Array.from({ length: 8 }, (_, i) => ({ name: 'GWS-flow-old-' + i, id: 101+i, ownership: 'agent' }));
 let creates = 0, uses = 0, peak = 0, finishes = 0, scenario = '', loader, idle = true, tabs;
@@ -40,10 +41,10 @@ const api = {
         if (fn.name === 'flowIdle') {
           trace.push('idle');
           const visible = { getClientRects: () => [{}], checkVisibility: () => true };
-          const buttons = [{ ...visible, ariaLabel: 'Google Account', innerText: '' }, { ...visible, innerText: 'New project' }];
+          const buttons = [{ ...visible, ariaLabel: 'Google Account', innerText: '' }, { ...visible, innerText: projectButton }];
           const document = {
             readyState: 'complete', hasFocus: () => false, querySelector: () => null,
-            body: { innerText: scenario === 'login-page' ? 'Sign in' : 'New project' },
+            body: { innerText: scenario === 'login-page' ? 'Sign in' : projectButton },
             querySelectorAll: q => q === 'button,[role=button],a' || q === 'button,[role=button]' ? buttons :
               q.startsWith('textarea') && scenario === 'draft' ? [{ ...visible, value: 'draft' }] : [],
           };
@@ -100,6 +101,27 @@ assert.ok(!existsSync(marker));
 const verification = ['use:' + originalId, 'frame', 'idle', 'frame', 'events'];
 assert.deepEqual(trace.slice(0, 7), ['round:status', ...verification, 'goto:' + originalId]);
 assert.deepEqual(trace.slice(-7), ['round:finish', ...verification, 'finish:' + originalId]);
+
+// Exercise the real flowIdle callback with the icon and title on separate lines.
+const buttonCases = [
+  ['add\nNew project', true], ['add\n新增專案', true],
+  ['addNew project', false], ['add\n新增專案說明', false],
+];
+const outcomes = [];
+for (const [label] of buttonCases) {
+  projectButton = label;
+  const opened = await call('', 'open');
+  const status = await call('');
+  assert.equal(opened.submitted, false);
+  assert.equal(status.submitted, false);
+  outcomes.push([label, opened.finished, opened.finishStatus, status.status, status.finished, spaces.size]);
+  spaces.clear(); // Isolate rejected cases without asking production code to close them.
+}
+projectButton = 'New project';
+console.log(JSON.stringify({ buttonOutcomes: outcomes }));
+assert.deepEqual(outcomes, buttonCases.map(([label, valid]) => valid
+  ? [label, true, undefined, 'SIGNED_IN', true, 0]
+  : [label, false, 'EGO_SPACE_UNVERIFIED', 'EGO_SPACE_UNVERIFIED', undefined, 1]));
 
 for (let i = 0; i < 25; i++) {
   const r = await call('', i % 2 ? 'open' : 'status');
