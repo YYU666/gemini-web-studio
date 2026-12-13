@@ -112,20 +112,117 @@ function saveAnswer(cfg, args, prepared, actualModel, requestedModel, responseTe
   });
 }
 
-// Compare UI text with the newly copied Markdown. Formatting, citation controls and
-// whitespace may differ. Require ordered anchors throughout, including both ends.
-function verifyMarkdown(markdown, fragments) {
-  check(Array.isArray(fragments) && fragments.length, 'MARKDOWN_UNAVAILABLE');
-  const canon = (s) => s.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-  const text = canon(markdown);
-  const tokens = fragments.map(canon).filter(Boolean);
-  let offset = 0;
-  for (const token of tokens) {
-    const next = text.indexOf(token, offset);
-    check(next >= 0, 'MARKDOWN_MISMATCH');
-    offset = next + token.length;
+// Render only known display syntax. Never normalize the source used for the
+// receipt, archive or digest. Unknown UI text must fail, even between two anchors.
+function prose(text) {
+  return text.normalize('NFC').replace(/[\s\u200b\ufeff]/gu, '');
+}
+
+function inlineText(line) {
+  return line.replace(/`([^`]+)`|\[([^\]\n]+)\]\((?:https?:\/\/|#)[^\s)]+\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~/gu,
+    (_, code, link, bold, strong, strike) => code ?? link ?? bold ?? strong ?? strike);
+}
+
+function displayedLines(markdown) {
+  const lines = markdown.split('\n');
+  const blocks = [];
+  let text = '';
+  const flush = () => {
+    if (text) blocks.push({ text });
+    text = '';
+  };
+  let table = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})\s*([\w.+#-]*)\s*$/u);
+    if (fence) {
+      flush();
+      const close = new RegExp('^ {0,3}' + fence[1][0] + '{' + fence[1].length + ',}\\s*$');
+      const start = ++i;
+      while (i < lines.length && !close.test(lines[i])) i++;
+      check(i < lines.length, 'MARKDOWN_MISMATCH');
+      const code = lines.slice(start, i).join('\n');
+      check(code.trim(), 'MARKDOWN_MISMATCH');
+      blocks.push({ code, language: fence[2].toLowerCase() });
+      table = false;
+      continue;
+    }
+    if (!line.includes('|')) table = false;
+    const header = !table && line.includes('|') &&
+      /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/u.test(lines[i + 1] || '');
+    if (header) {
+      table = true;
+      i++; // alignment row
+    }
+    if (table) {
+      flush();
+      const cells = line.trim().replace(/^\||\|$/gu, '').split(/(?<!\\)\|/gu)
+        .map(cell => inlineText(cell.trim().replaceAll('\\|', '|')));
+      blocks.push({ cells });
+    } else {
+      text += inlineText(line.replace(/^ {0,3}(?:#{1,6}|[-+*]|>)\s+/u, '')) + '\n';
+    }
   }
-  check(offset > 0, 'MARKDOWN_MISMATCH');
+  flush();
+  return blocks;
+}
+
+function verifyMarkdown(markdown, fragments) {
+  check(Array.isArray(fragments) && fragments.length && fragments.every(s => typeof s === 'string'),
+    'MARKDOWN_UNAVAILABLE');
+  const ui = fragments.join('\n').replace(/\r\n/g, '\n');
+  check(ui.trim(), 'MARKDOWN_MISMATCH');
+  if (ui === markdown) return;
+
+  // Require complete, ordered coverage including both ends. Only consume
+  // code controls next to a matching block. No sliding to the next match.
+  const rows = [];
+  const fragmentEnds = new Set();
+  for (const fragment of fragments) {
+    for (const line of fragment.replace(/\r\n/g, '\n').split('\n')) rows.push(line);
+    fragmentEnds.add(rows.length);
+  }
+  let cursor = 0;
+  function consumeText(expected) {
+    let matched = 0;
+    while (matched < expected.length && cursor < rows.length) {
+      const piece = prose(rows[cursor++]);
+      check(expected.startsWith(piece, matched), 'MARKDOWN_MISMATCH');
+      matched += piece.length;
+    }
+    check(matched === expected.length, 'MARKDOWN_MISMATCH');
+  }
+  for (const block of displayedLines(markdown)) {
+    if (block.text) {
+      consumeText(prose(block.text));
+      continue;
+    }
+    while (cursor < rows.length && !rows[cursor].trim()) cursor++;
+    if (block.cells) {
+      // A row may be a single text node or a sequence of cell nodes.
+      // Keep cell boundaries, e.g. 12 | 3 cannot stand in for 1 | 23.
+      const row = rows[cursor]?.trim().replace(/\s+/gu, ' ');
+      if (row === block.cells.join(' ').replace(/\s+/gu, ' ')) cursor++;
+      else for (const cell of block.cells) consumeText(prose(cell));
+      continue;
+    }
+    const aliases = { js: 'javascript', ts: 'typescript', py: 'python', sh: 'bash' };
+    const lines = block.code.split('\n');
+    const language = rows[cursor]?.trim().toLowerCase();
+    if (rows[cursor] !== lines[0] && block.language &&
+        (block.language === language || aliases[block.language] === language)) cursor++;
+    if (rows[cursor] !== lines[0] && /^(?:Copy(?: code)?|复制(?:代码)?|複製(?:程式碼|代碼)?)$/iu.test(rows[cursor]?.trim())) cursor++;
+    for (const line of lines) {
+      // Highlighting can split one line into multiple Text nodes. Only
+      // join synthetic boundaries. Never discard literal whitespace.
+      let actual = rows[cursor++];
+      while (actual?.length < line.length && fragmentEnds.has(cursor) && cursor < rows.length) {
+        actual += rows[cursor++];
+      }
+      check(actual === line, 'MARKDOWN_MISMATCH');
+    }
+  }
+  check(rows.slice(cursor).every(row => !row.trim()), 'MARKDOWN_MISMATCH');
 }
 
 async function runDesktop(operation, args, cfg, {
@@ -208,6 +305,7 @@ async function runDesktop(operation, args, cfg, {
       check(!(ask || args.newChat) || ready.fresh, 'NEW_CHAT_UNCONFIRMED');
       check(ready.currentModel && (!model || ready.modelVerified), 'MODEL_NOT_FOUND');
       check(!skill || ready.skill === skill, 'SKILL_NOT_FOUND');
+      check(!skill || ready.skillVerified === true, 'SKILL_UNCONFIRMED');
       Object.assign(base, { currentModel: ready.currentModel, newChat: ready.fresh });
     }
     if (!ask && !read) return { ...base, ok: true };
@@ -221,6 +319,7 @@ async function runDesktop(operation, args, cfg, {
       check(composed.verified && composed.files === files.length, 'INPUT_INCOMPLETE');
       check(composed.model === base.currentModel, 'MODEL_MISMATCH');
       check(composed.skill === skill, 'SKILL_MISMATCH');
+      check(!skill || composed.skillVerified === true, 'SKILL_UNCONFIRMED');
       base.skill = skill || null;
       check(remaining() >= 5000, 'INSUFFICIENT_SUBMIT_TIME');
       // The legacy flag is conservative. Only a matched query confirms submission.

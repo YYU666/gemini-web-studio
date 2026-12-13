@@ -36,6 +36,35 @@ public static class Native {
     [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint type);
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr SendBounded(IntPtr h, uint msg, IntPtr ch, IntPtr flags, uint mode, uint ms, out IntPtr result);
+    // Only send literal characters to the original focused HWND. No global
+    // keystrokes, Enter key, clipboard or whole-editor Value replacement.
+    public static bool InsertText(IntPtr window, uint pid, string text, Func<bool> editorFocused) {
+        GuiInfo info = new GuiInfo();
+        info.size = Marshal.SizeOf(info);
+        IntPtr target = IntPtr.Zero;
+        foreach (char ch in text) {
+            uint owner;
+            IntPtr result;
+            if (!editorFocused() || GetForegroundWindow() != window || !GetGUIThreadInfo(0, ref info)
+                || info.active != window || info.focus == IntPtr.Zero
+                || GetAncestor(info.focus, 2) != window
+                || GetWindowThreadProcessId(info.focus, out owner) == 0 || owner != pid
+                || (target != IntPtr.Zero && target != info.focus)) return false;
+            target = info.focus;
+            if (SendBounded(target, 0x102, (IntPtr)(int)ch, (IntPtr)1, 2, 250, out result) == IntPtr.Zero)
+                return false;
+        }
+        return true;
+    }
     // Never inspect pre-existing clipboard data. Verify the writer while holding the lock.
     public static string ReadCopy(uint before, uint expectedPid) {
         if (before == GetClipboardSequenceNumber() || !OpenClipboard(IntPtr.Zero)) return null;
@@ -236,12 +265,17 @@ function New-Button {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Hyperlink -and $_.Current.ClassName -match '\bgem-nav-list-item\b'
     }) 'NEW_CHAT_NOT_FOUND'
 }
-function Fresh-Chat {
+function Fresh-Chat([switch]$Identity) {
     $link = New-Button
     if ($link.Current.ClassName -notmatch '\bis-active\b') { return $false }
     if (Find-Type $app Group | Where-Object { $_.Current.ClassName -match '(^| )(query-content|response-container)( |$)' }) { return $false }
     $greetings = @(Find-Type (Parent $composer) Group | Where-Object { $_.Current.ClassName -match '\bgem-segmented-button-row\b' })
-    return ($greetings.Count -eq 1 -and !(Find-Label $app $copyLabels))
+    if ($greetings.Count -ne 1 -or (Find-Label $app $copyLabels)) { return $false }
+    if ($Identity) {
+        Assert-Usable $greetings[0]
+        return (Control-Key $link) + '/' + (Control-Key $greetings[0])
+    }
+    return $true
 }
 function Select-Model($requested) {
     if (!$requested) { return }
@@ -271,37 +305,108 @@ function Select-Model($requested) {
         if ($current -notmatch (' ' + $pattern + '$')) { throw 'MODEL_LEVEL_MISMATCH' }
     }
 }
-function Verify-Skill($name) {
-    # Validate in the Skills group before allowing the editor to expand a full @mention.
-    $prefix = $name.Substring(0,$name.Length - 1)
+function Control-Key($node) {
+    $key = $node.GetRuntimeId() -join '.'
+    if (!$key) { throw 'SKILL_CONTEXT_CHANGED' }
+    return $key
+}
+function Skill-Context {
+    Verify-Window
+    $live = Require-One (Find-Class $window 'chat-app') 'SKILL_CONTEXT_CHANGED'
+    if ((Control-Key $live) -cne (Control-Key $app)) { throw 'SKILL_CONTEXT_CHANGED' }
+    Find-Composer
+    Assert-Usable $edit
+    Assert-Usable $composer
+    $chat = Fresh-Chat -Identity
+    if (!$chat) { throw 'TURN_CHANGED' }
+    if (Find-Label $composer $stopLabels) { throw 'CHAT_BUSY' }
+    return @((Control-Key $live),$chat,(Control-Key (Parent $composer)),
+        (Control-Key $composer),(Control-Key $edit)) -join '/'
+}
+function Assert-SkillContext {
+    if (!$skillContext -or (Skill-Context) -cne $skillContext) { throw 'SKILL_CONTEXT_CHANGED' }
+    if ((Current-Model) -cne $model) { throw 'MODEL_MISMATCH' }
+}
+function Skill-Groups {
+    Find-Label $composer @('技能','Skills') | Where-Object {
+        $_.Current.ClassName -match '\bat-mentions-v2-group\b' -and !$_.Current.IsOffscreen
+    }
+}
+function Selected-Chip {
+    if ((Find-Type $composer Menu) -or (Skill-Groups)) { return }
+    $labels = @(Find-Label $edit $skill)
+    if ($labels.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+    if (!$labels.Count) { return }
+    $label = $labels[0]
+    if (!$skill.Equals($label.Current.Name) -or $label.Current.IsOffscreen -or !$label.Current.IsEnabled) { return }
+    # A menu option or a matching text run is not a selected Quill mention.
+    $node = $label
+    $mention = $false
+    for ($i = 0; $node -and $i -lt 8; $i++) {
+        if ((Control-Key $node) -ceq (Control-Key $edit)) {
+            if ($mention) { return Control-Key $label }
+            return
+        }
+        if ($node.Current.IsOffscreen -or !$node.Current.IsEnabled -or
+            $node.Current.ControlType -in [System.Windows.Automation.ControlType]::MenuItem,
+                [System.Windows.Automation.ControlType]::Menu,[System.Windows.Automation.ControlType]::ListItem -or
+            $node.Current.ClassName -match '\bat-mentions-v2-|\b(menu|option)\b') { return }
+        if ($node.Current.ClassName -match '\b(mention|chip)\b') { $mention = $true }
+        $node = Parent $node
+    }
+}
+function Assert-Mounted($content) {
+    Assert-SkillContext
+    if (!$chipKey -or (Selected-Chip) -cne $chipKey -or !$value.Current.Value.Equals($content)) {
+        throw 'SKILL_MISMATCH'
+    }
+}
+function Select-Skill {
+    $script:chipKey = $script:mountedValue = $null
+    $prefix = $skill.Substring(0,$skill.Length - 1)
+    Assert-SkillContext
     $edit.SetFocus()
+    Assert-SkillContext
     Check-Empty
+    if (Find-Label $edit $skill) { throw 'SKILL_AMBIGUOUS' }
     $value.SetValue('#' + $prefix)
     Start-Sleep -Milliseconds 350
+    Assert-SkillContext
     if (!$value.Current.Value.Equals('#' + $prefix)) { throw 'INPUT_CHANGED' }
-    $value.SetValue('@' + $prefix)
-    try {
-        for ($i = 0; $i -lt 15; $i++) {
-            Start-Sleep -Milliseconds 200
-            $groups = @(Find-Label $composer @('技能','Skills') | Where-Object {
-                $_.Current.ClassName -match '\bat-mentions-v2-group\b'
-            })
-            if ($groups.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
-            if (!$groups.Count) { continue }
-            $options = @(Find-Type $groups[0] MenuItem | Where-Object {
-                $_.Current.ClassName -match '\bat-mentions-v2-item\b' -and
-                $_.Current.Name -cmatch ('^' + [regex]::Escape($name) + '(?:, |，|$)')
-            })
-            if ($options.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
-            if ($options.Count) { Assert-Usable $options[0]; return }
+    $filter = '@' + $prefix
+    $value.SetValue($filter)
+    $selected = $false
+    for ($i = 0; $i -lt 24; $i++) {
+        Start-Sleep -Milliseconds 200
+        Assert-SkillContext
+        if ($selected) {
+            $key = Selected-Chip
+            if (!$key) { continue }
+            $actual = $value.Current.Value
+            $token = [string][char]65279 + $skill + [char]65279
+            if (!$actual.TrimEnd([char]32,[char]10,[char]13).Equals($token)) { throw 'SKILL_MISMATCH' }
+            $script:mountedValue = $actual
+            $script:chipKey = $key
+            Assert-Mounted $mountedValue
+            return
         }
-        throw 'SKILL_NOT_FOUND'
-    } finally {
-        if ($value.Current.Value.Equals('@' + $prefix)) {
-            $value.SetValue('')
-            Start-Sleep -Milliseconds 450
-        }
+        if (!$value.Current.Value.Equals($filter)) { throw 'INPUT_CHANGED' }
+        $groups = @(Skill-Groups)
+        if ($groups.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+        if (!$groups.Count) { continue }
+        $options = @(Find-Type $groups[0] MenuItem | Where-Object {
+            $_.Current.ClassName -match '\bat-mentions-v2-item\b' -and
+            $_.Current.Name -cmatch ('^' + [regex]::Escape($skill) + '(?:, |，|$)')
+        })
+        if ($options.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
+        if (!$options.Count) { continue }
+        Assert-SkillContext
+        if (!$value.Current.Value.Equals($filter)) { throw 'INPUT_CHANGED' }
+        Invoke-Control $options[0]
+        $selected = $true
     }
+    if (!$selected) { throw 'SKILL_NOT_FOUND' }
+    throw 'SKILL_UNCONFIRMED'
 }
 function Prepare-Chat($request) {
     Verify-Window
@@ -310,19 +415,24 @@ function Prepare-Chat($request) {
         Invoke-Control (New-Button)
         Start-Sleep -Milliseconds 750
         for ($i = 0; $i -lt 20; $i++) {
-            Find-Composer
-            if (Fresh-Chat) { break }
+            try {
+                Find-Composer
+                if (Fresh-Chat) { break }
+            } catch {
+                # The old editor may disappear before the new one is published.
+                if ($_.Exception.Message -ne 'INPUT_NOT_FOUND') { throw }
+            }
             Start-Sleep -Milliseconds 250
         }
-        if (!(Fresh-Chat)) { throw 'NEW_CHAT_UNCONFIRMED' }
+        if ($i -ge 20 -or !(Fresh-Chat)) { throw 'NEW_CHAT_UNCONFIRMED' }
         Check-Empty
     }
+    $script:skill = [string]$request.skill
+    if ($skill) { $script:skillContext = Skill-Context }
     Select-Model $request.model
     $script:model = Current-Model
-    $script:skill = [string]$request.skill
-    if ($skill) { Verify-Skill $skill }
-    Check-Empty
-    return @{fresh=$request.newChat; currentModel=$model; modelVerified=$true; skill=$skill}
+    if ($skill) { Select-Skill } else { Check-Empty }
+    return @{fresh=$request.newChat; currentModel=$model; modelVerified=$true; skill=$skill; skillVerified=[bool]$skill}
 }
 function File-Tiles {
     Find-Type $composer Group | Where-Object { $_.Current.ClassName -match '\bgem-attachment-tile\b' }
@@ -345,7 +455,8 @@ function Check-Files {
 }
 function Attach-File($path) {
     Verify-Window
-    if (!(Fresh-Chat) -or !(Blank-Input) -or !(Check-Files)) { throw 'INPUT_CHANGED' }
+    if (!(Fresh-Chat) -or !(Check-Files)) { throw 'INPUT_CHANGED' }
+    if ($skill) { Assert-Mounted $mountedValue } elseif (!(Blank-Input)) { throw 'INPUT_CHANGED' }
     if ((Find-Class $window '#32770' $children) -or !(Test-Path -LiteralPath $path -PathType Leaf)) { throw 'ATTACHMENT_NOT_READY' }
     $tools = Require-One (Find-Label $composer @('上傳與工具','上传和工具','Uploads and tools','Upload and tools')) 'UPLOAD_CONTROL_NOT_FOUND'
     Expand-Control $tools
@@ -387,49 +498,48 @@ function Verify-Composition {
     if ((Current-Model) -cne $model) { throw 'MODEL_MISMATCH' }
     if (!(Check-Files)) { throw 'ATTACHMENT_NOT_READY' }
     if (!$expected -or !$value.Current.Value.Equals($expected) -or (Find-Type $composer Menu)) { throw 'INPUT_INCOMPLETE' }
-    if ($skill -and @(Find-Label $edit $skill | Where-Object { $_.Current.Name -ceq $skill }).Count -ne 1) { throw 'SKILL_MISMATCH' }
     if (Find-Label $composer $stopLabels) { throw 'CHAT_BUSY' }
+    if ($skill) { Assert-Mounted $expected }
+}
+function Insert-Prompt($text) {
+    # Collapse the selection at the document start so the existing chip stays intact.
+    if ($text -match '[\x00-\x08\x0b-\x1f]') { throw 'INPUT_INCOMPLETE' }
+    $range = $edit.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern).DocumentRange
+    $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
+    $range.MoveEndpointByRange([System.Windows.Automation.Text.TextPatternRangeEndpoint]::End,$range,$start)
+    $range.Select()
+    Assert-Mounted $mountedValue
+    $focused = [Func[bool]]{ $edit.Current.HasKeyboardFocus }
+    if (![Native]::InsertText($handle,$processId,$text,$focused)) { throw 'INPUT_CHANGED' }
 }
 function Compose-Message($text) {
     Verify-Window
-    if (!(Fresh-Chat) -or !(Blank-Input) -or !(Check-Files)) { throw 'INPUT_CHANGED' }
+    if (!(Fresh-Chat) -or !(Check-Files)) { throw 'INPUT_CHANGED' }
     $script:promptText = $text.Replace("`r`n", "`n")
-    $raw = $promptText
     $script:expected = $promptText
     if ($skill) {
-        $raw += "`n@" + $skill
-        # The selected Quill mention has two FEFF boundaries and its own UIA child.
-        $script:expected += "`n" + [char]65279 + $skill + [char]65279
+        Assert-Mounted $mountedValue
+        $edit.SetFocus()
+        Assert-Mounted $mountedValue
+        $script:expected = $promptText + ' ' + $mountedValue
+        Insert-Prompt ($promptText + ' ')
+    } else {
+        if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
+        $edit.SetFocus()
+        if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
+        $value.SetValue($promptText)
     }
-    $edit.SetFocus()
-    if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
-    $value.SetValue($raw)
-    $selected = $false
     for ($i = 0; $i -lt 24; $i++) {
         Start-Sleep -Milliseconds 250
-        $actual = $value.Current.Value
-        if ($actual.Equals($expected) -and !(Find-Type $composer Menu) -and
-            (!$skill -or (Find-Label $edit $skill)) -and (Find-Label $composer $sendLabels)) { break }
-        if (!$skill -or $selected -or !$actual.Equals($raw)) { continue }
-        $groups = @(Find-Label $composer @('技能','Skills') | Where-Object {
-            $_.Current.ClassName -match '\bat-mentions-v2-group\b'
-        })
-        if ($groups.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
-        if (!$groups.Count) { continue }
-        $options = @(Find-Type $groups[0] MenuItem | Where-Object {
-            $_.Current.ClassName -match '\bat-mentions-v2-item\b' -and
-            $_.Current.Name -cmatch ('^' + [regex]::Escape($skill) + '(?:, |，|$)')
-        })
-        if ($options.Count -gt 1) { throw 'SKILL_AMBIGUOUS' }
-        if ($options.Count -and $value.Current.Value.Equals($raw)) {
-            Verify-Window
-            Invoke-Control $options[0]
-            $selected = $true
+        if ($skill) {
+            Assert-SkillContext
+            if ((Selected-Chip) -cne $chipKey) { throw 'SKILL_MISMATCH' }
         }
+        if ($value.Current.Value.Equals($expected) -and !(Find-Type $composer Menu) -and
+            (Find-Label $composer $sendLabels)) { break }
     }
-    if ($skill -and !$value.Current.Value.Equals($expected)) { throw 'SKILL_MISMATCH' }
     Verify-Composition
-    return @{verified=$true; files=$files.Count; model=$model; skill=$skill}
+    return @{verified=$true; files=$files.Count; model=$model; skill=$skill; skillVerified=[bool]$skill}
 }
 function Submit-Message {
     if ($invoked) { throw 'ALREADY_SUBMITTED' }
@@ -440,6 +550,7 @@ function Submit-Message {
     Assert-Usable $send
     $pattern = $send.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     if ($send.Current.Name -notin $sendLabels -or $send.Current.ClassName -match '\bstop-button\b') { throw 'SEND_NOT_FOUND' }
+    if ($skill) { Assert-Mounted $expected }
     $script:invoked = $true
     $pattern.Invoke()
     return @{invoked=$true}
@@ -460,7 +571,7 @@ function Observe-Turn {
 }
 function Copy-Response($request) {
     $state = Observe-Turn
-    if (!$state.finished -or $request.turn -cne $state.turn -or $request.signature -cne $state.signature) { throw 'TURN_CHANGED' }
+    if (!$state.finished -or $request.turnId -cne $state.turnId -or $request.turn -cne $state.turn -or $request.signature -cne $state.signature) { throw 'TURN_CHANGED' }
     # A response can end below the viewport. Only invoke the verified footer by identity.
     $pattern = $copyButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     if (!$copyButton.Current.IsEnabled -or $copyButton.Current.Name -notin ($copyLabels + @('複製','复制','Copy'))) { throw 'MARKDOWN_UNAVAILABLE' }
@@ -471,7 +582,7 @@ function Copy-Response($request) {
         $text = [Native]::ReadCopy($before,$processId)
         if ($text) {
             $after = Observe-Turn
-            if (!$after.finished -or $after.turn -cne $state.turn -or $after.signature -cne $state.signature) { throw 'TURN_CHANGED' }
+            if (!$after.finished -or $after.turnId -cne $state.turnId -or $after.turn -cne $state.turn -or $after.signature -cne $state.signature) { throw 'TURN_CHANGED' }
             $state.fragments = $fragments
             $state.markdown = $text
             $sha = [Security.Cryptography.SHA256]::Create()

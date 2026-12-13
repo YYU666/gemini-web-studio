@@ -117,7 +117,8 @@ $playing = $false
 $path = Join-Path $PSScriptRoot '..\mcp\windows-uia.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$null)
 $functions = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -in 'Submit-Message','Require-One','Assert-Usable','Verify-Composition' }, $false)
+    $n.Name -in 'Submit-Message','Require-One','Assert-Usable','Verify-Composition',
+        'Assert-Mounted','Selected-Chip','Skill-Groups','Control-Key' }, $false)
 foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
 $invoked = $false
 $sent = 0
@@ -128,6 +129,8 @@ $sendNode.Current.ControlType = [System.Windows.Automation.ControlType]::Button
 Add-Member -InputObject $sendNode -MemberType ScriptMethod -Name GetCurrentPattern -Value { return $this }
 Add-Member -InputObject $sendNode -MemberType ScriptMethod -Name Invoke -Value { $script:sent++ }
 function Verify-Window {}
+function Assert-SkillContext {}
+function Parent($node) { if ($node.Id -eq 24) { return $edit } }
 function Check-Files { return $true }
 function Fresh-Chat { return $true }
 function Current-Model { return 'Carbon 高' }
@@ -140,6 +143,7 @@ $skill = 'refmuse-智囊'
 $edit = New-TestNode 'edit' '' 23
 $expected = 'question' + [char]10 + [char]65279 + $skill + [char]65279
 $value = @{Current=@{Value=$expected}}
+$chipKey = '1.24'
 $chip = New-TestNode 'mention' 'refmuse-智囊-other' 24
 try { Submit-Message; throw 'wrong skill sent' } catch { if ($_.Exception.Message -ne 'SKILL_MISMATCH') { throw } }
 $chip.Current.Name = $skill

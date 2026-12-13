@@ -35,9 +35,9 @@ function fixture(t, responses = {}) {
       if (responses[action]) return responses[action](data);
       switch (action) {
         case 'connect': return ready;
-        case 'prepare': return { currentModel: 'Carbon 高', modelVerified: true, fresh: true, skill: data.skill };
+        case 'prepare': return { currentModel: 'Carbon 高', modelVerified: true, fresh: true, skillVerified: !!data.skill, skill: data.skill };
         case 'attach': files++; return { ready: true, file: basename(data.file) };
-        case 'compose': return { verified: true, model: 'Carbon 高', files, skill: calls.find((x) => x.action === 'prepare').skill };
+        case 'compose': return { verified: true, model: 'Carbon 高', files, skillVerified: true, skill: calls.find((x) => x.action === 'prepare').skill };
         case 'submit': return { invoked: true };
         case 'observe': return snapshot;
         case 'copy': return { ...snapshot, fragments: markdown.split('\n'), markdown: markdown.replaceAll('\n', '\r\n') };
@@ -423,7 +423,7 @@ test('desktop never enters submit with an exhausted preparation budget', async (
   t.mock.method(Date, 'now', () => now);
   const { run, calls } = fixture(t, { compose: () => {
     now += 12000;
-    return { verified: true, files: 0, model: ready.currentModel, skill: example.skill };
+    return { verified: true, files: 0, model: ready.currentModel, skillVerified: true, skill: example.skill };
   } });
   const result = await run({ ...example, timeoutSeconds: 15, waitForCompletion: false });
   assert.equal(result.status, 'INSUFFICIENT_SUBMIT_TIME');
@@ -438,4 +438,115 @@ test('refuse a changed native digest before writing the recovered note', async (
   const result = await run({}, 'read_active');
   assert.equal(result.status, 'MARKDOWN_MISMATCH');
   assert.equal(result.savedNotePath, undefined);
+});
+
+test('skill requires UIA selection evidence at prepare and compose, not the echoed request', async (t) => {
+  for (const action of ['prepare', 'compose']) {
+    const { run, calls } = fixture(t, { [action]: () => ({
+      fresh: true, currentModel: ready.currentModel, modelVerified: true,
+      verified: true, files: 0, model: ready.currentModel, skill: example.skill,
+    }) });
+    const result = await run({ ...example, newChat: true });
+    assert.equal(result.status, 'SKILL_UNCONFIRMED');
+    assert.equal(result.submitted, false);
+    assert.equal(calls.at(-1).action, action);
+  }
+});
+
+test('Windows UIA selects a visible skill on the new editor before writing and rechecks before sending',
+  { skip: process.platform !== 'win32' }, () => {
+    const child = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', 'tests/windows-skill.ps1'],
+      { encoding: 'utf8', windowsHide: true });
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+  });
+
+// Synthetic Carbon 高 response. Build UIA independently of the bridge's Markdown parser.
+function carbonReport() {
+  const source = [], ui = [];
+  const line = (raw, ...visible) => { source.push(raw); ui.push(...visible); };
+  line('# 河岸监测周报', '河岸监测周报');
+  const stations = ['北桥', '东堤', '石滩', '芦苇湾', '入海口'];
+  for (let i = 1; i <= 36; i++) {
+    const name = stations[i % stations.length];
+    const location = `第 ${i} 组 · ${name}`;
+    line('\n## ' + location, location);
+    const assessment = `下游第 ${i * 7} 号断面与上月相比，流量变化 ${i + 2}%。现场记录显示岸边水草覆盖率为 ${i + 33}%，需复查采样时刻与风向。`;
+    line(assessment, assessment.slice(0, 14), assessment.slice(14));
+    line('| 站点 | 样本数 | 复核 |', '站点', '样本数', '复核');
+    line('| :--- | ---: | :---: |');
+    line(`| **${name}** | ${i * 31} | 已完成 |`, name, String(i * 31), '已完成');
+    line('请参阅[本组台账](https://example.invalid/' + i + ')并核实记录。', '请参阅本组台账并核实记录。');
+    if (i % 6 === 0) {
+      line('```js', 'JavaScript', '复制代码');
+      const code = `const ok${i} = (n) => n >= ${i} && n < ${i * 4};`;
+      line(code, code);
+      line('```');
+    }
+  }
+  const end = '复核结束，下一轮以雨季前的数据为准。';
+  const room = 7644 - source.join('\n').length - end.length - 2;
+  const note = '备注：请逐一核对校准日期、断面编号和样本容量。'.repeat(100).slice(0, room);
+  line(note, note);
+  line(end, end);
+  const raw = source.join('\n');
+  assert.equal(raw.length, 7644);
+  assert.ok(Buffer.byteLength(raw) >= 7 * 1024);
+  return { raw, ui };
+}
+
+test('7644-character Carbon 高 table, code controls and split UIA text preserve Markdown and hash', async t => {
+  const { raw, ui } = carbonReport();
+  for (const op of ['ask', 'read_active']) {
+    const { run } = fixture(t, { copy: () => ({
+      ...snapshot, sourceSha256: digest(raw), fragments: ui, markdown: raw.replaceAll('\n', '\r\n'),
+    }) });
+    const result = await run(op === 'ask' ? { ...example, newChat: true, maxReturnChars: 10000 } : { turnId }, op);
+    assert.equal(result.status, 'COMPLETED');
+    assert.equal(result.responseText, raw);
+    assert.equal(result.markdownSha256, digest(raw));
+    assert.ok(readFileSync(result.savedNotePath, 'utf8').endsWith(raw + '\n'));
+  }
+});
+
+test('reject matching ends, common templates, reordered body, gaps, truncation and altered code', async t => {
+  const { raw, ui } = carbonReport();
+  const sections = raw.split('\n## ');
+  for (const [bad, fragments] of [
+    [raw, [ui[0], ui.at(-1)]],
+    [raw, ui.filter(x => !x.includes('断面') && !x.includes('采样'))],
+    [raw.replace('第 126 号', '第 127 号'), ui],
+    [raw.replace(sections[16], sections[17]), ui],
+    [[...sections.slice(0, 9), sections[10], sections[9], ...sections.slice(11)].join('\n## '), ui],
+    [raw.replace(sections[22], ''), ui],
+    [raw.slice(0, -6), ui],
+    [raw.replace('>= 18', '<= 18'), ui],
+    [raw.replace('ok12', 'OK12'), ui],
+    [raw.replace('>= 18', '<= 18'), raw.split('\n')],
+    [raw.replace('ok12', 'OK12'), raw.split('\n')],
+    [raw + 'extra', raw.split('\n')],
+    [raw.replace('>= 18', '>= 18 + 5'), raw.split('\n')],
+  ]) {
+    const { run } = fixture(t, { copy: () => ({ ...snapshot, sourceSha256: digest(bad), fragments, markdown: bad }) });
+    const result = await run({ turnId }, 'read_active');
+    assert.equal(result.status, 'MARKDOWN_MISMATCH');
+    assert.equal(result.savedNotePath, undefined);
+    assert.equal(result.responseText, undefined);
+  }
+});
+
+test('keep table cell boundaries and literal code even with highlighted token fragments', async t => {
+  const raw = '## Survey\n| A | B |\n| --- | --- |\n| 1 | 23 |\n~~~python\nif x != 3:\n    print("A B")\n~~~\nEnd';
+  const ui = ['Survey', 'A', 'B', '1', '23', 'Python', 'Copy code', 'if ', 'x', ' != 3:', '    print("A B")', 'End'];
+  for (const [text, status] of [
+    [raw, 'COMPLETED'],
+    [raw.replace('1 | 23', '12 | 3'), 'MARKDOWN_MISMATCH'],
+    [raw.replace('!=', '=='), 'MARKDOWN_MISMATCH'],
+    [raw.replace('A B', 'AB'), 'MARKDOWN_MISMATCH'],
+    [raw.replace('    print', '  print'), 'MARKDOWN_MISMATCH'],
+    [raw.replace('~~~\nEnd', 'End'), 'MARKDOWN_MISMATCH'],
+  ]) {
+    const { run } = fixture(t, { copy: () => ({ ...snapshot, sourceSha256: digest(text), fragments: ui, markdown: text }) });
+    const result = await run({ turnId }, 'read_active');
+    assert.equal(result.status, status);
+  }
 });
