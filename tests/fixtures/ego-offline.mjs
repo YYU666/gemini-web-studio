@@ -76,6 +76,18 @@ function makeSpace(name) {
       goto(target) { tab.url = new URL(target).href; },
       snapshot: () => '',
       events() {
+        if (!injected && ((scenario === 'history-chat' && label === 'p1') ||
+            (scenario === 'history-proof' && label === 'p2') ||
+            (scenario === 'history-project' && tab.url?.endsWith('/project/new')))) {
+          injected = true;
+          const frameId = rootId(tab);
+          log.push('history');
+          tab.events.push(
+            { method: 'Page.frameNavigated', params: { frame: { id: frameId, url: tab.url, loaderId: 'loader' } } },
+            { method: 'Page.frameScheduledNavigation', params: { frameId, url: 'https://accounts.google.com/challenge' } },
+            { method: 'Page.navigatedWithinDocument', params: { frameId, url: tab.url, navigationType: 'historyApi' } },
+          );
+        }
         if (label === 'p1' && log.at(-1) === 'submit') {
           locations++;
           log.push('located');
@@ -230,6 +242,20 @@ for (const key of ['ask-ogs', 'ask-one-root', 'ask-chat-switch', 'ask-chat-pendi
 }
 const generate = (opId, target = 'ego') => runFlow('generate_image', { target, prompt, opId, outputDir: home }, backend);
 if (process.platform === 'win32') {
+  const historyCases = [];
+  for (const key of ['history-chat', 'history-proof', 'history-project']) {
+    scenario = key;
+    spaces.delete('GWS-flow');
+    log.length = 0;
+    sent = false;
+    const result = key === 'history-chat' ? await ask() : await generate(key);
+    historyCases.push([key, log.includes('history'), result.status, result.submitted,
+      result.submission, log.filter(x => x === 'send' || x === 'click').length, existsSync(lock)]);
+  }
+  console.log(JSON.stringify({ historyCases }));
+  for (const [key, ...actual] of historyCases)
+    assert.deepEqual(actual, [true, 'PAGE_CHANGED', false, 'not_sent', 0, false], key);
+  spaces.delete('GWS-flow');
   for (const [key, status] of [['login', 'AUTH_REQUIRED'], ['badplan', 'ULTRA_UNCONFIRMED'], ['changed', 'COST_CHANGED']]) {
     spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;

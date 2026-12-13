@@ -47,6 +47,15 @@ test('ego refuses a new root or loader, path changes and incomplete navigation b
   watch().begin([start, commit]);
   reject(() => watch().begin([commit, start]));
   reject(() => watch().begin([start]));
+  const scheduled = event('frameScheduledNavigation', { frameId: root.id, url: 'https://accounts.google.com/challenge' });
+  const history = event('navigatedWithinDocument', { frameId: root.id, url: href, navigationType: 'historyApi' });
+  const clear = event('frameClearedScheduledNavigation', { frameId: root.id });
+  reject(() => watch().begin([commit, scheduled, history]));
+  reject(() => watch().begin([scheduled, event('frameClearedScheduledNavigation', { frameId: widget.id }), history]));
+  reject(() => watch().begin([start, clear, history]));
+  reject(() => watch().begin([scheduled, clear, scheduled, history]));
+  watch().begin([commit, scheduled, history, clear]);
+  watch().begin([scheduled, commit, history]);
 });
 
 test('ego idle retains the root pending barrier and checks newly attached child origins', () => {

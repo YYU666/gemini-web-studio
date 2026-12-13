@@ -106,12 +106,19 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
     check(Array.isArray(events), status);
     const committedAt = events.findLastIndex(e => {
       const params = e?.params ?? e;
-      return (e?.method === 'Page.frameNavigated' && params.frame?.id === root &&
-        params.frame.loaderId === loader) || (e?.method === 'Page.navigatedWithinDocument' &&
-        params.frameId === root && params.url === href);
+      return e?.method === 'Page.frameNavigated' && params.frame?.id === root &&
+        !params.frame.parentId && params.frame.loaderId === loader;
     });
-    // An old URL may still be visible while a new top-level load is pending.
-    drain(events.slice(committedAt + 1), true);
+    // historyApi does not cancel a redirect. An explicit clear applies only
+    // to the scheduled navigation of this frame, never to a started load.
+    let scheduled = false;
+    for (const e of events.slice(committedAt + 1)) {
+      const params = e?.params ?? e;
+      if (params?.frameId === root && e.method === 'Page.frameScheduledNavigation') scheduled = true;
+      else if (params?.frameId === root && e.method === 'Page.frameClearedScheduledNavigation') scheduled = false;
+      else drain([e], true);
+    }
+    check(!scheduled, status);
   }
   return { observe, drain, begin };
 }
