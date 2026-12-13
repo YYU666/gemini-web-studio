@@ -4,14 +4,18 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FLOW, FLOW_HOME, check, disconnectFlow, flowPage, localText, plainDirectory, pageOperation, openPlanProof } from './flow-browser.mjs';
 import { DEFAULT_DIR, downloadOriginal, outputDirectory } from './flow-download.mjs';
+import { referenceInputs, stageReferences, uploadPaths } from './flow-references.mjs';
 import { flowUI } from './flow-ui.mjs';
 
 const ratios = ['1:1', '9:16', '16:9'];
 const identifier = { type: 'string', minLength: 1, maxLength: 128,
   description: '同一连接内一次生成的稳定标识。opId 和 requestId 是别名，重放时保留原值。' };
-const target = { type: 'string', enum: ['chrome', 'ego'], description: '默认 Chrome。ego 仅用已运行的独立任务空间，强制零点。' };
+const target = { type: 'string', enum: ['chrome', 'ego'], default: 'ego', description: '默认 ego，不回退。ego 仅用已运行的独立任务空间，强制零点。' };
 const inputs = {
   target,
+  referenceImages: { type: 'array', minItems: 1, maxItems: 3, uniqueItems: true,
+    items: { type: 'string', minLength: 1, maxLength: 1024 },
+    description: '仅限授权上传的本地 PNG/JPEG 绝对路径。使用参考图必须为零点。' },
   opId: identifier,
   requestId: identifier,
   prompt: { type: 'string', minLength: 1, maxLength: 4000 },
@@ -80,12 +84,15 @@ function generationArgs(args) {
     typeof outputDir === 'string' && outputDir.trim() && Number.isSafeInteger(maxPlanCredits) && maxPlanCredits >= 0 &&
     Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 300, 'INVALID_ARGUMENT');
   check(args.target === undefined || ['chrome', 'ego'].includes(args.target), 'INVALID_ARGUMENT');
-  check(args.target !== 'ego' || maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
-  return { opId, params: { target: args.target ?? 'chrome', mode, prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } };
+  const target = args.target ?? 'ego';
+  const withImages = Object.hasOwn(args, 'referenceImages');
+  check((target === 'chrome' && !withImages) || maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
+  const images = withImages ? referenceInputs(args.referenceImages) : undefined;
+  return { opId, images, params: { target, mode, prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } };
 }
 
 function refused(status, target) {
-  return { url: FLOW, backend: target === 'ego' ? 'ego-flow' : 'flow-chrome', ok: false, status, stage: 'validate',
+  return { url: FLOW, backend: target === 'chrome' ? 'flow-chrome' : 'ego-flow', ok: false, status, stage: 'validate',
     submission: 'not_sent', submitted: false, retryAutomatically: false };
 }
 
@@ -93,9 +100,9 @@ function refused(status, target) {
 // waiting behind another tool already owns its key. Store no raw prompts.
 export function prepareGeneration(args, backend = defaultBackend) {
   try {
-    const { opId, params } = generationArgs(args);
-    const key = opId ? 'id:' + opId : 'legacy:' + fingerprint([params.prompt, params.aspectRatio]);
-    const signature = fingerprint(params);
+    const { opId, params, images } = generationArgs(args);
+    const key = opId ? 'id:' + opId : 'legacy:' + fingerprint([params.prompt, params.aspectRatio, images]);
+    const signature = fingerprint([params, images]);
     if (!operations.has(backend)) operations.set(backend, new Map());
     const records = operations.get(backend);
     const prior = records.get(key);
@@ -110,14 +117,20 @@ export function prepareGeneration(args, backend = defaultBackend) {
     records.set(key, record);
     let execution;
     const execute = async () => {
+      let staged;
       try {
-        const result = await dispatch('generate_image', params, backend);
+        if (images) {
+          try { staged = stageReferences(images); }
+          catch { return refused('INVALID_REFERENCE_IMAGE', params.target); }
+        }
+        const result = await dispatch('generate_image', staged ? { ...params, references: staged.references } : params, backend);
         if (result.ok || result.submitted) record.receipt = structuredClone(result);
         return result;
       } catch {
         record.receipt = { ...refused('FLOW_ERROR', params.target), stage: 'execution', submitted: true, submission: 'unknown' };
         return structuredClone(record.receipt);
       } finally {
+        staged?.dispose();
         record.pending = false;
       }
     };
@@ -139,7 +152,7 @@ export async function runFlow(action, args = {}, backend = defaultBackend) {
 }
 
 async function dispatch(action, { target, ...args }, backend) {
-  if (target !== 'ego') return runOnce(action, args, backend);
+  if (target === 'chrome') return runOnce(action, args, backend);
   const { runEgo } = await import('./ego.mjs');
   return runEgo('flow', action, args, undefined, backend.ego);
 }
@@ -155,8 +168,8 @@ export async function runOnce(action, args, {
   try {
     check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
     check(generate || Object.keys(args).length === 0, 'INVALID_ARGUMENT');
-    const { prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } = args;
-    if (ego && generate) check(maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
+    const { prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits, references } = args;
+    if ((ego || references) && generate) check(maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
     const account = readBinding();
     if (generate) {
       check(account, 'ACCOUNT_UNCONFIRMED');
@@ -211,11 +224,12 @@ export async function runOnce(action, args, {
       delete state.oneCheckedAt;
       let result = await ui('verify', ['ACCOUNT_LOADING'], 20000);
       if (result.status === 'ONE_REQUIRED') {
+        check(!state.inlinePlan, 'ULTRA_UNCONFIRMED');
         proof ??= await (session.openProof || openPlanProof)(session, account, remaining);
         state.oneCheckedAt = await proof.verify();
         result = await perform('verify');
         check(result.oneVerified, 'ULTRA_UNCONFIRMED');
-      } else check(result.status === 'OK' && !proof, proof ? 'ULTRA_UNCONFIRMED' : result.status);
+      } else check(result.status === 'OK' && (!proof || state.inlinePlan), proof ? 'ULTRA_UNCONFIRMED' : result.status);
       state.planBalance = result.planBalance;
       await delay(500);
     }
@@ -236,6 +250,27 @@ export async function runOnce(action, args, {
     state.cost = quote.credits;
     state.expectedQuote = quote.quote;
     await delay(500);
+    if (references) {
+      stage = 'references';
+      check(operation?.upload && quote.credits === 0 && quote.quote, 'REFERENCE_UNVERIFIED');
+      state.references = references.map(({ name, hash, bytes }) => ({ name, hash, bytes }));
+      await verifyAccount();
+      const files = uploadPaths(references);
+      if (ego && !proof) {
+        // Retain the independent One proof without changing the inline
+        // entitlement route selected by verifyAccount.
+        state.inlinePlan = true;
+        proof = await session.openProof(session, account);
+      }
+      if (proof) state.oneCheckedAt = await proof.verify();
+      await perform('referenceInput');
+      if (ego) await Promise.all([operation.finalCheck(state.project), proof.finalCheck()]);
+      await operation.upload(files, remaining, () => {
+        check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
+        check(!proof || (proof.valid() && Date.now() - state.oneCheckedAt <= 2500), 'ULTRA_UNCONFIRMED');
+      });
+      await perform('references', ['REFERENCE_PENDING'], 30000);
+    }
     await verifyAccount();
     state.prompt = prompt;
     await steps('insert', 'settings', 'check');
@@ -246,35 +281,44 @@ export async function runOnce(action, args, {
     const { x, y } = await perform('submit');
     check(Number.isFinite(x) && Number.isFinite(y), 'SUBMIT_DISABLED');
     check(!proof || (operation.valid() && proof.valid() && Date.now() - state.oneCheckedAt <= 2500), 'ULTRA_UNCONFIRMED');
-    release.correlate?.(session.targetId, state.project, prompt);
+    release.correlate?.(session.targetId, state.project,
+      references ? [prompt, ...references.map(r => r.hash)] : prompt);
     const timeout = remaining();
     // The composer can leave a draft after HTMLElement.click(). Perform one
     // normal mouse gesture on the verified button, with no fallback or retry.
     const pointer = { x, y, button: 'left', clickCount: 1 };
-    if (ego) {
+    if (ego || references) {
       // Re-read both retained objects after locating. A moved target is not
       // permission to click at either the old or the new position.
-      state.oneCheckedAt = await proof.verify();
+      if (proof) state.oneCheckedAt = await proof.verify();
       const fresh = await perform('submit');
       check(fresh.x === x && fresh.y === y && state.cost === 0, 'SUBMIT_CHANGED');
-      await session.submit(fresh.x, fresh.y, operation, proof, state.project, () => {
+      const validate = () => {
         remaining();
         check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
         const age = Date.now() - state.oneCheckedAt;
-        check(operation.valid() && proof.valid() && age >= 0 && age <= 2500, 'ULTRA_UNCONFIRMED');
+        check(operation.valid() && (!proof || (proof.valid() && age >= 0 && age <= 2500)), 'ULTRA_UNCONFIRMED');
         submission = 'unknown';
-      });
-    } else {
+      };
+      if (ego) await session.submit(fresh.x, fresh.y, operation, proof, state.project, validate);
+      else validate();
+    }
+    if (!ego) {
       submission = 'unknown';
       await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...pointer }, timeout);
       await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', buttons: 0, ...pointer }, timeout);
     }
-    await operation?.dispose();
-    operation = undefined;
+    // Retain the exact verified thumbnails if Flow leaves the draft visible.
+    // A different image in the editor must never be treated as a result.
+    delete state.references;
+    if (!references) {
+      await operation?.dispose();
+      operation = undefined;
+    }
     await proof?.close();
     proof = undefined;
-    if (ego) operation = await session.operation(flowUI);
-    else if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
+    if (!operation && ego) operation = await session.operation(flowUI);
+    else if (!operation && session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     const result = await perform('result', ['PENDING'], deadline - now());
     delete base.lastObservation;
     state.asset = result.asset;

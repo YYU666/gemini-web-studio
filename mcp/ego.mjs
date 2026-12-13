@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { buildPromptWithContext, chatOptions } from './chrome-cdp.mjs';
+import { flowLease, flowName } from './ego-space.mjs';
 import { check } from './flow-browser.mjs';
 
 const version = '0.6.5.30';
@@ -88,15 +89,17 @@ export function round(file, request, timeout) {
 }
 
 export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke = round } = {}) {
-  const name = 'GWS-' + site + '-' + randomUUID();
+  const flow = site === 'flow';
+  const name = flow ? flowName : 'GWS-' + site + '-' + randomUUID();
   const base = { target: 'ego', backend: 'ego-' + site, retryAutomatically: false, running: false, connected: false };
   const writing = action === 'ask' || action === 'generate_image';
-  let bundle;
+  let bundle, release, finish, reply;
   try {
     check(!['spaceId', 'space', 'taskSpace', 'page', 'profileId', 'debugPort', 'executablePath', 'cli']
       .some(k => Object.hasOwn(args, k)), 'INVALID_ARGUMENT');
     const file = await cli();
     base.running = true;
+    if (flow) release = await flowLease('host');
     const request = { site, name, action, args };
     if (site === 'gemini') {
       // Do not pass unrelated local configuration into the browser runtime.
@@ -121,10 +124,10 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
       }
     }
     const seconds = Math.min(600, Math.max(15, Number(args.timeoutSeconds) || 180));
-    const { result, spaceId } = await invoke(file, request, (seconds + 100) * 1000);
+    const { result, spaceId, idle } = await invoke(file, request, (seconds + 100) * 1000);
     base.connected = Number.isSafeInteger(spaceId);
     const { lockReceipt, ...payload } = result;
-    const reply = { ...base, ...payload };
+    reply = { ...base, ...payload };
     if (site === 'flow' && action === 'generate_image' && result.ok) {
       try {
         const { settleGeneration } = await import('./flow.mjs');
@@ -137,11 +140,8 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
       reply.message = 'ego 内无法核实已绑定的 mu 与当前 Ultra 套餐，请人工检查登录、验证及订阅。禁止自动重发。';
     }
     if (result.ok && !['PARTIAL', 'PENDING'].includes(result.status) && base.connected) {
-      try {
-        const end = await invoke(await cli(), { site, name, action: 'finish', spaceId }, 20000);
-        reply.finished = end.finished === true;
-        if (!reply.finished) reply.finishStatus = end.result?.status || 'EGO_FINISH_FAILED';
-      } catch { reply.finished = false; reply.finishStatus = 'EGO_FINISH_FAILED'; }
+      if (!flow || idle === true) finish = { site, name, action: 'finish', spaceId };
+      else Object.assign(reply, { finished: false, finishStatus: 'EGO_SPACE_UNVERIFIED' });
     }
     return reply;
   } catch (err) {
@@ -149,6 +149,16 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     return { ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', submitted: unknown,
       submission: unknown ? 'unknown' : 'not_sent' };
   } finally {
+    try {
+      if (finish) {
+        const end = await invoke(await cli(), finish, 20000);
+        reply.finished = end.finished === true;
+        if (!reply.finished) reply.finishStatus = end.result?.status || 'EGO_FINISH_FAILED';
+      }
+    } catch {
+      reply.finished = false;
+      reply.finishStatus = 'EGO_FINISH_FAILED';
+    } finally { release?.(); }
     if (bundle) try { unlinkSync(bundle); } catch (e) {
       if (e.code !== 'ENOENT') process.stderr.write('[gemini-web-studio] ego bundle cleanup failed\n');
     }

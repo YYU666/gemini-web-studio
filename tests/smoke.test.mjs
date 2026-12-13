@@ -64,6 +64,7 @@ test('only binds the default Gemini tab and keeps it after the conversation chan
 
 test('loadConfig falls back cleanly when storage.config.json is absent', () => {
   const cfg = loadConfig();
+  assert.equal(cfg.target, 'ego');
   assert.ok(cfg.localNotesDir.endsWith('notes'));
   assert.ok(cfg.mediaArchiveDir.endsWith('media'));
   assert.equal(cfg.chrome.debugPort, 9333);
@@ -258,7 +259,7 @@ test('MCP stdio handshake exposes 8 existing tools plus Flow and gemini_web_stat
       },
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gemini_web_status', arguments: {} } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gemini_web_status', arguments: { target: 'chrome' } } },
     ];
     for (const r of reqs) child.stdin.write(`${JSON.stringify(r)}\n`);
     setTimeout(() => child.stdin.end(), 800);

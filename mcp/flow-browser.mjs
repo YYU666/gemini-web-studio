@@ -147,14 +147,20 @@ export async function disconnectFlow(session) {
 // Keep element references in a CDP object handle, never in DOM attributes,
 // page globals, cookies or local storage. Navigation destroys the handle.
 export async function pageOperation(page, fn) {
-  const { result: { objectId } } = await page.send('Runtime.evaluate', { expression: '({})' });
-  check(objectId, 'CONTROL_UNAVAILABLE');
-  await page.send('Page.enable', {});
-  let invalid = false;
+  let invalid = false, objectId;
   const invalidate = () => { invalid = true; };
-  const frameChanged = ({ frame }) => { if (!frame.parentId) invalidate(); };
-  page.on('Page.frameNavigated', frameChanged);
-  page.on('Page.navigatedWithinDocument', invalidate);
+  const events = ['frameNavigated', 'navigatedWithinDocument', 'frameStartedNavigating', 'frameScheduledNavigation',
+    'frameRequestedNavigation', 'frameStartedLoading', 'frameDetached', 'documentOpened'];
+  for (const name of events) page.on('Page.' + name, invalidate);
+  const detach = () => { for (const name of events) page.off('Page.' + name, invalidate); };
+  try {
+    await page.send('Page.enable', {});
+    ({ result: { objectId } } = await page.send('Runtime.evaluate', { expression: '({})' }));
+    check(objectId && !invalid, 'CONTROL_UNAVAILABLE');
+  } catch (error) {
+    detach();
+    throw error;
+  }
   const invoke = async (args, timeout = 8000) => {
     check(!invalid, 'PAGE_CHANGED');
     const reply = await page.send('Runtime.callFunctionOn', {
@@ -165,13 +171,31 @@ export async function pageOperation(page, fn) {
     check(!reply.exceptionDetails, 'CONTROL_UNAVAILABLE');
     return reply.result.value;
   };
-  invoke.valid = () => !invalid;
+  invoke.valid = () => !invalid && (!page.ws || page.ws.readyState === WebSocket.OPEN);
+  // Return a handle to the pinned input itself. Never query a document-wide
+  // selector in CDP or interpolate filenames into page JavaScript.
+  invoke.upload = async (files, remaining, validate) => {
+    check(invoke.valid(), 'PAGE_CHANGED');
+    const reply = await page.send('Runtime.callFunctionOn', {
+      objectId, functionDeclaration: 'function(){return this.reference?.ready() ? this.reference.input : null}',
+      returnByValue: false,
+    }, remaining());
+    const input = reply.result?.objectId;
+    check(!reply.exceptionDetails && input && reply.result.subtype === 'node', 'REFERENCE_UNVERIFIED');
+    try {
+      check(invoke.valid(), 'PAGE_CHANGED');
+      validate();
+      await page.send('DOM.setFileInputFiles', { objectId: input, files }, remaining());
+      check(invoke.valid(), 'PAGE_CHANGED');
+    } finally {
+      await page.send('Runtime.releaseObject', { objectId: input }, 1500).catch(() => {});
+    }
+  };
   invoke.dispose = async () => {
     invalidate();
-    page.off('Page.frameNavigated', frameChanged);
-    page.off('Page.navigatedWithinDocument', invalidate);
+    detach();
     await page.send('Runtime.callFunctionOn', { objectId,
-      functionDeclaration: 'function(){this.observer?.disconnect()}' }, 1500).catch(() => {});
+      functionDeclaration: 'function(){this.observer?.disconnect();this.reference?.dispose()}' }, 1500).catch(() => {});
     await page.send('Runtime.releaseObject', { objectId }, 1500).catch(() => {});
   };
   return invoke;

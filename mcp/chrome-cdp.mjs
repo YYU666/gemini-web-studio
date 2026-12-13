@@ -23,7 +23,7 @@ export function configureRuntime({ configPath, host } = {}) {
 }
 
 const DEFAULT_CONFIG = {
-  target: 'chrome',
+  target: 'ego',
   desktop: { executablePath: '', defaultModel: '' },
   localNotesDir: join(homedir(), 'GeminiWebAssets', 'notes'),
   mediaArchiveDir: join(homedir(), 'GeminiWebAssets', 'media'),

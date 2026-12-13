@@ -5,7 +5,7 @@
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D%2022-339933?style=flat-square)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366F1?style=flat-square)](LICENSE)
 
-一个可在 Codex、Google Antigravity、Claude Code 等本地 MCP 客户端中使用的 Gemini 插件。默认连接专用 Chrome，也可显式连接 Windows Gemini 客户端。插件可附带授权文件和 Git diff，将回复保存为 Markdown，并按需返回短回执或指定章节。
+一个可在 Codex、Google Antigravity、Claude Code 等本地 MCP 客户端中使用的 Gemini 插件。默认使用已运行的 Windows ego lite 独立任务空间，也可显式连接专用 Chrome 或 Windows Gemini 客户端。插件可附带授权文件和 Git diff，将回复保存为 Markdown，并按需返回短回执或指定章节。
 
 ## 工作方式
 
@@ -16,23 +16,29 @@
 - 二审和定向调研必传 `scope`、`responseFormat: "bot_brief"` 和 `returnMode: "summary"`。审计和代码、设计评审使用 `taskType: "review"`。背景材料放在 `scope.referenceOnlyFiles`，由插件读取并标为只读。
 - 文字任务的原始 `prompt` 如果疑似含有常见的字数或发现条数限制，会在发送前返回 `PROMPT_OUTPUT_LIMIT`。只有用户明确要求限制 Gemini 正文时，才传入 `allowOutputLimits: true`。短回执长度由 `returnMode` 和 `maxReturnChars` 控制。
 - Chrome 生成中断或等待超时时，已有正文标记为 `PARTIAL`。桌面只归档完整正文。回执的 `truncated` 只表示回给 Agent 的内容较短。
-- 新任务默认在专用 Chrome 中固定的 Gemini 标签页里开启新对话，续聊用 `chatUrl` 在同一页恢复。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
+- 网页新任务默认开启新对话，续聊使用回执链接 `chatUrl`。登录和二次验证由用户完成。
 - 网页显示休息提醒时返回 `BREAK_REMINDER`。`submitted` 指示请求是否已提交，点网页上的「Got it」后可在原对话查看进度。
 
-## 可选的 ego lite（Windows）
+## 默认路由 ego lite（Windows）
 
-在已运行的 ego lite 中使用现有登录。对 `gemini_web_status`、`gemini_web_open`、`gemini_web_ask`、`gemini_flow_status`、`gemini_flow_open`、`gemini_flow_generate_image` 每次显式传 `"target": "ego"`。不需要改配置。省略时沿用原有分流和专用 Chrome 端口。桌面技能、`read_active`、Chrome 标签清理和关闭均不支持 ego。
+在已运行的 ego lite 中使用现有登录。对 `gemini_web_status`、`gemini_web_open`、`gemini_web_ask`、`gemini_flow_status`、`gemini_flow_open`、`gemini_flow_generate_image` 省略目标即使用 ego，也可传 `"target": "ego"`。Gemini 显式配置的 desktop 例外。仅逐次指定 `"target": "chrome"` 才会走专用 Chrome，旧的 chrome 配置不会自动启动 9333。ego 不可用时停止，不自动降级。桌面技能、`read_active`、Chrome 标签清理和关闭均不支持 ego。
 
 1. 先分别调用两个 status，参数为 `{"target":"ego"}`。检查 `backend` 为 `ego-gemini` 或 `ego-flow`、`identityMatched` 为 true。只读状态显示 `planVerified: false`，不能授权提交。
-2. 每次调用有独立的随机任务空间，使用自己的 p1。成功后另轮 finish，open 也不保留窗口。续聊要带已返回的 Gemini `chatUrl` 对应链接（回执字段 `url`）。出现接管、登录、验证、套餐不明、部分回复或故障即停止，交由用户判断。不得自动重试、切换后端、跨空间接续或清锁。
+2. Gemini 使用独立随机空间，Flow 使用固定的 `GWS-flow`，均在自己的 p1 操作。确认任务完成且页面可回收时另轮 finish，open 也不保留窗口。续聊要带已返回的 Gemini `chatUrl` 对应链接（回执字段 `url`）。出现接管、登录、验证、套餐不明、部分回复或故障即停止，交由用户判断。不得自动重试、切换后端、跨空间接续或清锁。
 3. 明确获准后才使用 ask 或生成。两者要求现有 mu 指纹与当前 Ultra 证明。需要独立套餐证明时，只读同一空间的 Google One 首页。Flow 仅接受零点、单张，重放保留原 `opId`。沿用下文的身份、报价、详情和文件校验及共享锁。ego 下载通过当前轮 Page 下载事件和 `saveAs` 完成。
-4. 适配器只接受用户安装目录内已核验的 Windows ego-browser 0.6.5.30（指南 v2.3.1），路径、摘要、版本或运行状态不符即停止。升级需重新审查兼容性和本地摘要。切回旧路由时仅对新任务省略 target 或明确选择原目标，未决任务请先人工核查。
+4. 适配器只接受用户安装目录内已核验的 Windows ego-browser 0.6.5.30（指南 v2.3.1），路径、摘要、版本或运行状态不符即停止。升级需重新审查兼容性和本地摘要。切回其他路由须对新任务明确选择目标，未决任务请先人工核查。
+
+### Flow 空间与故障恢复
+
+同一用户的宿主进程及 ego 执行轮分别用本机命名管道互斥，进程退出后自动释放。已有占用时返回 `EGO_SPACE_BUSY`，不会另开随机空间。一次成功的业务回执与回收结果分开记录。插件在独立轮次调用 `finish({keep:[]})`，再检查列表确认空间消失。回收失败会带 `finished: false` 和 `finishStatus`，不得据此重发生成。
+
+本地 `ego-space.sha256` 仅保存空间和页面文档的摘要。上次收尾失败或空闲首页上中断后，下次经授权调用须重新确认同一空间、同一文档、唯一代理页、无草稿或忙碌标志、无待决生成锁，才可复用。人工登录、用户接管、额外页面、身份未知或无法核对时保留现场，交由主人核实并自行结束对应空间。勿按名称批量关闭旧版 `GWS-flow-<uuid>`，它们没有可验证的跨轮归属记录。
 
 ## Google Flow 图片（Windows）
 
-三个 `gemini_flow_*` 工具在专用 Chrome 的独立页面使用 [Google Flow](https://flow.google.com)。支持 Windows 签名版 Google Chrome、Windows PowerShell、繁体中文或英文 Flow 界面。禁止复制登录资料、连接日常 Chrome 或在 MCP 参数中指定端口、用户目录、账号或其他 URL。目录、路径、进程签名、用户、启动参数或回环端口归属不符时会停止。
+三个 `gemini_flow_*` 工具默认在 ego 独立空间使用 [Google Flow](https://flow.google.com)。支持 Windows 签名版 Google Chrome、Windows PowerShell、繁体中文或英文 Flow 界面。禁止复制登录资料、连接日常 Chrome 或在 MCP 参数中指定端口、用户目录、账号或其他 URL。目录、路径、进程签名、用户、启动参数或回环端口归属不符时会停止。
 
-默认使用独立目录 `%USERPROFILE%\.gemini-web-studio\flow\chrome-profile` 和端口 9435。主人明确许可复用现有 Gemini Web Studio 专用 Chrome 时，可在 `%USERPROFILE%\.gemini-web-studio\flow\browser-mode` 写入单行 `gemini-studio-9333`。仅接受 `%USERPROFILE%\.gemini\config\plugins\gemini-web-studio\chrome-profile` 和配置一致的 9333 端口，不会回退到其他浏览器。复用时 open 新建独立页，不跳转或关闭已有对话。已配置且已登录的用户无需重复登录。
+显式 Chrome 模式默认使用独立目录 `%USERPROFILE%\.gemini-web-studio\flow\chrome-profile` 和端口 9435。主人明确许可复用现有 Gemini Web Studio 专用 Chrome 时，可在 `%USERPROFILE%\.gemini-web-studio\flow\browser-mode` 写入单行 `gemini-studio-9333`。仅接受 `%USERPROFILE%\.gemini\config\plugins\gemini-web-studio\chrome-profile` 和配置一致的 9333 端口，不会回退到其他浏览器。复用时 open 新建独立页，不跳转或关闭已有对话。已配置且已登录的用户无需重复登录。
 
 ### 首次使用
 
@@ -49,7 +55,7 @@
    Remove-Variable address,digest,fingerprint
    ```
 
-3. `gemini_flow_status({})` 只检查现有窗口。未启动或无对应页时返回 `NOT_RUNNING` 或 `NOT_OPEN`。`REACHABLE` 表示可达但尚未识别登录态，`SIGNED_IN` 表示有登录迹象。只有 `identityMatched: true` 才表示可见账号与指纹一致，套餐仍需在生成前核验。`AUTH_REQUIRED`、`VERIFICATION_REQUIRED`、`MANUAL_REQUIRED`、`UNAVAILABLE` 和 `QUOTA_EXCEEDED` 均需人工处理。遇到 `ACCOUNT_MISMATCH`、`ACCOUNT_UNCONFIRMED` 或 `ULTRA_UNCONFIRMED` 时禁止提交或自动切换账号。
+3. `gemini_flow_status({})` 在已运行的 ego 内检查登录。显式 Chrome 模式只检查现有窗口，未启动或无对应页时返回 `NOT_RUNNING` 或 `NOT_OPEN`。`REACHABLE` 表示可达但尚未识别登录态，`SIGNED_IN` 表示有登录迹象。只有 `identityMatched: true` 才表示可见账号与指纹一致，套餐仍需在生成前核验。`AUTH_REQUIRED`、`VERIFICATION_REQUIRED`、`MANUAL_REQUIRED`、`UNAVAILABLE` 和 `QUOTA_EXCEEDED` 均需人工处理。遇到 `ACCOUNT_MISMATCH`、`ACCOUNT_UNCONFIRMED` 或 `ULTRA_UNCONFIRMED` 时禁止提交或自动切换账号。
 
 ### 单张原图
 
@@ -68,7 +74,15 @@
 
 仅 `prompt` 必填。画幅支持 `1:1`（默认）、`9:16` 和 `16:9`。目录默认如上，支持本地绝对路径。等待预算为 30 到 300 秒，另有文件解码和收尾时间。预留 `mode: "video"`，会直接返回 `VIDEO_UNSUPPORTED`，不连接浏览器。
 
-每个新授权操作请使用独立的 `opId`（1 到 128 字符）。`requestId` 为同义参数，同时指定时两者去掉首尾空白后必须相同。同一 stdio 连接内，排队中或执行中的重复调用返回 `OPERATION_IN_PROGRESS`。同一标识改变有效参数返回 `OPERATION_CONFLICT`。成功或已尝试提交后，重放原参数仅返回首次回执。旧客户端未提供标识时，以去掉首尾空白的提示词和画幅识别操作。仅预检未发送时允许原参数重新检查。每进程保留最多 4096 个标识，满后拒绝新标识，不淘汰旧回执。断开连接或重启进程后没有跨进程成功缓存，勿以更换标识或连接的方式补单。
+每个新授权操作请使用独立的 `opId`（1 到 128 字符）。`requestId` 为同义参数，同时指定时两者去掉首尾空白后必须相同。同一 stdio 连接内，排队中或执行中的重复调用返回 `OPERATION_IN_PROGRESS`。同一标识改变有效参数返回 `OPERATION_CONFLICT`。成功或已尝试提交后，重放原参数仅返回首次回执。旧客户端未提供标识时，以去掉首尾空白的提示词、画幅和参考图有序路径及内容摘要识别操作。仅预检未发送时允许原参数重新检查。每进程保留最多 4096 个标识，满后拒绝新标识，不淘汰旧回执。断开连接或重启进程后没有跨进程成功缓存，勿以更换标识或连接的方式补单。
+
+### 可选参考图
+
+仅在用户授权上传这些图时，向同一工具加入 `"referenceImages": ["D:\\Art\\lake.png", "D:\\Art\\sky.jpg"]`。省略该字段可纯文本生成。两种浏览器路由的参考图生成均要求零点。更改顺序、路径或内容须使用新的授权和操作标识。
+
+- 传入 1 到 3 个不同的本地固定盘绝对路径，限单帧 PNG、JPEG，每张最多 24 MiB、每边不超过 8192 像素且总计不超过 1600 万像素。拒绝 URL、网络盘、重定向、硬链接、格式错配和解码失败。CPU 解码后以随机名称暂存仅含像素的 PNG，原文件保持不变。不会向页面传递源路径或原始元数据。
+- 仅向原项目当前编辑器下唯一明确的参考图控件设置文件。挂载须有完成标志，名称、文件摘要、数量与预览像素须吻合。若页面只提供压缩、缩放、跨域不可读预览或未知布局，工具会停止。完成后重验账号、报价、设置、页面导航及按钮位置。
+- `submitted: false` 指没有触发生成。若已进入上传阶段，图片可能已送到 Flow。不得为绕过检查自动重试或换后端。
 
 按 [官方图片流程](https://support.google.com/flow/answer/16729550?hl=en) 使用新标签和空白项目、Nano Banana 3 标准图片模式和单张输出。默认单次套餐积分上限 `maxPlanCredits` 为 0。仅在主人明确指定额度时才传非负整数。要求绑定账号下明确显示当前订阅为 Ultra，升级提示和促销卡无效。获取提交按钮位置前再核对当前输入框对应的可见报价、账号、权益与单张设置。报价须与两次预检一致，非零时还须明确标注 Google Flow 积分并显示足额的 Google Flow 余额。页面不同时展示这些证据时会停止。普通 AI 点数、模糊正数报价、加购和付费均不允许，详见 [官方积分说明](https://support.google.com/flow/answer/16526234?hl=en)。
 
@@ -88,7 +102,7 @@
 
 ### Windows Gemini 桌面客户端
 
-`gemini_web_status`、`gemini_web_open` 和 `gemini_web_ask` 接受 `target: "desktop"` 或 `target: "chrome"`。单次参数优先于配置文件的 `target`，旧配置继续使用 Chrome。两个后端不互相回退。桌面使用 Windows PowerShell 5.1 和 UI Automation，需要已解锁的交互式 Windows 会话。请在 Gemini.exe 中手动登录并展开侧栏。已适配繁体中文界面，其他界面或版本的控件名称变化可能导致安全停止。
+`gemini_web_status`、`gemini_web_open` 和 `gemini_web_ask` 接受 `target: "desktop"` 或 `target: "chrome"`。单次参数优先，`target: "desktop"` 仍可作为 Gemini 配置默认值，Chrome 限逐次显式指定。各后端不互相回退。桌面使用 Windows PowerShell 5.1 和 UI Automation，需要已解锁的交互式 Windows 会话。请在 Gemini.exe 中手动登录并展开侧栏。已适配繁体中文界面，其他界面或版本的控件名称变化可能导致安全停止。
 
 插件从 `%LOCALAPPDATA%\Google\Gemini\app-*\Gemini.exe` 中优先使用运行中的 Google 签名版本。可在配置的 `desktop.executablePath` 中固定该目录下的版本。留空自动探测，`desktop.defaultModel` 留空保留当前模型。状态检查只读，返回 `running`、`connected`、`backend`、`currentModel`、`notesDir` 等字段。打开时按需启动并聚焦。应用原生分享屏幕和选择应用功能仍由用户手动操作，插件不触发分享。
 
@@ -105,7 +119,7 @@
 }
 ```
 
-桌面发送会单独开启新对话。可选模型为 Gemini 4 Carbon、Neon、Hydrogen，保留当前思考程度。可选技能按「技能」分组中的完整名称校验，使用原生 @ 标记。插件逐个核验文件预览，保护已有草稿和附件。桌面不接受对话链接、续聊或媒体下载，暂停生成时不会自动继续。清理标签页与关闭工具仅供专用 Chrome 使用。
+桌面发送会单独开启新对话。可选模型为 Gemini 4 Carbon、Neon、Hydrogen，保留当前思考程度。可选技能按「技能」分组中的完整名称校验，使用原生 @ 标记。插件逐个核验文件预览，保护已有草稿和附件。桌面不接受对话链接、续聊或媒体下载，暂停生成时不会自动继续。清理标签页与关闭工具仅供专用 Chrome 使用，须传 `target: "chrome"`。
 
 #### 在 Antigravity 中分段等待
 
@@ -131,7 +145,7 @@
 
 ### Codex
 
-在 Codex 中打开并信任本仓库，开启新会话。仓库内的 [项目配置](.codex/config.toml) 会启用本地插件。输入 `$gemini-web-studio:gemini-web 检查 Gemini 登录状态` 查看连接状态，或把后半句换成「打开 Gemini」打开专用 Chrome。首次使用时在该窗口手动登录。
+在 Codex 中打开并信任本仓库，开启新会话。仓库内的 [项目配置](.codex/config.toml) 会启用本地插件。输入 `$gemini-web-studio:gemini-web 检查 Gemini 登录状态` 查看连接状态，默认使用已运行的 ego。首次使用时请在目标浏览器内手动登录。
 
 如需在其他项目中也能调用，可从本仓库目录显式安装到用户级：
 
@@ -160,8 +174,8 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 > - Windows (PowerShell)：`New-Item -ItemType Directory -Force rules | Out-Null; Copy-Item examples/AGENTS.auto.md rules/AGENTS.md`
 > - macOS / Linux：`mkdir -p rules && cp examples/AGENTS.auto.md rules/AGENTS.md`
 
-### Antigravity 首次登录
-1. 在对话中发送：**“打开 Chrome 登录测试一下”**（触发 `gemini_web_open`）。
+### Antigravity 显式 Chrome 模式首次登录
+1. 在对话中发送：**“打开 Chrome 登录测试一下”**（触发 `gemini_web_open`，传 `target: "chrome"`）。
 2. 插件会在屏幕右半侧拉起独立 Chrome 窗口（数据保存在插件目录 `chrome-profile/`，不会影响你的日常 Chrome）。
 3. 在弹出的 Chrome 窗口中**手动登录一次** Google 账号与二次验证。之后登录态会持久保存，后续调用自动复用。
 
@@ -189,8 +203,12 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 | 工具名 | 作用说明 |
 | :--- | :--- |
 | `gemini_web_open` | 启动或聚焦目标，支持打开新对话，Chrome 支持指定对话 |
-| `gemini_web_status` | 只读检查目标运行和连接状态、当前模型及归档路径（不弹窗） |
+| `gemini_web_status` | 只读检查目标运行和连接状态、当前模型及归档路径（ego 内使用专属页面） |
 | `gemini_web_ask` | 发送 Gemini 任务、上传材料并归档回复，默认返回简短回执 |
+| `gemini_web_read_active` | 读取 Windows 桌面端当前轮的回复 |
+| `gemini_flow_status` | 检查 Flow 及可见账号状态 |
+| `gemini_flow_open` | 在独立空间打开 Flow |
+| `gemini_flow_generate_image` | 生成一张原图，支持可选的 1 到 3 张本地参考图 |
 | `gemini_web_search_notes` | 按关键词或项目搜索本地和已绑定知识库中的 Gemini 笔记 |
 | `gemini_web_read_note` | 查看笔记目录，或分页读取指定章节 |
 | `gemini_web_cleanup_tabs` | 关闭专用 Chrome 中已结束的旧 Gemini 对话和空白标签页，`dryRun: true` 仅预览数量 |
@@ -227,7 +245,7 @@ git clone https://github.com/YYU666/gemini-web-studio.git ~/.gemini/config/plugi
 
 执行端只消费 `structured.inScopeFindings` 和 `structured.actionableItems`，并用本地证据验证后实施。`scopeViolations` 与「越界观察」供追溯，严禁用于驱动范围外修改。严格模式由范围外证据单独支持的结论会降为 `INFO`。`summary.sectionIndex` 的 `id` 可直接传给 `gemini_web_read_note` 的 `section`，归档保留完整原文。
 
-插件优先绑定专用 Chrome 中唯一符合 `chrome.url` 的页面，后续按标签页身份复用，同一页面可以切换多个聊天。Chrome 已运行但默认页不可用时，插件返回提示，可在专用 Chrome 里恢复默认 Gemini 页后重试。独立任务默认开启新对话，跨线程续聊时把上次对话链接作为 `chatUrl` 传入。在默认页有未发送的草稿、附件或生成中的回复时，切换和发送会暂停。
+显式 Chrome 模式优先绑定专用 Chrome 中唯一符合 `chrome.url` 的页面，后续按标签页身份复用，同一页面可以切换多个聊天。Chrome 已运行但默认页不可用时，插件返回提示，可在专用 Chrome 里恢复默认 Gemini 页后重试。独立任务默认开启新对话，跨线程续聊时把上次对话链接作为 `chatUrl` 传入。在默认页有未发送的草稿、附件或生成中的回复时，切换和发送会暂停。
 
 获得完整回复时，默认保留固定 Gemini 页和最近使用的 4 个对话标签页，并清理已结束的旧对话和空白标签页。各窗口当前页、正在生成或等待继续的对话，以及有草稿或附件的页面都会保留。关闭的对话仍可通过 Gemini 历史或原链接恢复。在 `storage.config.json` 里可用 `chrome.autoCloseIdleChats: false` 关闭自动清理，用 `chrome.keepRecentChats` 调整保留数量。也可以说「清理旧的 Gemini 标签页，保留最近 4 个」手动清理。
 

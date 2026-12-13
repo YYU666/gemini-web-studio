@@ -9,6 +9,7 @@ import { resolveNotesDir, todayStr } from './archive.mjs';
 import { check, FLOW, pageOperation, plainDirectory } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
+import { checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
@@ -19,15 +20,22 @@ const authenticated = 'https://accounts.google.com';
 // profile, targetId or script is accepted. Never claim or take over a space.
 export async function ownSpace(api, { name, site, spaceId, action }) {
   const finishing = action === 'finish';
-  check(['gemini', 'flow'].includes(site) && name.startsWith('GWS-' + site + '-') &&
-    /^[0-9a-f-]{36}$/.test(name.slice(site.length + 5)), 'EGO_SPACE_MISMATCH');
+  const flow = site === 'flow';
+  check(flow ? name === flowName : site === 'gemini' && /^GWS-gemini-[0-9a-f-]{36}$/.test(name), 'EGO_SPACE_MISMATCH');
+  if (flow) {
+    checkUnresolved();
+    if (action === 'generate_image') check(binding(), 'ACCOUNT_UNCONFIRMED');
+  }
   const match = async () => (await api.listTaskSpaces()).filter(s => s.name === name);
   const entries = await match();
-  check(finishing ? entries.length === 1 && entries[0].id === spaceId &&
-    entries[0].ownership === 'agent' : !entries.length, 'EGO_SPACE_MISMATCH');
-  const task = finishing ? await api.useTaskSpace(name) : await api.createTaskSpace(name);
+  const resume = entries.length === 1;
+  check(!entries.length ? !finishing : resume && entries[0].ownership === 'agent' &&
+    (finishing ? entries[0].id === spaceId : flow), 'EGO_SPACE_MISMATCH');
+  if (flow && resume) knownSpace(entries[0].id);
+  if (flow && !resume) forgetSpace();
+  const task = resume ? await api.useTaskSpace(name) : await api.createTaskSpace(name);
   const id = task.spaceId;
-  check(Number.isSafeInteger(id) && (!finishing || id === spaceId) && task.name === name, 'EGO_SPACE_MISMATCH');
+  check(Number.isSafeInteger(id) && (!resume || id === entries[0].id) && task.name === name, 'EGO_SPACE_MISMATCH');
   const labels = new Set(['p1']);
   // Tab identities are meaningful only within this generation round.
   const targets = new Map();
@@ -43,10 +51,11 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       const tabs = await task.tabs();
       check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
         tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED');
-      if (action === 'generate_image') {
+      if (flow) {
         const tab = tabs.find(t => t.label === page.label);
         check(new Set(tabs.map(t => t.label)).size === labels.size &&
           new Set(tabs.map(t => t.targetId)).size === labels.size &&
+          [...targets].every(([known, target]) => tabs.some(t => t.label === known.label && t.targetId === target)) &&
           typeof tab.targetId === 'string' && tab.targetId &&
           (!targets.has(page) || targets.get(page) === tab.targetId) &&
           (page.targetId === undefined || page.targetId === tab.targetId), 'EGO_PAGE_CHANGED');
@@ -78,15 +87,23 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
     },
     async closeProof(p) {
       await scope.step(p, () => p.close());
+      targets.delete(p);
       labels.delete(p.label);
     },
   };
+  if (flow && resume && !finishing) await verifyIdle(scope);
   if (finishing) {
     await siteCheck(scope, page, site === 'flow' ? FLOW : gemini);
     await guard(page);
+    if (flow) await verifyIdle(scope);
     await task.finish({ keep: [] });
+    if (flow) {
+      check(!(await api.listTaskSpaces()).some(s => s.id === id || s.name === name), 'EGO_FINISH_UNCONFIRMED');
+      forgetSpace();
+    }
     return { finished: true };
   }
+  if (flow && resume) forgetSpace();
   return scope;
 }
 
@@ -112,8 +129,10 @@ async function operation(scope, p, origin, fn) {
   const initial = await siteCheck(scope, p, origin, true);
   await step(() => p.events());
   adapter.send = async (method, data, timeout = 8000) => {
-    check(['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
+    const upload = method === 'DOM.setFileInputFiles' && origin === FLOW && p === scope.page && fn === flowUI;
+    check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
     check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
+    if (upload) noNavigation(await step(() => p.events()));
     const reply = await step(() => p.cdp(method, data, { timeout }));
     noNavigation(await step(() => p.events()));
     return reply;
@@ -203,6 +222,7 @@ export function flowRuntime(scope) {
       // work between this barrier and dispatching the single gesture.
       await Promise.all([operation.finalCheck(project), proof.finalCheck()]);
       check(typeof p.mouse?.click === 'function', 'SUBMIT_DISABLED');
+      scope.project = project;
       validate();
       return p.mouse.click(x, y, { label: 'Submit one verified image' });
     },
@@ -212,6 +232,9 @@ export function flowRuntime(scope) {
     async connect() {
       await scope.step(p, () => p.goto(FLOW));
       await step(() => p.snapshot());
+      // A crashed read-only round can resume only on this same empty home.
+      // Active generation remains fenced by generation.lock.
+      try { await rememberIdle(scope); } catch { /* manual or still loading */ }
       return session;
     },
     download: (_, dir, ratio, click, deadline) => capture(scope, dir, click, deadline - Date.now(),
@@ -359,17 +382,26 @@ async function web(scope, request, receipt) {
 
 export async function execute(api, request) {
   const receipt = { submitted: false };
-  let scope;
+  let scope, release;
   try {
+    if (request.site === 'flow') release = await flowLease('round');
     scope = await ownSpace(api, request);
     if (request.action === 'finish') return scope;
     const result = request.site === 'flow' ?
       await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
-    return { spaceId: scope.id, result };
+    const reply = { spaceId: scope.id, result };
+    if (request.site === 'flow' && !result.ok && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
+      try { forgetSpace(); } catch { /* preserve the business response */ }
+    }
+    if (request.site === 'flow' && result.ok) {
+      try { await rememberIdle(scope); reply.idle = true; }
+      catch { reply.idle = false; } // Never obscure a successful submission.
+    }
+    return reply;
   } catch (err) {
     return { spaceId: scope?.id, result: { ok: false, status: err.status || 'EGO_STOPPED',
       submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' } };
-  }
+  } finally { release?.(); }
 }
 
 export async function serve(pipe, token, api) {

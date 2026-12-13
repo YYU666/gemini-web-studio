@@ -71,7 +71,7 @@ async function studio(t) {
   });
   let id = 0;
   const request = args => ({ jsonrpc: '2.0', id: ++id, method: 'tools/call',
-    params: { name: 'gemini_flow_generate_image', arguments: { prompt: 'Lake', ...args } } });
+    params: { name: 'gemini_flow_generate_image', arguments: { target: 'chrome', prompt: 'Lake', ...args } } });
   const send = data => child.stdin.write(JSON.stringify(data) + '\n');
   const receive = async () => {
     const response = JSON.parse((await lines.next()).value);

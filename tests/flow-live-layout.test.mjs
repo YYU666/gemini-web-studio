@@ -99,6 +99,7 @@ function studio() {
       '.cdk-overlay-pane > flow-prompt-box-settings.settings-content-overlay': s.panes,
       'flow-credit-cost-label': s.panes.length ? [s.price] : [], '[role=radio]': radio,
     })[q] || [] };
+  Object.assign(s, { composer, document });
   s.run = action => runInNewContext('(' + flowUI + ')(action,params,operation)', { ...env, ...s, action, document });
   s.first = async () => {
     assert.equal((await s.run('settings')).status, 'OK');
@@ -114,6 +115,109 @@ function studio() {
   };
   return s;
 }
+
+async function referenceStudio(count) {
+  const s = studio();
+  await s.first();
+  const { composer, editor, params, document } = s;
+  editor.contains = e => e === editor;
+  editor.textContent = '';
+  const items = [], images = [];
+  const root = { ...node(), closest: q => q === 'flow-prompt-box' ? composer : null,
+    contains: el => [...items,...images].includes(el) };
+  const input = { ...node(), type: 'file', files: [], accept: 'image/*', multiple: true,
+    closest: q => q.startsWith('flow-reference-images') ? root : null,
+    matches: () => false, hasAttribute: () => false,
+    addEventListener(type, cb) { this.cb = cb; }, removeEventListener() {} };
+  const inputs = [input];
+  composer.querySelectorAll = q => q === 'img' ? images : [];
+  const query = document.querySelectorAll;
+  document.querySelector = () => null;
+  document.querySelectorAll = q => q === 'input[type=file]' ? inputs :
+    q.startsWith('flow-reference-images') ? [root] : q.startsWith('flow-reference-image,') ? items :
+    q === 'img' ? images : query(q);
+  const bytes = Buffer.from('fixture');
+  params.references = Array.from({ length: count }, (_, i) => ({
+    name: 'opaque-' + i + '.png', hash: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length,
+  }));
+  s.createImageBitmap = async file => ({ width: 512, height: 512, pixel: file.pixel, close() {} });
+  s.OffscreenCanvas = class {
+    getContext() {
+      return { clearRect() {}, drawImage(v) { this.pixel = v.pixel; }, getImageData() { return { data: [this.pixel] }; } };
+    }
+  };
+  s.mount = () => {
+    input.files = params.references.map(({ name }, pixel) => ({
+      name, pixel, size: bytes.length, type: 'image/png', arrayBuffer: async () => bytes,
+    }));
+    input.cb({ isTrusted: true });
+    for (const [pixel, { name }] of input.files.entries()) {
+      const item = { ...node(), dataset: { fileName: name, uploadState: 'ready' } };
+      items.push(item);
+      images.push({ ...node(), dataset: {}, pixel, naturalWidth: 512, naturalHeight: 512, complete: true,
+        currentSrc: 'blob:' + pixel, closest: q => q.startsWith('flow-reference-image,') ? item : null });
+    }
+  };
+  return Object.assign(s, { input, inputs, root, images, items });
+}
+
+test('reference entry requires the single original composer, an image input and no old previews', async () => {
+  for (const change of [
+    s => s.inputs.push(s.input), s => { s.input.closest = () => null; }, s => { s.input.disabled = true; },
+    s => { s.input.form = {}; }, s => { s.input.accept = 'image/*,application/pdf'; },
+    s => { s.input.multiple = false; }, s => s.images.push(node()), s => s.items.push(node()),
+    s => { s.location.search = '?other'; }, s => { s.input.files = [{}]; },
+    s => { s.root.closest = () => null; }, s => { s.input.webkitdirectory = true; },
+  ]) {
+    const s = await referenceStudio(3);
+    change(s);
+    assert.notEqual((await s.run('referenceInput')).status, 'OK');
+    assert.equal(s.operation.reference, undefined);
+  }
+});
+
+test('thumbnails require completed, loaded, correctly placed and byte- and pixel-matched files', async () => {
+  for (const change of [
+    s => s.images.pop(), s => { s.items[1].dataset.uploadState = 'failed'; },
+    s => { s.items[0].dataset.fileName = 'old'; }, s => { s.images[1].complete = false; },
+    s => { s.images[2].pixel = 0; }, s => { s.root.contains = () => false; },
+    s => { s.images[0].closest = () => s.items[1]; }, s => { s.input.files[0].name = 'other'; },
+    s => { s.input.files[0].arrayBuffer = () => Buffer.from('wrong'); },
+    s => s.items.push(node()), s => { s.input.cb({ isTrusted: true }); },
+  ]) {
+    const s = await referenceStudio(3);
+    assert.equal((await s.run('referenceInput')).status,'OK');
+    s.mount();
+    change(s);
+    assert.notEqual((await s.run('references')).status,'OK');
+  }
+});
+
+test('pending previews cannot be silently replaced between upload observations', async () => {
+  const s = await referenceStudio(3);
+  assert.equal((await s.run('referenceInput')).status, 'OK');
+  s.mount();
+  s.images[0].complete = false;
+  assert.equal((await s.run('references')).status, 'REFERENCE_PENDING');
+  s.images[0] = { ...s.images[0], complete: true };
+  assert.equal((await s.run('references')).status, 'REFERENCE_UNVERIFIED');
+});
+
+test('one or three verified references survive settings reopen, changes after locate veto the final click', async () => {
+  for (const count of [1,3]) for (const change of [
+    null, s => { s.images[0] = { ...s.images[0] }; }, s => { s.images[0].currentSrc += '-changed'; },
+    s => { s.items[0].dataset.uploadState = 'pending'; }, s => { s.inputs[0] = { ...s.input }; },
+    s => { s.price = { ...s.price }; }, s => s.operation.reference.observer.notify(),
+  ]) {
+    const s = await referenceStudio(count);
+    assert.equal((await s.run('referenceInput')).status, 'OK');
+    assert.ok(s.operation.reference.ready());
+    s.mount();
+    for (const action of ['references','settings','check','submit']) assert.equal((await s.run(action)).status, 'OK', action);
+    change?.(s);
+    assert.equal((await s.run('submit')).status === 'OK', !change);
+  }
+});
 
 test('Flow badge only requests an independent current-plan proof, rejects promo, stale and wrong links', async () => {
   for (const change of [

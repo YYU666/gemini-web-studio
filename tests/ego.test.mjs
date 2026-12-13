@@ -19,8 +19,8 @@ function temporary(t) {
 }
 
 function fixture() {
-  const name = 'GWS-flow-' + randomUUID();
-  const page = { label: 'p1', spaceId: 42, url: async () => 'https://flow.google.com/' };
+  const name = 'GWS-gemini-' + randomUUID();
+  const page = { label: 'p1', spaceId: 42, url: async () => 'https://gemini.google.com/app' };
   const tabs = [{ label: 'p1', openedBy: 'agent' }];
   const list = [], log = [];
   const task = {
@@ -38,7 +38,7 @@ function fixture() {
     async listTaskSpaces() { return list; },
     async useTaskSpace(key) { assert.equal(key, name); log.push('use'); return task; },
   };
-  return { api, page, list, tabs, log, request: { site: 'flow', name, action: 'status', args: {} } };
+  return { api, page, list, tabs, log, request: { site: 'gemini', name, action: 'status', args: {} } };
 }
 
 test('ego creates only a fresh p1 and finishes using the exact agent-owned space in a separate round', async () => {
@@ -47,7 +47,7 @@ test('ego creates only a fresh p1 and finishes using the exact agent-owned space
   await assert.rejects(ownSpace(f.api, f.request), /EGO_SPACE_MISMATCH/);
   const end = { ...f.request, action: 'finish', spaceId: 42 };
   await assert.rejects(ownSpace(f.api, { ...end, spaceId: 43 }), /EGO_SPACE_MISMATCH/);
-  await assert.rejects(ownSpace(f.api, { ...end, site: 'gemini' }), /EGO_SPACE_MISMATCH/);
+  await assert.rejects(ownSpace(f.api, { ...end, site: 'flow' }), /EGO_SPACE_MISMATCH/);
   assert.deepEqual(await execute(f.api, end), { finished: true });
   assert.deepEqual(f.log, ['create', 'use', { keep: [] }]);
 });
@@ -85,7 +85,7 @@ test('ego missing or untrusted CLI never connects to another backend or leaks st
   }
 });
 
-test('ego status and open have independent concurrent identities and stop on login or challenge', async () => {
+test('Flow serializes callers while Gemini retains independent identities and stops on challenge', async () => {
   const seen = new Set();
   const deps = { cli: async () => 'fixture', invoke: async (_, req) => {
     assert.ok(!seen.has(req.name));
@@ -96,8 +96,10 @@ test('ego status and open have independent concurrent identities and stop on log
   const out = await Promise.all(Array.from({ length: 8 }, (_, i) => i % 2 ?
     runFlow('status', { target: 'ego' }, { ego: deps }) :
     routeGemini('open', { target: 'ego' }, { chrome: {} }, { ego: deps })));
-  assert.equal(seen.size, 8);
-  for (const r of out) {
+  assert.equal(seen.size, 5);
+  assert.ok(seen.has('GWS-flow'));
+  assert.equal(out.filter(r => r.status === 'EGO_SPACE_BUSY').length, 3);
+  for (const r of out.filter(r => r.status !== 'EGO_SPACE_BUSY')) {
     assert.match(r.message, /mu.*Ultra/);
     assert.equal(r.retryAutomatically, false);
     assert.equal(r.submitted, false);
@@ -182,9 +184,19 @@ test('ego and Chrome share operation admission across replay, conflict, pending 
 test('ego offline end-to-end Gemini and Flow dispatch, locks, downloads and quote changes', t => {
   const dir = temporary(t);
   const r = spawnSync(process.execPath, ['tests/fixtures/ego-offline.mjs', dir], {
-    encoding: 'utf8', timeout: 30000, env: { ...process.env, USERPROFILE: dir, HOME: dir },
+    encoding: 'utf8', timeout: 90000, env: { ...process.env, USERPROFILE: dir, HOME: dir },
   });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /offline passed/);
+  t.diagnostic(r.stdout.trim());
+});
+
+test('fixed Flow space lifecycle, ownership, recovery and cross-process exclusion', t => {
+  const dir = temporary(t);
+  const r = spawnSync(process.execPath, ['tests/fixtures/space-offline.mjs', dir], {
+    encoding: 'utf8', timeout: 90000, env: { ...process.env, USERPROFILE: dir, HOME: dir },
+  });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(r.stdout, /exclusion passed/);
   t.diagnostic(r.stdout.trim());
 });

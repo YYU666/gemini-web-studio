@@ -30,14 +30,15 @@ function getServerVersion() {
 }
 
 const stringList = { type: 'array', items: { type: 'string' } };
-const target = { type: 'string', enum: ['chrome', 'desktop', 'ego'], description: '覆盖配置 target。默认 chrome，desktop 仅连接 Windows Gemini.exe，不回退到网页。ego 仅使用已运行的 ego 专用任务空间。' };
+const target = { type: 'string', enum: ['chrome', 'desktop', 'ego'], description: '覆盖配置 target。默认 ego，Chrome 须逐次指定，desktop 仅连接 Windows Gemini.exe，不回退到网页。ego 仅使用已运行的 ego 专用任务空间。' };
+const chromeOnly = { type: 'string', enum: ['chrome'] };
 const model = { type: 'string', description: 'Chrome 默认 Neon High。桌面可指定 Gemini 4 Carbon 等，默认保留当前模型。' };
 
 const TOOLS = [
   {
     name: 'gemini_web_open',
     description:
-      '启动或聚焦 Gemini。默认专用 Chrome，desktop 使用 Windows 客户端，Chrome 和 ego 支持续聊链接。',
+      '启动或聚焦 Gemini。默认独立 ego 任务空间，desktop 使用 Windows 客户端，Chrome 和 ego 支持续聊链接。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -207,6 +208,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        target: chromeOnly,
         keepRecent: { type: 'integer', minimum: 1, description: '保留最近使用的对话数量，默认 4，可在 storage.config.json 配置' },
         dryRun: { type: 'boolean', description: '只报告可关闭数量，不关闭标签页' },
       },
@@ -217,7 +219,7 @@ const TOOLS = [
     description: '关闭由本插件控制的独立 Gemini Chrome 窗口（不会影响用户的日常 Chrome 窗口）。',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: { target: chromeOnly },
     },
   },
   ...flowTools,
@@ -234,10 +236,10 @@ async function handleToolCall(name, args = {}, started) {
   } else if (name === 'gemini_web_read_note') {
     payload = readArchiveNote(loadConfig(), args);
   } else if (name === 'gemini_web_cleanup_tabs') {
-    if (args.target === undefined ? loadConfig().target === 'ego' : args.target !== 'chrome') throw new Error('仅支持 Chrome');
+    if (args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await cleanupGeminiTabs(args);
   } else if (name === 'gemini_web_close') {
-    if (args.target === undefined ? loadConfig().target === 'ego' : args.target !== 'chrome') throw new Error('仅支持 Chrome');
+    if (args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await closeGeminiChrome();
   } else {
     throw new Error(`Unknown tool: ${name}`);

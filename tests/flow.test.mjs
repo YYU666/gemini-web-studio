@@ -84,7 +84,7 @@ async function finalSubmitSamples(cases) {
         return { status: 'OK' };
       }, send() { mouse++; throw Error('unexpected mouse'); }, close() {},
     };
-    const reply = await runFlow('generate_image', { prompt, aspectRatio: '16:9', maxPlanCredits: 5 }, {
+    const reply = await runFlow('generate_image', { target: 'chrome', prompt, aspectRatio: '16:9', maxPlanCredits: 5 }, {
       connect: async () => ({ page }), readBinding: () => account, lock: () => () => {}, output: () => 'tmp',
       now: () => now, delay: async ms => { now += ms; },
     });
@@ -128,19 +128,19 @@ test('a visible, associated and unchanged plan quote is accepted through final s
 test('operation admission normalizes defaults, rejects conflicts and never evicts pending keys', async () => {
   const { prepareGeneration } = await import('../mcp/flow.mjs');
   const backend = { readBinding: () => '' };
-  const held = prepareGeneration({ prompt, opId: ' A ' }, backend);
-  const replay = prepareGeneration({ prompt, requestId: 'A', timeoutSeconds: 120, aspectRatio: '1:1' }, backend);
+  const held = prepareGeneration({ target: 'chrome', prompt, opId: ' A ' }, backend);
+  const replay = prepareGeneration({ target: 'chrome', prompt, requestId: 'A', timeoutSeconds: 120, aspectRatio: '1:1' }, backend);
   assert.equal(replay.immediate.status, 'OPERATION_IN_PROGRESS');
   for (const change of [{ prompt: 'New' }, { timeoutSeconds: 60 }, { maxPlanCredits: 2 }, { outputDir: 'D:\\other' }]) {
-    const conflict = prepareGeneration({ prompt, requestId: 'A', ...change }, backend);
+    const conflict = prepareGeneration({ target: 'chrome', prompt, requestId: 'A', ...change }, backend);
     assert.equal(conflict.immediate.status, 'OPERATION_CONFLICT');
   }
-  for (let i = 1; i < 4096; i++) assert.ok(prepareGeneration({ prompt, opId: String(i) }, backend).run);
-  assert.equal(prepareGeneration({ prompt, opId: 'B' }, backend).immediate.status, 'OPERATION_CACHE_FULL');
-  assert.equal(prepareGeneration({ prompt, opId: 'A' }, backend).immediate.status, 'OPERATION_IN_PROGRESS');
+  for (let i = 1; i < 4096; i++) assert.ok(prepareGeneration({ target: 'chrome', prompt, opId: String(i) }, backend).run);
+  assert.equal(prepareGeneration({ target: 'chrome', prompt, opId: 'B' }, backend).immediate.status, 'OPERATION_CACHE_FULL');
+  assert.equal(prepareGeneration({ target: 'chrome', prompt, opId: 'A' }, backend).immediate.status, 'OPERATION_IN_PROGRESS');
   assert.equal((await held.run()).status, 'ACCOUNT_UNCONFIRMED');
-  assert.ok(prepareGeneration({ prompt, opId: 'A' }, backend).run);
-  assert.ok(prepareGeneration({ prompt, opId: 'B' }, {}).run);
+  assert.ok(prepareGeneration({ target: 'chrome', prompt, opId: 'A' }, backend).run);
+  assert.ok(prepareGeneration({ target: 'chrome', prompt, opId: 'B' }, {}).run);
 });
 
 
@@ -265,7 +265,7 @@ test('unsupported video, overrides, malformed inputs and no user binding never t
     ['generate_image', { prompt, maxPlanCredits: -1 }, 'INVALID_ARGUMENT'],
     ['generate_image', { prompt, maxPlanCredits: 1.5 }, 'INVALID_ARGUMENT'],
     ['generate_image', { prompt, maxPlanCredits: '1' }, 'INVALID_ARGUMENT'],
-    ['generate_image', { prompt }, 'ACCOUNT_UNCONFIRMED'],
+    ['generate_image', { target: 'chrome', prompt }, 'ACCOUNT_UNCONFIRMED'],
     ['open', { profileDir: 'Default' }, 'INVALID_ARGUMENT'],
     ['status', { debugPort: 9333 }, 'INVALID_ARGUMENT'],
   ]) {
@@ -416,7 +416,7 @@ function transaction(overrides = {}) {
     output: dir => dir, now: () => now, delay: async ms => { now += ms; },
     download: async (_, dir, ratio, click) => { await click(); return { dir, ratio }; },
   };
-  return { log, run: (args = {}) => runFlow('generate_image', { prompt, ...args }, deps) };
+  return { log, run: (args = {}) => runFlow('generate_image', { target: 'chrome', prompt, ...args }, deps) };
 }
 
 test('mismatch, unconfirmed account, existing project or uncertain settings block before submission', async () => {

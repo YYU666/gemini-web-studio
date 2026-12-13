@@ -52,7 +52,8 @@ function startUIA() {
 }
 
 export async function routeGemini(operation, args = {}, cfg = loadConfig(), options = {}) {
-  const { target = 'chrome' } = cfg;
+  // An old storage template may still specify chrome. Require per-call opt-in.
+  const target = !Object.hasOwn(cfg, 'target') || cfg.target === 'chrome' ? 'ego' : cfg.target;
   const selected = args.target === undefined ? (operation === 'read_active' ? 'desktop' : target) : args.target;
   if (operation === 'read_active' && selected !== 'desktop') return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
   if (!['desktop', 'chrome', 'ego'].includes(selected)) return { ok: false, status: 'INVALID_TARGET', submitted: false };

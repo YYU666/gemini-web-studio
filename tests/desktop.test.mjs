@@ -51,21 +51,26 @@ function fixture(t, responses = {}) {
   return { cfg, calls, run, options, closed: () => closed };
 }
 
-test('legacy routing remains Chrome and explicit target overrides config both ways', async (t) => {
+test('missing targets and legacy Chrome defaults stay on ego, explicit targets override config', async (t) => {
   const { cfg, options, calls } = fixture(t);
   const chromeCalls = [];
   options.chrome = Object.fromEntries(['ask', 'status', 'open'].map((op) => [op, async (args) => {
     chromeCalls.push([op, args]); return { status: 'READY', chromeRunning: true, hasInput: true, legacy: true };
   }]));
   for (const op of ['status', 'open', 'ask']) {
-    assert.equal((await routeGemini(op, {}, {}, options)).legacy, true);
+    options.ego = { cli: () => { throw Object.assign(Error(), { status: 'EGO_NOT_RUNNING' }); } };
+    for (const config of [{}, { target: 'chrome' }]) {
+      const result = await routeGemini(op, {}, config, options);
+      assert.equal(result.backend, 'ego-gemini');
+      assert.equal(result.status, 'EGO_NOT_RUNNING');
+    }
     assert.equal((await routeGemini(op, { target: 'chrome' }, cfg, options)).backend, 'chrome-cdp');
   }
   assert.equal((await routeGemini('status', { target: 'desktop' }, { target: 'chrome' }, options)).backend, 'windows-uia');
   assert.equal((await routeGemini('ask', { target: 'desk' }, cfg, options)).status, 'INVALID_TARGET');
   assert.equal((await routeGemini('ask', { skill: example.skill }, {}, options)).status, 'DESKTOP_SKILL_ONLY');
   assert.equal((await routeGemini('ask', example, cfg, { ...options, platform: 'linux' })).status, 'DESKTOP_WINDOWS_ONLY');
-  assert.equal(chromeCalls.length, 6);
+  assert.equal(chromeCalls.length, 3);
   assert.equal(calls.length, 1);
 });
 

@@ -333,7 +333,7 @@ test('dynamic configuration overrides legacy env and CLI connects only to fixtur
   assert.equal(loadConfig().chrome.debugPort, 9333);
 
   const stub = 'data:text/javascript,' + encodeURIComponent('globalThis.fetch = async () => { throw Error("Fixture: no Chrome"); };');
-  const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gemini_web_status' } };
+  const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gemini_web_status', arguments: { target: 'chrome' } } };
   const child = spawnSync(process.execPath, ['--import', stub, 'mcp/server.mjs', '--host', 'default', '--config', cliConfig], {
     input: JSON.stringify(call) + '\n', encoding: 'utf8',
     env: { ...process.env, GEMINI_WEB_STUDIO_HOST: 'codex', GEMINI_WEB_STUDIO_CONFIG: envConfig },

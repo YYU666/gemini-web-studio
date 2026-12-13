@@ -124,7 +124,7 @@ export async function flowUI(action, state = {}, operation) {
   function entitlement(root) {
     const active = one(all(currentSelector, root));
     if (!active || email(active.innerText) !== identity) return fail('ACCOUNT_UNCONFIRMED');
-    if (shared && !/^mu\b/im.test(active.innerText.split('\n').filter(s => !s.includes('@')).join('\n'))) {
+    if ((shared || state.references) && !/^mu\b/im.test(active.innerText.split('\n').filter(s => !s.includes('@')).join('\n'))) {
       return fail('ACCOUNT_UNCONFIRMED');
     }
     const field = one(all('[data-current-plan],.current-plan,flow-current-plan,dt,' +
@@ -177,7 +177,7 @@ export async function flowUI(action, state = {}, operation) {
       if (!Number.isFinite(oneCheckedAt) || Date.now() < oneCheckedAt || Date.now() - oneCheckedAt > 2500) return fail('ULTRA_UNCONFIRMED');
       operation.header = avatar;
       operation.href = location.href;
-      operation.observer = new MutationObserver(() => { operation.changed = true; });
+      operation.observer ??= new MutationObserver(() => { operation.changed = true; });
       operation.observer.observe(avatar, { attributes: true, attributeFilter: ['aria-label'] });
       return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'),
         planBalance: 0, oneVerified: true };
@@ -219,6 +219,118 @@ export async function flowUI(action, state = {}, operation) {
   const track = operation?.settings;
   const sameSource = () => track && track.editor === editor && track.composer === composer &&
     track.trigger === trigger && track.project === id && track.href === location.href && composer.contains(trigger);
+  if (state.references) {
+    const refs = state.references;
+    const bad = () => fail('REFERENCE_UNVERIFIED');
+    const pending = () => fail('REFERENCE_PENDING');
+    const rootSelector = 'flow-reference-images,[data-reference-images],[aria-label="Reference images"],[aria-label="參考圖片"]';
+    const chipSelector = 'flow-reference-image,[data-reference-image]';
+    const root = one([...document.querySelectorAll(rootSelector)]);
+    const input = one([...document.querySelectorAll('input[type=file]')]);
+    const chips = () => [...document.querySelectorAll(chipSelector)];
+    const images = () => [...composer.querySelectorAll('img')];
+    const failed = () => document.querySelector('[data-upload-state="failed"],[data-upload-state="error"],[aria-invalid=true]') ||
+      /(?:failed|error|couldn.t|失敗|失败)/i.test(alerts + ' ' + text(root));
+    const busy = () => document.querySelector('progress,[role=progressbar],[aria-busy=true],[data-upload-state="uploading"]');
+    const ref = operation?.reference;
+    const source = () => sameSource() && editor.isConnected && composer.isConnected && avatar.isConnected &&
+      identity === email(avatar.ariaLabel) && !operation.changed && !operation.reference?.changed &&
+      track.href === location.href && trigger.isConnected && !editor.contains(input) &&
+      one([...document.querySelectorAll('flow-prompt-box')]) === composer &&
+      one(all('[role=textbox][contenteditable=true]')) === editor &&
+      root && root.isConnected && visible(root) && root.closest('flow-prompt-box') === composer &&
+      !editor.contains(root) && !root.closest('form,header,aside,[role=dialog],flow-grid-tile-container') &&
+      one([...document.querySelectorAll(rootSelector)]) === root &&
+      input && input.isConnected && input.closest(rootSelector) === root &&
+      one([...document.querySelectorAll('input[type=file]')]) === input &&
+      !input.form && !input.hasAttribute('form') && !input.hasAttribute('formaction') && !input.hasAttribute('capture') &&
+      !input.closest('button,a,[role=button],[role=dialog],header,aside,[inert],[aria-disabled=true]') &&
+      !input.webkitdirectory && !input.matches(':disabled') && usable(input) &&
+      (refs.length === 1 || input.multiple) && input.type === 'file' &&
+      input.accept.split(',').every(t => /^(?:image\/(?:\*|png|jpeg|webp)|\.(?:png|jpe?g|webp))$/i.test(t.trim())) &&
+      input.accept.split(',').some(t => /^(?:image\/(?:\*|png)|\.png)$/i.test(t.trim())) &&
+      !failed();
+    if (!operation || !track || !sameSource() || cost !== 0 || maxPlanCredits !== 0 || !expectedQuote ||
+        !['https://flow.google.com/project/' + id, 'https://flow.google.com/project/' + id + '/'].includes(location.href) ||
+        !source()) return bad();
+    if (action === 'referenceInput') {
+      const ready = () => source() && !busy() && !chips().length && !images().length && !input.files.length &&
+        !editor.textContent.trim() && track.closed && !track.overlay.isConnected && !overlays().length &&
+        !all('flow-credit-cost-label').length && !all('video,flow-grid-tile-container').length &&
+        !all('img').some(img => img.naturalWidth >= 256 && !img.closest('header')) &&
+        /Start creating or drop media|開始建立或將媒體拖曳到這裡/i.test(document.body.innerText) &&
+        standard() && (!operation.header || (operation.header === avatar && Date.now() >= oneCheckedAt &&
+          Date.now() - oneCheckedAt <= 2500));
+      if (ref || !ready()) return bad();
+      const capture = event => {
+        if (!event.isTrusted || r.files || chips().length || images().length) r.changed = true;
+        r.files = Array.from(input.files);
+      };
+      const observer = new MutationObserver(() => { r.changed = true; });
+      const r = operation.reference = { root, input, avatar, ready,
+        dispose() { input.removeEventListener('input', capture, true); observer.disconnect(); }, observer };
+      input.addEventListener('input', capture, true);
+      observer.observe(avatar, { attributes: true, attributeFilter: ['aria-label'] });
+      observer.observe(input, { attributes: true, attributeFilter: ['type','accept','multiple','form','webkitdirectory','capture'] });
+      return ok;
+    }
+    if (!ref || ref.changed || ref.avatar !== avatar || ref.root !== root || ref.input !== input) return bad();
+    const files = ref.files;
+    if (!files || files.length !== refs.length || files.some((file, i) =>
+      file.name !== refs[i].name || file.size !== refs[i].bytes || file.type !== 'image/png') ||
+      (input.files.length && (input.files.length !== files.length || files.some((f,i) => input.files[i] !== f)))) return bad();
+    const items = chips();
+    const thumbs = images();
+    if (items.length > refs.length || thumbs.length > refs.length || items.some(el => !root.contains(el)) ||
+        thumbs.some(el => !root.contains(el))) return bad();
+    if (ref.items?.some((item, i) => item !== items[i]) || ref.thumbs?.some((img, i) => img !== thumbs[i])) return bad();
+    ref.items = items;
+    ref.thumbs = thumbs;
+    if (busy() || items.length < refs.length || thumbs.length < refs.length) {
+      return action === 'references' && !ref.mounted ? pending() : bad();
+    }
+    for (let i = 0; i < refs.length; i++) {
+      const item = items[i], thumb = thumbs[i];
+      const status = item.dataset.uploadState;
+      if (thumb.closest(chipSelector) !== item || !visible(item) || !visible(thumb) ||
+          !thumb.isConnected || !item.isConnected || item.dataset.fileName !== refs[i].name ||
+          (thumb.dataset.fileName && thumb.dataset.fileName !== refs[i].name)) return bad();
+      if (status === 'pending' || !thumb.complete) return action === 'references' && !ref.mounted ? pending() : bad();
+      if (!['ready','complete','uploaded'].includes(status) || !thumb.naturalWidth || !thumb.naturalHeight || !thumb.currentSrc) return bad();
+      const previous = ref.mounted?.[i];
+      if (previous && (previous.item !== item || previous.thumb !== thumb || previous.src !== thumb.currentSrc)) return bad();
+    }
+    if (!ref.mounted) {
+      if (action !== 'references') return bad();
+      ref.mounted = thumbs.map((thumb,i) => ({ item: items[i], thumb, src: thumb.currentSrc }));
+      ref.observer.observe(root, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['data-upload-state','data-file-name','src','srcset','aria-invalid','aria-busy'] });
+      for (const [i,file] of files.entries()) {
+        const bytes = await file.arrayBuffer();
+        const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+          n => n.toString(16).padStart(2, '0')).join('');
+        if (hash !== refs[i].hash) return bad();
+        // Verify actual image pixels as well as the one-use upload name.
+        // A tainted canvas or an unverifiable transformed preview fails closed.
+        const bitmap = await createImageBitmap(file);
+        try {
+          const thumb = thumbs[i];
+          if (bitmap.width !== thumb.naturalWidth || bitmap.height !== thumb.naturalHeight) return bad();
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          const pixels = picture => {
+            ctx.clearRect(0, 0, bitmap.width, bitmap.height);
+            ctx.drawImage(picture, 0, 0);
+            return ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+          };
+          const a = pixels(bitmap), b = pixels(thumb);
+          for (let j = 0; j < a.length; j++) if (a[j] !== b[j]) return bad();
+        } finally { bitmap.close(); }
+      }
+      if (ref.changed || !source() || busy()) return bad();
+    }
+    if (action === 'references') return ok;
+  }
   if (action === 'settings') {
     if (!operation) return click(trigger);
     if (!trigger?.matches('button.settings-trigger-button[cdkoverlayorigin]')) {
@@ -301,6 +413,8 @@ export async function flowUI(action, state = {}, operation) {
     if (credits && (!Number.isSafeInteger(current.planBalance) || current.planBalance < credits)) return fail('PLAN_CREDITS_UNVERIFIED');
   }
   const media = all('img').filter(e => e.naturalWidth >= 256 && e.naturalHeight >= 256 &&
+    !operation?.reference?.mounted?.some(m => m.thumb === e && m.src === e.currentSrc &&
+      operation.reference.root.contains(e) && m.item === e.closest('flow-reference-image,[data-reference-image]')) &&
     !e.closest('header,[role=dialog],a[aria-label^="Google Account"]'));
   if (action === 'insert' || action === 'submit') {
     const icon = aspectRatio === '1:1' ? /\bcrop_(?:square|1_1)\b/ : new RegExp('\\bcrop_' + aspectRatio.replace(':', '_') + '\\b');
@@ -318,7 +432,7 @@ export async function flowUI(action, state = {}, operation) {
     if (editor.innerText.trim() !== prompt || editor.querySelector('img,video,[contenteditable=false]')) return fail('INPUT_INCOMPLETE');
     if (!Number.isSafeInteger(cost) || cost < 0 || cost > maxPlanCredits || (cost > 0 &&
         (!Number.isSafeInteger(planBalance) || planBalance < cost))) return fail('PLAN_CREDITS_UNVERIFIED');
-    if (ego) {
+    if (ego || state.references) {
       if (!track?.reopened || !track.price || maxPlanCredits !== 0 || cost !== 0 ||
           !submit.isConnected || !editor.isConnected || !track.price.isConnected ||
           (track.target && (track.target !== submit || track.avatar !== avatar))) return fail('SUBMIT_CHANGED');

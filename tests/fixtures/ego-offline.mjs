@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { crc32, deflateSync } from 'node:zlib';
+import { png } from './png.mjs';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { FLOW_HOME } from '../../mcp/flow-browser.mjs';
@@ -48,7 +48,7 @@ function makeSpace(name) {
     tabs.push(tab);
     return {
       label, spaceId, targetId: tab.targetId, url: () => tab.url,
-      goto(target) { tab.url = target; },
+      goto(target) { tab.url = new URL(target).href; },
       snapshot: () => '',
       events() {
         if (label === 'p1' && log.at(-1) === 'submit') {
@@ -74,6 +74,7 @@ function makeSpace(name) {
         return { saveAs(path) { log.push('saveAs'); writeFileSync(path, png()); } };
       },
       evaluate(fn, data) {
+        if (fn.name === 'flowIdle') return scenario !== 'login';
         if (fn.name === 'flowUI') {
           const [action] = data;
           log.push(action);
@@ -99,12 +100,25 @@ function makeSpace(name) {
         assert.fail('unexpected evaluation');
       },
       cdp(method, params) {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId: 'loader', url: tab.url } } };
+        if (method === 'DOM.setFileInputFiles') {
+          assert.equal(label, 'p1');
+          assert.equal(params.objectId, 'pinned');
+          assert.equal(params.files.length, 3);
+          assert.ok(params.files.every(f => existsSync(f) && !f.includes('private-name')));
+          log.push('upload');
+          return {};
+        }
+        if (params.functionDeclaration?.includes('this.reference?.ready')) {
+          return { result: { objectId: 'pinned', subtype: 'node' } };
+        }
         if (method === 'Runtime.evaluate') return { result: { objectId: 'test' } };
         if (!params.arguments) return {};
         assert.ok(!params.functionDeclaration.includes(prompt));
         if (label === 'p2') return { result: { value: scenario === 'badplan' ||
           (injected && scenario === 'plan-change') ? 'ULTRA_UNCONFIRMED' : 'OK' } };
         const [action, state] = params.arguments.map(a => a.value);
+        if (state.references) assert.ok(!JSON.stringify(state).includes(home) && !JSON.stringify(state).includes('private-name'));
         log.push(action);
         let value = { status: 'OK' };
         if (action === 'verify') value = state.oneCheckedAt ? { ...value, oneVerified: true } : { status: 'ONE_REQUIRED' };
@@ -126,7 +140,7 @@ function makeSpace(name) {
   const p = page('p1');
   const task = {
     name, spaceId, ownership: 'agent', tabs: inspectTabs, page: () => p, newPage: () => page('p2'),
-    finish({ keep }) { assert.deepEqual(keep, []); log.push('finish'); },
+    finish({ keep }) { assert.deepEqual(keep, []); log.push('finish'); spaces.delete(name); },
   };
   spaces.set(name, task);
   return task;
@@ -150,6 +164,7 @@ assert.deepEqual(log, ['insert', 'send', 'finish']);
 const generate = (opId, target = 'ego') => runFlow('generate_image', { target, prompt, opId, outputDir: home }, backend);
 if (process.platform === 'win32') {
   for (const [key, status] of [['login', 'AUTH_REQUIRED'], ['badplan', 'ULTRA_UNCONFIRMED'], ['changed', 'COST_CHANGED']]) {
+    spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;
     log.length = 0;
     const result = await generate(key);
@@ -162,6 +177,7 @@ if (process.platform === 'win32') {
   for (const key of ['project-switch', 'one-challenge', 'flow-pending', 'one-pending',
     'tab-replaced', 'plan-change', 'account-replaced', 'price-replaced', 'quote-change', 'moved',
     'late-project-switch', 'late-one-challenge', 'late-flow-pending', 'late-one-pending']) {
+    spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;
     log.length = 0;
     const result = await generate(key);
@@ -181,6 +197,7 @@ if (process.platform === 'win32') {
     assert.equal(sample.submission, 'not_sent', sample.key);
     assert.equal(sample.lock, false, sample.key);
   }
+  spaces.delete('GWS-flow');
   scenario = 'success';
   log.length = 0;
   const success = await generate('once');
@@ -194,6 +211,26 @@ if (process.platform === 'win32') {
   console.log(JSON.stringify({ key: 'normal', click: 1, submitted: success.submitted, status: success.status }));
   assert.ok(log.indexOf('details') < log.indexOf('original'));
   assert.deepEqual(log.slice(-4), ['download', 'original', 'saveAs', 'finish']);
+  const referenceImages = [0,1,2].map(i => {
+    const path = join(home, 'private-name-' + i + '.png');
+    writeFileSync(path, png(i));
+    return path;
+  });
+  const withImages = opId => runFlow('generate_image', { prompt, opId, outputDir: home, referenceImages }, backend);
+  for (const key of ['late-one-pending', 'late-flow-pending', 'price-replaced', 'account-replaced', 'success']) {
+    spaces.delete('GWS-flow');
+    scenario = key;
+    log.length = 0;
+    const result = await withImages('images-' + key);
+    assert.equal(result.backend, 'ego-flow');
+    assert.equal(result.submitted, key === 'success', JSON.stringify(result));
+    assert.equal(log.filter(k => k === 'upload').length, 1, JSON.stringify(result));
+    assert.ok(log.indexOf('upload') < log.indexOf('references') && log.indexOf('references') < log.lastIndexOf('verify'));
+    assert.equal(log.filter(k => k === 'click').length, Number(key === 'success'));
+    assert.equal(existsSync(lock), false);
+    if (key === 'success') assert.equal(result.finished, true);
+    console.log(JSON.stringify({ references: 3, key, status: result.status, submitted: result.submitted }));
+  }
   scenario = 'disconnect';
   log.length = 0;
   const unknown = await generate('lost');
@@ -208,17 +245,3 @@ if (process.platform === 'win32') {
   console.log(JSON.stringify({ key: 'lost', click: 1, submitted: unknown.submitted, submission: unknown.submission, lock: existsSync(lock) }));
 }
 console.log('offline passed', process.platform);
-
-function png() {
-  function chunk(name, data) {
-    const bytes = Buffer.concat([Buffer.from(name), data]);
-    const block = Buffer.alloc(bytes.length + 8);
-    block.writeUInt32BE(data.length);
-    bytes.copy(block, 4);
-    block.writeUInt32BE(crc32(bytes), bytes.length + 4);
-    return block;
-  }
-  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'),
-    chunk('IHDR', Buffer.from('00000200000002000802000000', 'hex')),
-    chunk('IDAT', deflateSync(Buffer.alloc(512 * (512 * 3 + 1)))), chunk('IEND', Buffer.alloc(0))]);
-}
