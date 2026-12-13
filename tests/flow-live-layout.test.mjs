@@ -72,10 +72,10 @@ function studio() {
   const submit = node('', '開始生成');
   const radio = ['image 圖片', '1k', 'x 1'].map(t => ({ ...node(t), ariaChecked: 'true' }));
   const ratio = node('16:9', '顯示比例：16:9');
-  const composer = { ...node(), contains: e => e === trigger || e === submit };
+  const composer = { ...node(), contains: e => e === trigger || e === s.submit };
   const editor = { ...node('A quiet lake'), closest: q => q === 'flow-prompt-box' ? composer : null };
   const price = node('生成內容會使用 0 點');
-  const content = { ...node(), contains: e => [price, ratio, ...radio].includes(e) };
+  const content = { ...node(), contains: e => [s.price, ratio, ...radio].includes(e) };
   const badge = node('ULTRA');
   const info = { ...node('mu\n' + user + '\nULTRA'), querySelectorAll: q =>
     ({ '.user-email': [node(user)], '.user-name': [node('mu')], '.account-badge': [badge],
@@ -85,7 +85,7 @@ function studio() {
   const dialog = { ...node('切換帳戶\n' + user), closest: q => q === 'flow-account-panel' ? node() : null,
     querySelectorAll: q => ({ '.user-info-container': [info], a: [link], button: [node('close')] })[q] || [] };
   const params = { account, shared: true, aspectRatio: '16:9', project: 'fresh' };
-  const s = { header, editor, price, link, badge, content, radio, params, dialog, editors: [editor], panes: [],
+  const s = { header, editor, price, submit, link, badge, content, radio, params, dialog, editors: [editor], panes: [],
     operation: {}, location: new URL('https://flow.google.com/project/fresh') };
   trigger.click = () => {
     if (s.panes.length) s.panes.pop().isConnected = false;
@@ -93,11 +93,11 @@ function studio() {
   };
   const document = { body: { innerText: '開始建立或將媒體拖曳到這裡' }, elementFromPoint: () => ({}),
     querySelectorAll: q => ({
-      'button,[role=button],a': [header, trigger, submit, ratio, node('spark_off', 'Flow 代理')],
+      'button,[role=button],a': [s.header, trigger, s.submit, ratio, node('spark_off', 'Flow 代理')],
       '[role=dialog],[role=alertdialog]': s.panel ? [dialog] : [],
       '[role=textbox][contenteditable=true]': s.editors, 'flow-prompt-box': [composer],
       '.cdk-overlay-pane > flow-prompt-box-settings.settings-content-overlay': s.panes,
-      'flow-credit-cost-label': s.panes.length ? [price] : [], '[role=radio]': radio,
+      'flow-credit-cost-label': s.panes.length ? [s.price] : [], '[role=radio]': radio,
     })[q] || [] };
   s.run = action => runInNewContext('(' + flowUI + ')(action,params,operation)', { ...env, ...s, action, document });
   s.first = async () => {
@@ -165,6 +165,27 @@ test('CDK fresh pane reopens, binds price and parameters, stops on last-step cha
     const reply = await s.run('submit');
     assert.equal('x' in reply || 'y' in reply, !change);
     assert.equal(reply.status === 'OK', !change);
+  }
+});
+
+test('ego re-locates the same live submit target and rejects post-location DOM changes', async () => {
+  for (const change of [
+    null, s => { s.header = { ...s.header }; }, s => { s.price = { ...s.price }; },
+    s => { s.price.innerText = '生成內容會使用 1 點'; }, s => { s.submit = { ...s.submit }; },
+    s => { s.submit.disabled = true; }, s => { s.editors[0] = { ...s.editor }; },
+    s => { s.radio[2].ariaChecked = 'false'; }, s => { s.submit.contains = () => false; },
+  ]) {
+    const s = studio();
+    s.params.ego = true;
+    await s.first();
+    assert.equal((await s.run('settings')).status, 'OK');
+    assert.equal((await s.run('check')).status, 'OK');
+    const located = await s.run('submit');
+    assert.ok(Number.isFinite(located.x) && Number.isFinite(located.y));
+    change?.(s);
+    const fresh = await s.run('submit');
+    assert.equal(fresh.status === 'OK', !change);
+    assert.equal('x' in fresh || 'y' in fresh, !change);
   }
 });
 

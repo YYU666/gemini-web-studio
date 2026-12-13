@@ -240,6 +240,7 @@ export async function runOnce(action, args, {
     state.prompt = prompt;
     await steps('insert', 'settings', 'check');
     Object.assign(base, { model: 'Nano Banana 3', outputs: 1, quotedCredits: state.cost, aspectRatio });
+    if (ego) proof ??= await session.openProof(session, account);
     if (proof) state.oneCheckedAt = await proof.verify();
     check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
     const { x, y } = await perform('submit');
@@ -250,14 +251,20 @@ export async function runOnce(action, args, {
     // The composer can leave a draft after HTMLElement.click(). Perform one
     // normal mouse gesture on the verified button, with no fallback or retry.
     const pointer = { x, y, button: 'left', clickCount: 1 };
-    if (ego) await session.submit(x, y, () => {
-      remaining();
-      check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
-      check(operation.valid() && (!proof || (proof.valid() &&
-        Date.now() - state.oneCheckedAt <= 2500)), 'ULTRA_UNCONFIRMED');
-      submission = 'unknown';
-    });
-    else {
+    if (ego) {
+      // Re-read both retained objects after locating. A moved target is not
+      // permission to click at either the old or the new position.
+      state.oneCheckedAt = await proof.verify();
+      const fresh = await perform('submit');
+      check(fresh.x === x && fresh.y === y && state.cost === 0, 'SUBMIT_CHANGED');
+      await session.submit(fresh.x, fresh.y, operation, proof, state.project, () => {
+        remaining();
+        check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
+        const age = Date.now() - state.oneCheckedAt;
+        check(operation.valid() && proof.valid() && age >= 0 && age <= 2500, 'ULTRA_UNCONFIRMED');
+        submission = 'unknown';
+      });
+    } else {
       submission = 'unknown';
       await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...pointer }, timeout);
       await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', buttons: 0, ...pointer }, timeout);

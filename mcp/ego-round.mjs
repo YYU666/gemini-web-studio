@@ -29,6 +29,8 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   const id = task.spaceId;
   check(Number.isSafeInteger(id) && (!finishing || id === spaceId) && task.name === name, 'EGO_SPACE_MISMATCH');
   const labels = new Set(['p1']);
+  // Tab identities are meaningful only within this generation round.
+  const targets = new Map();
   let stopped;
   async function guard(page) {
     if (stopped) throw stopped;
@@ -41,6 +43,15 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       const tabs = await task.tabs();
       check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
         tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED');
+      if (action === 'generate_image') {
+        const tab = tabs.find(t => t.label === page.label);
+        check(new Set(tabs.map(t => t.label)).size === labels.size &&
+          new Set(tabs.map(t => t.targetId)).size === labels.size &&
+          typeof tab.targetId === 'string' && tab.targetId &&
+          (!targets.has(page) || targets.get(page) === tab.targetId) &&
+          (page.targetId === undefined || page.targetId === tab.targetId), 'EGO_PAGE_CHANGED');
+        targets.set(page, tab.targetId);
+      }
     } catch (error) {
       stopped = error;
       throw error;
@@ -79,12 +90,18 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   return scope;
 }
 
-async function siteCheck(scope, p, origin) {
+async function siteCheck(scope, p, origin, exact = false) {
   const url = new URL(await scope.step(p, () => p.url()));
   if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED');
   if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED');
-  return url.origin + url.pathname;
+  return exact ? url.href : url.origin + url.pathname;
+}
+
+// A scheduled or started navigation can leave the previous URL visible.
+function noNavigation(events) {
+  check(Array.isArray(events) && events.every(event => typeof event?.method === 'string' &&
+    !/^Page\.(?:frameNavigated|navigatedWithinDocument|frameStartedNavigating|frameScheduledNavigation|frameRequestedNavigation|frameStartedLoading|frameDetached|documentOpened)$/.test(event.method)), 'PAGE_CHANGED');
 }
 
 // A retained object is needed for strict DOM node identity across the two
@@ -92,20 +109,26 @@ async function siteCheck(scope, p, origin) {
 async function operation(scope, p, origin, fn) {
   const adapter = new EventEmitter();
   const step = f => scope.step(p, f);
-  await siteCheck(scope, p, origin);
+  const initial = await siteCheck(scope, p, origin, true);
   await step(() => p.events());
   adapter.send = async (method, data, timeout = 8000) => {
     check(['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
-    await siteCheck(scope, p, origin);
+    check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
     const reply = await step(() => p.cdp(method, data, { timeout }));
-    for (const event of await step(() => p.events())) {
-      if (['Page.frameNavigated', 'Page.navigatedWithinDocument'].includes(event.method)) {
-        adapter.emit(event.method, event.params);
-      }
-    }
+    noNavigation(await step(() => p.events()));
     return reply;
   };
-  return pageOperation(adapter, fn);
+  const invoke = await pageOperation(adapter, fn);
+  invoke.finalCheck = async project => {
+    await scope.guard(p);
+    const href = await p.url();
+    const allowed = origin === FLOW ? [FLOW + '/project/' + project, FLOW + '/project/' + project + '/'] :
+      [one + '/', one + '/?g1_landing_page=1'];
+    check(invoke.valid() && initial === href && allowed.includes(href),
+      origin === FLOW ? 'PROJECT_CHANGED' : 'ULTRA_UNCONFIRMED');
+    noNavigation(await p.events());
+  };
+  return invoke;
 }
 
 async function openProof(scope, account) {
@@ -116,6 +139,7 @@ async function openProof(scope, account) {
   const valid = () => inspect.valid() && Date.now() - started <= 60000;
   return {
     valid,
+    finalCheck: inspect.finalCheck,
     async verify() {
       check(valid(), 'ULTRA_UNCONFIRMED');
       const status = await inspect([account]);
@@ -174,10 +198,14 @@ export function flowRuntime(scope) {
     ui: (action, state) => step(() => p.evaluate(flowUI, [action, state])),
     operation: fn => operation(scope, p, FLOW, fn),
     openProof: (_, account) => openProof(scope, account),
-    submit: (x, y, validate) => step(() => {
+    async submit(x, y, operation, proof, project, validate) {
+      // Drain both Page queues after the last DOM reads. No more asynchronous
+      // work between this barrier and dispatching the single gesture.
+      await Promise.all([operation.finalCheck(project), proof.finalCheck()]);
+      check(typeof p.mouse?.click === 'function', 'SUBMIT_DISABLED');
       validate();
       return p.mouse.click(x, y, { label: 'Submit one verified image' });
-    }),
+    },
   };
   return {
     ego: true,

@@ -28,13 +28,35 @@ let scenario = '', sent = false;
 function makeSpace(name) {
   const spaceId = spaces.size + 1;
   const tabs = [];
+  let locations = 0, injected = false;
+  // Inject at the first guard after either locate has returned coordinates
+  // and drained its own event queue, but before the mouse gesture.
+  function inspectTabs() {
+    if (locations === (scenario.startsWith('late-') ? 2 : 1) && !injected) {
+      injected = true;
+      log.push('injected');
+      if (scenario === 'project-switch' || scenario === 'late-project-switch') tabs[0].url = 'https://flow.google.com/project/other';
+      if (scenario === 'one-challenge' || scenario === 'late-one-challenge') tabs[1].url = 'https://accounts.google.com/challenge';
+      if (scenario === 'flow-pending' || scenario === 'late-flow-pending') tabs[0].events.push({ method: 'Page.frameStartedNavigating' });
+      if (scenario === 'one-pending' || scenario === 'late-one-pending') tabs[1].events.push({ method: 'Page.frameScheduledNavigation' });
+      if (scenario === 'tab-replaced') tabs[1].targetId = 'other';
+    }
+    return tabs;
+  }
   function page(label) {
-    let url;
-    tabs.push({ label, openedBy: 'agent' });
+    const tab = { label, openedBy: 'agent', targetId: spaceId + ':' + label, events: [] };
+    tabs.push(tab);
     return {
-      label, spaceId, url: () => url,
-      goto(target) { url = target; },
-      snapshot: () => '', events: () => [],
+      label, spaceId, targetId: tab.targetId, url: () => tab.url,
+      goto(target) { tab.url = target; },
+      snapshot: () => '',
+      events() {
+        if (label === 'p1' && log.at(-1) === 'submit') {
+          locations++;
+          log.push('located');
+        }
+        return tab.events.splice(0);
+      },
       close() { assert.equal(label, 'p2'); tabs.pop(); },
       keyboard: {
         press: key => log.push(key),
@@ -56,38 +78,46 @@ function makeSpace(name) {
           const [action] = data;
           log.push(action);
           if (action === 'status') return { status: scenario === 'login' ? 'AUTH_REQUIRED' : 'SIGNED_IN' };
-          if (action === 'new') return { status: 'OK', existing: [] };
+          if (action === 'new') {
+            tab.url = 'https://flow.google.com/project/new';
+            return { status: 'OK', existing: [] };
+          }
           if (action === 'project') return { status: 'OK', project: 'new' };
           assert.fail(action);
         }
         if (fn.name === 'geminiIdentity') return 'OK';
         if (typeof fn === 'function') return data.includes(prompt);
         assert.ok(!fn.includes(prompt));
-        if (fn.includes('return { status, href, title')) return { status: 'READY', href: url, hasInput: true, currentModel: 'Neon High' };
+        if (fn.includes('return { status, href, title')) return { status: 'READY', href: tab.url, hasInput: true, currentModel: 'Neon High' };
         if (fn.includes('UNSENT_DRAFT')) return null;
         if (fn.includes('function toMd')) return sent ?
           { count: 1, text: '| A | B |\n|---|---|\n| 1 | 2 |', isGenerating: false } : { count: 0, text: '' };
         if (fn.includes('el.focus()')) return true;
         if (fn.includes('sendBtn.click()')) { sent = true; log.push('send'); return true; }
         if (fn.includes("return 'continued'")) return 'none';
-        if (fn === 'location.href') return url;
+        if (fn === 'location.href') return tab.url;
         assert.fail('unexpected evaluation');
       },
       cdp(method, params) {
         if (method === 'Runtime.evaluate') return { result: { objectId: 'test' } };
         if (!params.arguments) return {};
         assert.ok(!params.functionDeclaration.includes(prompt));
-        if (label === 'p2') return { result: { value: scenario === 'badplan' ? 'ULTRA_UNCONFIRMED' : 'OK' } };
+        if (label === 'p2') return { result: { value: scenario === 'badplan' ||
+          (injected && scenario === 'plan-change') ? 'ULTRA_UNCONFIRMED' : 'OK' } };
         const [action, state] = params.arguments.map(a => a.value);
         log.push(action);
         let value = { status: 'OK' };
         if (action === 'verify') value = state.oneCheckedAt ? { ...value, oneVerified: true } : { status: 'ONE_REQUIRED' };
         if (action === 'check') value = { ...value, credits: 0, quote: '0 credits' };
         if (action === 'submit') {
+          const changed = { 'account-replaced': 'ACCOUNT_UNCONFIRMED', 'price-replaced': 'SETTINGS_UNVERIFIED',
+            'quote-change': 'COST_CHANGED' }[scenario];
+          if (injected && changed) return { result: { value: { status: changed } } };
           assert.equal(state.expectedQuote, '0 credits');
           assert.equal(state.prompt, prompt);
           value = scenario === 'changed' ? { status: 'COST_CHANGED' } : { ...value, x: 5, y: 10 };
         }
+        if (action === 'submit' && injected && scenario === 'moved') value.x++;
         if (action === 'result') value = { ...value, asset: 'image', needsDetails: true, x: 2, y: 3 };
         return { result: { value } };
       },
@@ -95,7 +125,7 @@ function makeSpace(name) {
   }
   const p = page('p1');
   const task = {
-    name, spaceId, ownership: 'agent', tabs: () => tabs, page: () => p, newPage: () => page('p2'),
+    name, spaceId, ownership: 'agent', tabs: inspectTabs, page: () => p, newPage: () => page('p2'),
     finish({ keep }) { assert.deepEqual(keep, []); log.push('finish'); },
   };
   spaces.set(name, task);
@@ -128,27 +158,54 @@ if (process.platform === 'win32') {
     assert.ok(!log.includes('click') && !log.includes('finish') && !existsSync(lock));
     if (key === 'changed') assert.equal(log.filter(x => x === 'check').length, 2);
   }
+  const cases = [];
+  for (const key of ['project-switch', 'one-challenge', 'flow-pending', 'one-pending',
+    'tab-replaced', 'plan-change', 'account-replaced', 'price-replaced', 'quote-change', 'moved',
+    'late-project-switch', 'late-one-challenge', 'late-flow-pending', 'late-one-pending']) {
+    scenario = key;
+    log.length = 0;
+    const result = await generate(key);
+    const sample = { key, injected: log.includes('injected'), status: result.status,
+      locations: log.slice(0, log.indexOf('injected')).filter(x => x === 'located').length,
+      mouse: log.filter(x => ['click', 'move'].includes(x)).length, submitted: result.submitted,
+      submission: result.submission, lock: existsSync(lock) };
+    cases.push(sample);
+    console.log(JSON.stringify(sample));
+  }
+  for (const sample of cases) {
+    assert.equal(sample.injected, true, sample.key);
+    assert.equal(sample.locations, sample.key.startsWith('late-') ? 2 : 1, sample.key);
+    assert.equal(sample.mouse, 0, sample.key);
+    assert.notEqual(sample.status, 'FLOW_ERROR', sample.key);
+    assert.equal(sample.submitted, false, sample.key);
+    assert.equal(sample.submission, 'not_sent', sample.key);
+    assert.equal(sample.lock, false, sample.key);
+  }
   scenario = 'success';
   log.length = 0;
   const success = await generate('once');
   assert.equal(success.status, 'COMPLETED', JSON.stringify(success));
-  assert.ok(success.finished && !existsSync(lock));
+  assert.ok(success.finished && success.submitted && !existsSync(lock));
+  assert.equal(log.filter(x => x === 'submit').length, 2);
   assert.equal(success.width, 512);
   assert.deepEqual(readFileSync(success.path), png());
   assert.deepEqual(await generate('once'), success);
   assert.equal(log.filter(x => x === 'click').length, 1);
+  console.log(JSON.stringify({ key: 'normal', click: 1, submitted: success.submitted, status: success.status }));
   assert.ok(log.indexOf('details') < log.indexOf('original'));
   assert.deepEqual(log.slice(-4), ['download', 'original', 'saveAs', 'finish']);
   scenario = 'disconnect';
   log.length = 0;
   const unknown = await generate('lost');
   assert.equal(unknown.submission, 'unknown');
+  assert.equal(unknown.submitted, true);
   assert.deepEqual(await generate('lost'), unknown);
   assert.ok(existsSync(lock));
   assert.ok(!readFileSync(lock, 'utf8').includes(prompt));
   assert.equal((await generate('different', 'chrome')).status, 'PRIOR_ATTEMPT_UNRESOLVED');
   assert.equal((await generate('again')).status, 'PRIOR_ATTEMPT_UNRESOLVED');
   assert.equal(log.filter(x => x === 'click').length, 1);
+  console.log(JSON.stringify({ key: 'lost', click: 1, submitted: unknown.submitted, submission: unknown.submission, lock: existsSync(lock) }));
 }
 console.log('offline passed', process.platform);
 

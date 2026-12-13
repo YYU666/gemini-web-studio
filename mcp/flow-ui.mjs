@@ -318,6 +318,13 @@ export async function flowUI(action, state = {}, operation) {
     if (editor.innerText.trim() !== prompt || editor.querySelector('img,video,[contenteditable=false]')) return fail('INPUT_INCOMPLETE');
     if (!Number.isSafeInteger(cost) || cost < 0 || cost > maxPlanCredits || (cost > 0 &&
         (!Number.isSafeInteger(planBalance) || planBalance < cost))) return fail('PLAN_CREDITS_UNVERIFIED');
+    if (ego) {
+      if (!track?.reopened || !track.price || maxPlanCredits !== 0 || cost !== 0 ||
+          !submit.isConnected || !editor.isConnected || !track.price.isConnected ||
+          (track.target && (track.target !== submit || track.avatar !== avatar))) return fail('SUBMIT_CHANGED');
+      track.target = submit;
+      track.avatar = avatar;
+    }
     return click(submit, 'SUBMIT_DISABLED', true);
   }
   if (media.length > 1 || all('video').length) return fail('AMBIGUOUS_RESULT');
