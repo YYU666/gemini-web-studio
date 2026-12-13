@@ -54,7 +54,7 @@ export async function idleDocument(scope) {
         /sign in|log in|captcha|verify (you|your)|登录|登入|驗證您|验证您/i.test(document.body.innerText)) return false;
     const headers = active('button,[role=button],a').filter(el => /^Google (Account|帐号|帳戶|账号)/i.test(el.ariaLabel || ''));
     return headers.length === 1 && (location.pathname === '/' ?
-      active('button,[role=button]').some(el => /^(add )?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) :
+      active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/.test(el.innerText.trim())) :
       active('flow-prompt-box').length === 1);
   }));
   check(idle === true && before === await inspect(), 'EGO_SPACE_UNVERIFIED');
