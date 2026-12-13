@@ -19,6 +19,15 @@
 - 新任务默认在专用 Chrome 中固定的 Gemini 标签页里开启新对话，续聊用 `chatUrl` 在同一页恢复。Gemini 的登录和二次验证在专用 Chrome 中由用户完成。
 - 网页显示休息提醒时返回 `BREAK_REMINDER`。`submitted` 指示请求是否已提交，点网页上的「Got it」后可在原对话查看进度。
 
+## 可选的 ego lite（Windows）
+
+在已运行的 ego lite 中使用现有登录。对 `gemini_web_status`、`gemini_web_open`、`gemini_web_ask`、`gemini_flow_status`、`gemini_flow_open`、`gemini_flow_generate_image` 每次显式传 `"target": "ego"`。不需要改配置。省略时沿用原有分流和专用 Chrome 端口。桌面技能、`read_active`、Chrome 标签清理和关闭均不支持 ego。
+
+1. 先分别调用两个 status，参数为 `{"target":"ego"}`。检查 `backend` 为 `ego-gemini` 或 `ego-flow`、`identityMatched` 为 true。只读状态显示 `planVerified: false`，不能授权提交。
+2. 每次调用有独立的随机任务空间，使用自己的 p1。成功后另轮 finish，open 也不保留窗口。续聊要带已返回的 Gemini `chatUrl` 对应链接（回执字段 `url`）。出现接管、登录、验证、套餐不明、部分回复或故障即停止，交由用户判断。不得自动重试、切换后端、跨空间接续或清锁。
+3. 明确获准后才使用 ask 或生成。两者要求现有 mu 指纹与当前 Ultra 证明。需要独立套餐证明时，只读同一空间的 Google One 首页。Flow 仅接受零点、单张，重放保留原 `opId`。沿用下文的身份、报价、详情和文件校验及共享锁。ego 下载通过当前轮 Page 下载事件和 `saveAs` 完成。
+4. 适配器只接受用户安装目录内已核验的 Windows ego-browser 0.6.5.30（指南 v2.3.1），路径、摘要、版本或运行状态不符即停止。升级需重新审查兼容性和本地摘要。切回旧路由时仅对新任务省略 target 或明确选择原目标，未决任务请先人工核查。
+
 ## Google Flow 图片（Windows）
 
 三个 `gemini_flow_*` 工具在专用 Chrome 的独立页面使用 [Google Flow](https://flow.google.com)。支持 Windows 签名版 Google Chrome、Windows PowerShell、繁体中文或英文 Flow 界面。禁止复制登录资料、连接日常 Chrome 或在 MCP 参数中指定端口、用户目录、账号或其他 URL。目录、路径、进程签名、用户、启动参数或回环端口归属不符时会停止。

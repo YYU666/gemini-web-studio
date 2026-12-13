@@ -9,7 +9,9 @@ import { flowUI } from './flow-ui.mjs';
 const ratios = ['1:1', '9:16', '16:9'];
 const identifier = { type: 'string', minLength: 1, maxLength: 128,
   description: '同一连接内一次生成的稳定标识。opId 和 requestId 是别名，重放时保留原值。' };
+const target = { type: 'string', enum: ['chrome', 'ego'], description: '默认 Chrome。ego 仅用已运行的独立任务空间，强制零点。' };
 const inputs = {
+  target,
   opId: identifier,
   requestId: identifier,
   prompt: { type: 'string', minLength: 1, maxLength: 4000 },
@@ -22,17 +24,17 @@ const inputs = {
 export const flowTools = ['status', 'open', 'generate_image'].map((action, index) => ({
   name: 'gemini_flow_' + action,
   description: [
-    '只读检查 Flow 专属 Chrome 状态。已登录不代表通过 mu Ultra 核验。',
-    '在本地指定的专用 Chrome 中使用独立页面打开 https://flow.google.com。禁止使用日常 Chrome。',
+    '只读检查 Flow 专属 Chrome 或 ego 状态。已登录不代表通过 mu Ultra 核验。',
+    '在本地指定的专用 Chrome 或 ego 中使用独立页面打开 https://flow.google.com。禁止使用日常 Chrome。',
     '仅经授权在已绑定的 mu Ultra 新项目中用 Nano Banana 3 生成一张图片并下载原图。积分上限默认 0。submitted 为 true 或状态不明时禁止重试。',
   ][index],
   inputSchema: {
     type: 'object', additionalProperties: false,
-    properties: index === 2 ? inputs : {}, ...(index === 2 && { required: ['prompt'] }),
+    properties: index === 2 ? inputs : { target }, ...(index === 2 && { required: ['prompt'] }),
   },
 }));
 
-function binding() {
+export function binding() {
   plainDirectory(FLOW_HOME, true);
   const hash = localText(join(FLOW_HOME, 'mu-ultra.sha256'));
   return /^[a-f0-9]{64}$/.test(hash) ? hash : '';
@@ -47,7 +49,16 @@ function reserve() {
   // persisting a URL, target id, account identifier or the prompt itself.
   release.correlate = (target, project, prompt) => appendFileSync(file, '\n' +
     createHash('sha256').update(JSON.stringify([target, project, prompt])).digest('hex'));
+  release.receipt = () => fingerprint(localText(file));
   return release;
+}
+
+export function settleGeneration(receipt) {
+  const file = join(FLOW_HOME, 'generation.lock');
+  plainDirectory(FLOW_HOME);
+  const marker = localText(file);
+  check(marker && fingerprint(marker) === receipt, 'PRIOR_ATTEMPT_UNRESOLVED');
+  unlinkSync(file);
 }
 
 const defaultBackend = {};
@@ -68,11 +79,13 @@ function generationArgs(args) {
   check(mode === 'image' && prompt && prompt.length <= 4000 && ratios.includes(aspectRatio) &&
     typeof outputDir === 'string' && outputDir.trim() && Number.isSafeInteger(maxPlanCredits) && maxPlanCredits >= 0 &&
     Number.isInteger(timeoutSeconds) && timeoutSeconds >= 30 && timeoutSeconds <= 300, 'INVALID_ARGUMENT');
-  return { opId, params: { mode, prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } };
+  check(args.target === undefined || ['chrome', 'ego'].includes(args.target), 'INVALID_ARGUMENT');
+  check(args.target !== 'ego' || maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
+  return { opId, params: { target: args.target ?? 'chrome', mode, prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } };
 }
 
-function refused(status) {
-  return { url: FLOW, backend: 'flow-chrome', ok: false, status, stage: 'validate',
+function refused(status, target) {
+  return { url: FLOW, backend: target === 'ego' ? 'ego-flow' : 'flow-chrome', ok: false, status, stage: 'validate',
     submission: 'not_sent', submitted: false, retryAutomatically: false };
 }
 
@@ -98,11 +111,11 @@ export function prepareGeneration(args, backend = defaultBackend) {
     let execution;
     const execute = async () => {
       try {
-        const result = await runOnce('generate_image', params, backend);
+        const result = await dispatch('generate_image', params, backend);
         if (result.ok || result.submitted) record.receipt = structuredClone(result);
         return result;
       } catch {
-        record.receipt = { ...refused('FLOW_ERROR'), stage: 'execution', submitted: true, submission: 'unknown' };
+        record.receipt = { ...refused('FLOW_ERROR', params.target), stage: 'execution', submitted: true, submission: 'unknown' };
         return structuredClone(record.receipt);
       } finally {
         record.pending = false;
@@ -110,27 +123,40 @@ export function prepareGeneration(args, backend = defaultBackend) {
     };
     return { run: () => execution ??= execute() };
   } catch (err) {
-    return { immediate: refused(err.status || 'INVALID_ARGUMENT') };
+    return { immediate: refused(err.status || 'INVALID_ARGUMENT', args?.target) };
   }
 }
 
 export async function runFlow(action, args = {}, backend = defaultBackend) {
-  if (action !== 'generate_image') return runOnce(action, args, backend);
+  if (action !== 'generate_image') {
+    if (!['status', 'open'].includes(action) || !args || typeof args !== 'object' || Array.isArray(args) ||
+        Object.keys(args).some(key => key !== 'target') ||
+        (args.target !== undefined && !['chrome', 'ego'].includes(args.target))) return refused('INVALID_ARGUMENT', args?.target);
+    return dispatch(action, args, backend);
+  }
   const admission = prepareGeneration(args, backend);
   return admission.immediate ?? admission.run();
 }
 
-async function runOnce(action, args, {
+async function dispatch(action, { target, ...args }, backend) {
+  if (target !== 'ego') return runOnce(action, args, backend);
+  const { runEgo } = await import('./ego.mjs');
+  return runEgo('flow', action, args, undefined, backend.ego);
+}
+
+export async function runOnce(action, args, {
+  ego = false,
   connect = flowPage, readBinding = binding, lock = reserve, output = outputDirectory,
   download = downloadOriginal, delay = sleep, now = Date.now,
 } = {}) {
   const generate = action === 'generate_image';
-  const base = { url: FLOW, backend: 'flow-chrome' };
+  const base = { url: FLOW, backend: ego ? 'ego-flow' : 'flow-chrome' };
   let session, release, operation, proof, submission = 'not_sent', stage = 'validate';
   try {
     check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
     check(generate || Object.keys(args).length === 0, 'INVALID_ARGUMENT');
     const { prompt, aspectRatio, timeoutSeconds, outputDir, maxPlanCredits } = args;
+    if (ego && generate) check(maxPlanCredits === 0, 'CREDIT_LIMIT_EXCEEDED');
     const account = readBinding();
     if (generate) {
       check(account, 'ACCOUNT_UNCONFIRMED');
@@ -142,8 +168,8 @@ async function runOnce(action, args, {
     const { page, launched } = session;
     if (!page) return { ...base, ok: false, status: session.status, submitted: false, submission };
     base.launched = launched;
-    const state = { account, aspectRatio, maxPlanCredits, shared: session.shared, preparing: generate };
-    base.profile = session.shared ? 'studio-9333' : 'flow-9435';
+    const state = { ego, account, aspectRatio, maxPlanCredits, shared: session.shared, preparing: generate };
+    base.profile = ego ? 'ego-task' : session.shared ? 'studio-9333' : 'flow-9435';
     const remaining = () => {
       check(now() < deadline, 'TIMEOUT');
       return Math.min(8000, deadline - now());
@@ -153,6 +179,7 @@ async function runOnce(action, args, {
       const end = Math.min(now() + limit, deadline);
       for (;;) {
         const result = operation ? await operation([step, state], remaining()) :
+          session.ui ? await session.ui(step, state, remaining()) :
           await page.evalJs('(' + flowUI.toString() + ')(' + JSON.stringify(step) + ',' +
           JSON.stringify(state) + ')', { timeoutMs: remaining() });
         if (!waitFor.includes(result.status)) return result;
@@ -165,7 +192,7 @@ async function runOnce(action, args, {
       }
     }
     const status = await ui('status', ['LOADING', 'REACHABLE'], action === 'status' ? 1500 : 12000);
-    if (!generate) return { ...base, ...status, ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false };
+    if (!generate) return { ...base, ...status, ...(ego && { planVerified: false }), ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false };
     check(status.status === 'SIGNED_IN', status.status);
     async function perform(step, wait, limit) {
       const result = await ui(step, wait, limit);
@@ -184,7 +211,7 @@ async function runOnce(action, args, {
       delete state.oneCheckedAt;
       let result = await ui('verify', ['ACCOUNT_LOADING'], 20000);
       if (result.status === 'ONE_REQUIRED') {
-        proof ??= await openPlanProof(session, account, remaining);
+        proof ??= await (session.openProof || openPlanProof)(session, account, remaining);
         state.oneCheckedAt = await proof.verify();
         result = await perform('verify');
         check(result.oneVerified, 'ULTRA_UNCONFIRMED');
@@ -192,7 +219,8 @@ async function runOnce(action, args, {
       state.planBalance = result.planBalance;
       await delay(500);
     }
-    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
+    if (ego) operation = await session.operation(flowUI);
+    else if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     await verifyAccount();
     await operation?.dispose();
     operation = undefined;
@@ -201,7 +229,8 @@ async function runOnce(action, args, {
     await delay(1100);
     state.project = (await perform('project', ['LOADING'], 18000)).project;
     check(state.project && !existing.includes(state.project), 'PROJECT_CHANGED');
-    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
+    if (ego) operation = await session.operation(flowUI);
+    else if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     await steps('sidebar', 'standard', 'settings', 'image', 'resolution', 'count', 'ratio', 'choose');
     const quote = await perform('check');
     state.cost = quote.credits;
@@ -221,14 +250,24 @@ async function runOnce(action, args, {
     // The composer can leave a draft after HTMLElement.click(). Perform one
     // normal mouse gesture on the verified button, with no fallback or retry.
     const pointer = { x, y, button: 'left', clickCount: 1 };
-    submission = 'unknown';
-    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...pointer }, timeout);
-    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', buttons: 0, ...pointer }, timeout);
+    if (ego) await session.submit(x, y, () => {
+      remaining();
+      check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
+      check(operation.valid() && (!proof || (proof.valid() &&
+        Date.now() - state.oneCheckedAt <= 2500)), 'ULTRA_UNCONFIRMED');
+      submission = 'unknown';
+    });
+    else {
+      submission = 'unknown';
+      await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...pointer }, timeout);
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', buttons: 0, ...pointer }, timeout);
+    }
     await operation?.dispose();
     operation = undefined;
     await proof?.close();
     proof = undefined;
-    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
+    if (ego) operation = await session.operation(flowUI);
+    else if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     const result = await perform('result', ['PENDING'], deadline - now());
     delete base.lastObservation;
     state.asset = result.asset;
@@ -248,14 +287,17 @@ async function runOnce(action, args, {
     await perform('download', ['MENU_LOADING'], 3500);
     await delay(400);
     const image = await download(session, dir, aspectRatio, () => perform('original', ['MENU_LOADING'], 3500), deadline);
-    release();
+    // Keep the shared lock until the host actually receives the completed
+    // round. Losing the pipe after the click must not make replay possible.
+    if (ego && release.receipt) base.lockReceipt = release.receipt();
+    else release();
     return { ...base, ok: true, status: 'COMPLETED', submitted: true, submission, aspectRatio, ...image };
   } catch (err) {
     return { ...base, ok: false, status: err.status || 'FLOW_ERROR', stage, submission,
       submitted: submission !== 'not_sent', retryAutomatically: false };
   } finally {
     await operation?.dispose().catch(() => {});
-    await proof?.close().catch(() => {});
+    if (!ego) await proof?.close().catch(() => {});
     await disconnectFlow(session);
     if (submission === 'not_sent' && release) {
       try { release(); } catch { /* A remaining lock safely blocks the next operation. */ }

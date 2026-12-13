@@ -104,3 +104,20 @@ test('sync refuses redirected destination roots, directory junctions, and hardli
   assert.equal(readFileSync(join(protectedDir, 'SKILL.md'), 'utf8'), 'local-skill-sentinel');
   assert.equal(readFileSync(join(antigravity, 'storage.config.json'), 'utf8'), 'local-storage-sentinel');
 });
+
+test('selective sync checks both baselines before publishing and preserves unrelated files', t => {
+  const { antigravity, codex } = fixture(t);
+  const targets = { antigravity, codex };
+  const name = 'mcp/ego.mjs';
+  const expected = { antigravity: { [name]: null }, codex: { [name]: null } };
+  const options = { targets, only: [name], expected, dryRun: false };
+  mkdirSync(join(codex, 'mcp'));
+  writeFileSync(join(codex, name), 'unexpected');
+  assert.throws(() => syncLocalPlugins(options), /Changed installation/);
+  assert.equal(existsSync(join(antigravity, name)), false);
+  assert.equal(readFileSync(join(codex, name), 'utf8'), 'unexpected');
+  rmSync(join(codex, name));
+  assert.equal(syncLocalPlugins(options).files.length, 2);
+  assert.ok(!existsSync(join(codex, 'README.md')));
+  assert.match(readFileSync(join(codex, 'plugin.json'), 'utf8'), /0\.0\.0/);
+});

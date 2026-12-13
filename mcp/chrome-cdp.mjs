@@ -403,7 +403,7 @@ const FIND_PICKER_BTN_JS = `
   }
 `;
 
-async function waitForGeminiReady(cdp, timeoutMs = 10000) {
+export async function waitForGeminiReady(cdp, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
@@ -415,7 +415,8 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
       if (state?.hasInput && state?.currentModel) {
         return state;
       }
-    } catch {
+    } catch (err) {
+      if (cdp.ego) throw err;
       // page still navigating or Angular bootstrapping
     }
     await sleep(350);
@@ -423,7 +424,8 @@ async function waitForGeminiReady(cdp, timeoutMs = 10000) {
 
   try {
     return await inspectGeminiState(cdp);
-  } catch {
+  } catch (err) {
+    if (cdp.ego) throw err;
     return null;
   }
 }
@@ -455,7 +457,7 @@ function geminiHomeUrl(value) {
     : null;
 }
 
-function chatOptions(cfg, args, forAsk = false) {
+export function chatOptions(cfg, args, forAsk = false) {
   const defaultUrl = geminiHomeUrl(cfg.chrome.url) || geminiChatUrl(cfg.chrome.url) || DEFAULT_GEMINI_URL;
   const requestedUrl = args.chatUrl ?? args.url;
   const chatUrl = geminiChatUrl(requestedUrl);
@@ -603,7 +605,7 @@ function breakReminderResult(href, submitted, archiveResult = {}) {
   };
 }
 
-async function inspectGeminiState(cdp) {
+export async function inspectGeminiState(cdp) {
   return await cdp.evalJs(
     `(() => {
       const href = location.href || '';
@@ -692,7 +694,13 @@ async function openModePickerIfNeeded(cdp) {
   );
 }
 
-async function ensureModelSelected(cdp, targetModel = 'Neon High') {
+// The task-space runtime passes values separately to Page.evaluate.
+function evaluateValue(cdp, fn, value) {
+  return cdp.evaluateValue ? cdp.evaluateValue(fn, value) :
+    cdp.evalJs('(' + fn.toString() + ')(' + JSON.stringify(value) + ')', { awaitPromise: false });
+}
+
+export async function ensureModelSelected(cdp, targetModel = 'Neon High') {
   const initial = await inspectGeminiState(cdp);
   const current = initial?.currentModel || '';
   const targetTokens = String(targetModel || 'Neon High')
@@ -723,8 +731,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
   await sleep(550);
 
   // Phase 1: Select primary model (e.g. "4 Neon") if not already checked
-  const step1 = await cdp.evalJs(
-    `((tokens) => {
+  const step1 = await evaluateValue(cdp, (tokens) => {
       const isVisible = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -732,7 +739,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
       };
       const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'))
         .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
-      const labels = items.map((el) => (el.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+      const labels = items.map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
 
       const getIconNames = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
         (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
@@ -760,7 +767,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
         }
       }
       if (candidate) {
-        const label = (candidate.innerText || '').replace(/\\s+/g, ' ').trim();
+        const label = (candidate.innerText || '').replace(/\s+/g, ' ').trim();
         if (isChecked(candidate)) {
           return { clicked: null, alreadySelected: label, labels };
         }
@@ -768,9 +775,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
         return { clicked: label, alreadySelected: null, labels };
       }
       return { clicked: null, alreadySelected: null, labels };
-    })(${JSON.stringify(targetTokens)})`,
-    { awaitPromise: false },
-  );
+    }, targetTokens);
 
   if (step1?.clicked) {
     await sleep(550);
@@ -784,8 +789,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
       await openModePickerIfNeeded(cdp);
       await sleep(500);
 
-      const tierRes = await cdp.evalJs(
-        `((tier) => {
+      const tierRes = await evaluateValue(cdp, (tier) => {
           const isVisible = (el) => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
@@ -815,7 +819,7 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
           });
           if (hit) {
             hit.click();
-            return { clickedTier: (hit.innerText || '').replace(/\\s+/g, ' ').trim(), openedSubmenu: false };
+            return { clickedTier: (hit.innerText || '').replace(/\s+/g, ' ').trim(), openedSubmenu: false };
           }
           const thinkingRow = items.find((el) => /thinking level|思考/i.test(el.innerText || ''));
           if (thinkingRow) {
@@ -823,14 +827,11 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
             return { clickedTier: null, openedSubmenu: true };
           }
           return { clickedTier: null, openedSubmenu: false };
-        })(${JSON.stringify(tierToken)})`,
-        { awaitPromise: false },
-      );
+        }, tierToken);
 
       if (tierRes?.openedSubmenu && !tierRes?.clickedTier) {
         await sleep(400);
-        await cdp.evalJs(
-          `((tier) => {
+        await evaluateValue(cdp, (tier) => {
             const isVisible = (el) => {
               if (!el) return false;
               const r = el.getBoundingClientRect();
@@ -838,12 +839,10 @@ async function ensureModelSelected(cdp, targetModel = 'Neon High') {
             };
             const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'))
               .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
-            const hit = items.find((el) => new RegExp('\\\\b' + tier + '\\\\b', 'i').test(el.innerText || ''));
+            const hit = items.find((el) => (el.innerText || '').toLowerCase().split(/\s+/).includes(tier.toLowerCase()));
             if (hit) { hit.click(); return true; }
             return false;
-          })(${JSON.stringify(tierToken)})`,
-          { awaitPromise: false },
-        );
+          }, tierToken);
       }
       await sleep(450);
     }
@@ -1059,6 +1058,12 @@ const COMPOSER_DRAFT_JS = `(() => {
 })()`;
 
 async function reserveComposer(cdp, protectDraft) {
+  // A fresh private task has no shared composer. Do not touch browser storage.
+  if (cdp.ego) {
+    const status = await cdp.evalJs('(' + FIND_STOP_BUTTON_JS + ') || (' + FIND_CONTINUE_BUTTON_JS +
+      ') ? "CHAT_BUSY" : (' + COMPOSER_DRAFT_JS + ') ? "UNSENT_DRAFT" : null');
+    return { owner: !status, status };
+  }
   const owner = randomUUID();
   const status = await cdp.evalJs(`((owner, protectDraft) => {
     const key = ${JSON.stringify(COMPOSER_LOCK)};
@@ -1084,7 +1089,7 @@ function composerUnavailable(status, href) {
 }
 
 async function releaseComposer(cdp, owner, timeoutMs = 15000) {
-  if (!owner) return;
+  if (!owner || cdp.ego) return;
   await cdp.evalJs(`((owner) => {
     const key = ${JSON.stringify(COMPOSER_LOCK)};
     if (globalThis[Symbol.for(key)]?.owner === owner) delete globalThis[Symbol.for(key)];
@@ -1504,12 +1509,14 @@ async function uploadFilesToGemini(cdp, filePaths) {
   if (before?.uploading || before?.chipCount) {
     throw new Error('输入框中已有附件，请清理草稿附件或使用新对话。');
   }
-  await cdp.send('DOM.enable');
-  await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
+  if (!cdp.ego) {
+    await cdp.send('DOM.enable');
+    await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true });
+  }
 
   try {
-    const chooserPromise = cdp.waitForEvent('Page.fileChooserOpened', 9000);
-    chooserPromise.catch(() => {});
+    const chooserPromise = cdp.ego ? null : cdp.waitForEvent('Page.fileChooserOpened', 9000);
+    chooserPromise?.catch(() => {});
 
     const plusClicked = await cdp.evalJs(
       `(() => {
@@ -1567,30 +1574,34 @@ async function uploadFilesToGemini(cdp, filePaths) {
       throw new Error('未找到 "Upload files" 上传菜单项');
     }
 
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: menuRect.x,
-      y: menuRect.y,
-      button: 'left',
-      clickCount: 1,
-    });
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x: menuRect.x,
-      y: menuRect.y,
-      button: 'left',
-      clickCount: 1,
-    });
+    if (cdp.ego) {
+      await cdp.upload(menuRect, absPaths);
+    } else {
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: menuRect.x,
+        y: menuRect.y,
+        button: 'left',
+        clickCount: 1,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: menuRect.x,
+        y: menuRect.y,
+        button: 'left',
+        clickCount: 1,
+      });
 
-    const chooserEvent = await chooserPromise;
-    if (!chooserEvent?.backendNodeId) {
-      throw new Error('未获取到文件选择框 backendNodeId');
+      const chooserEvent = await chooserPromise;
+      if (!chooserEvent?.backendNodeId) {
+        throw new Error('未获取到文件选择框 backendNodeId');
+      }
+
+      await cdp.send('DOM.setFileInputFiles', {
+        backendNodeId: chooserEvent.backendNodeId,
+        files: absPaths,
+      });
     }
-
-    await cdp.send('DOM.setFileInputFiles', {
-      backendNodeId: chooserEvent.backendNodeId,
-      files: absPaths,
-    });
 
     // Wait for file chip(s) to finish attaching and any upload spinner to clear
     await sleep(1600);
@@ -1605,7 +1616,7 @@ async function uploadFilesToGemini(cdp, filePaths) {
     throw new Error('Gemini 未确认全部附件已就绪。');
   } finally {
     try {
-      await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false });
+      if (!cdp.ego) await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false });
     } catch {
       // ignore
     }
@@ -1618,7 +1629,7 @@ async function uploadFilesToGemini(cdp, filePaths) {
   }
 }
 
-export async function askGeminiWeb(args = {}) {
+export async function askGeminiWeb(args = {}, task) {
   const prompt = String(args.prompt || '').trim();
   if (!prompt) {
     throw new Error('prompt 不能为空');
@@ -1630,7 +1641,7 @@ export async function askGeminiWeb(args = {}) {
 
   let prepared;
   try {
-    prepared = buildPromptWithContext({ ...args, prompt });
+    prepared = task?.prepared ?? buildPromptWithContext({ ...args, prompt });
   } catch (error) {
     if (!error.status) throw error;
     return { ok: false, status: error.status, message: error.message, ...error.details };
@@ -1651,12 +1662,13 @@ export async function askGeminiWeb(args = {}) {
   }
 
   return await withLock(async () => {
-    const cfg = loadConfig();
+    const cfg = task?.cfg ?? loadConfig();
     const options = chatOptions(cfg, args, true);
-    const { launched } = await ensureChromeRunning(cfg, options.defaultUrl);
-    const { cdp, status, targetId } = await connectDefaultGeminiPage(cfg, { ...options, launched });
+    const { cdp, status, targetId } = task || await connectDefaultGeminiPage(cfg, {
+      ...options, launched: (await ensureChromeRunning(cfg, options.defaultUrl)).launched,
+    });
     if (!cdp) return defaultTabUnavailable(status, options.defaultUrl);
-    let tempBundlePath = null;
+    let tempBundlePath = task?.bundle;
     let owner = null;
 
     try {
@@ -1669,6 +1681,7 @@ export async function askGeminiWeb(args = {}) {
         owner = reservation.owner;
         if (!owner) return composerUnavailable(reservation.status, state.href);
         const destination = conversationDestination(options, state.href);
+        if (task && destination) return chatUnavailable(destination);
         state = await switchConversation(cdp, destination, state);
         if (!state) return chatUnavailable(destination);
       }
@@ -1703,6 +1716,8 @@ export async function askGeminiWeb(args = {}) {
       );
 
       const filesToUpload = [...directUploadFiles];
+      if (task?.bundle) filesToUpload.push(task.bundle);
+      if (task) await cdp.verify();
       if (contextBundleMarkdown) {
         tempBundlePath = join(tmpdir(), `gemini-context-${randomUUID()}.md`);
         writeFileSync(tempBundlePath, contextBundleMarkdown, 'utf8');
@@ -1714,6 +1729,7 @@ export async function askGeminiWeb(args = {}) {
           const uploaded = await uploadFilesToGemini(cdp, filesToUpload);
           contextMeta.uploadedFiles = uploaded.map((file) => file === tempBundlePath ? 'context-bundle.md' : file);
         } catch (uploadErr) {
+          if (task) throw uploadErr;
           if (await cdp.evalJs(FIND_BREAK_REMINDER_JS)) return breakReminderResult(state.href, false);
           return { ok: false, status: 'ATTACHMENT_NOT_READY', message: `附件未确认，提示词未发送。${uploadErr.message}` };
         }
@@ -1759,20 +1775,18 @@ export async function askGeminiWeb(args = {}) {
       await cdp.send('Input.insertText', { text: fullPrompt });
       await sleep(350);
 
-      const inputVerified = await cdp.evalJs(
-        `((expected) => {
+      const inputVerified = await evaluateValue(cdp, (expected) => {
           const input = document.activeElement;
           if (!input?.isContentEditable && input?.tagName !== 'TEXTAREA') return false;
-          const normalize = (value) => value.replace(/\\u200B/g, '').replace(/\\s+/g, ' ').trim();
+          const normalize = (value) => value.replace(/\u200B/g, '').replace(/\s+/g, ' ').trim();
           return normalize(input.value ?? input.innerText ?? '') === normalize(expected);
-        })(${JSON.stringify(fullPrompt)})`,
-        { awaitPromise: false },
-      );
+        }, fullPrompt);
       if (!inputVerified) {
         if (await cdp.evalJs(FIND_BREAK_REMINDER_JS)) return breakReminderResult(state.href, false);
         return { ok: false, status: 'INPUT_INCOMPLETE', message: 'Gemini 输入框内容与预期不一致，提示词未发送。' };
       }
 
+      if (task) await cdp.beforeSend(fullPrompt);
       const sent = await cdp.evalJs(
         `(() => {
           if (${FIND_BREAK_REMINDER_JS}) return 'break_reminder';
@@ -1794,6 +1808,7 @@ export async function askGeminiWeb(args = {}) {
       if (sent === 'break_reminder' || (!sent && await cdp.evalJs(FIND_BREAK_REMINDER_JS))) {
         return breakReminderResult(state.href, false);
       }
+      if (task && sent !== true) return { ok: false, status: 'SEND_NOT_FOUND', submitted: false };
       if (!sent) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
@@ -1853,7 +1868,7 @@ export async function askGeminiWeb(args = {}) {
 
       let mediaFiles = [];
       if (args.downloadMedia || args.taskType === 'media') {
-        mediaFiles = await downloadResponseMedia(cdp, cfg, slug);
+        mediaFiles = task ? await cdp.media(cfg, slug) : await downloadResponseMedia(cdp, cfg, slug);
       }
 
       const shouldSave = returnMode !== 'full' || args.saveNote !== false;
@@ -1897,12 +1912,12 @@ export async function askGeminiWeb(args = {}) {
         responseFormat: args.responseFormat,
         taskType: args.taskType,
       });
-      const closedIdleTabs = complete && archive.status !== 'failed' ? await pruneIdleTabsForTask(cfg, targetId) : 0;
+      const closedIdleTabs = !task && complete && archive.status !== 'failed' ? await pruneIdleTabsForTask(cfg, targetId) : 0;
       if (closedIdleTabs) result.closedIdleTabs = closedIdleTabs;
       return blockedByBreak ? breakReminderResult(finalHref, true, result) : result;
     } finally {
       await releaseComposer(cdp, owner);
-      if (tempBundlePath && existsSync(tempBundlePath)) {
+      if (!task && tempBundlePath && existsSync(tempBundlePath)) {
         try {
           unlinkSync(tempBundlePath);
         } catch {

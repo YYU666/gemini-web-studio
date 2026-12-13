@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, parse, relative, resolve, sep } from 'node:path';
@@ -12,7 +12,7 @@ const DEFAULT_CODEX_CACHE = join(process.env.CODEX_HOME || join(homedir(), '.cod
 const COMMON_FILES = [
   'plugin.json', 'README.md', 'storage.config.example.json', 'assets/logo.svg', 'examples/AGENTS.auto.md',
   'mcp/archive.mjs', 'mcp/brief.mjs', 'mcp/chrome-cdp.mjs', 'mcp/context.mjs', 'mcp/server.mjs',
-  'mcp/desktop.mjs', 'mcp/windows-uia.ps1', 'mcp/windows-turn.ps1',
+  'mcp/ego.mjs', 'mcp/ego-round.mjs', 'mcp/desktop.mjs', 'mcp/windows-uia.ps1', 'mcp/windows-turn.ps1',
   'mcp/flow.mjs', 'mcp/flow-browser.mjs', 'mcp/flow-ui.mjs', 'mcp/flow-download.mjs',
   'skills/gemini-web/SKILL.md', 'skills/gemini-web/agents/openai.yaml',
 ];
@@ -65,13 +65,19 @@ function whitelistPath(root, name) {
   return join(root, name);
 }
 
-export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true, overwriteMcpConfig = false, codexCacheRoot }) {
+export function syncLocalPlugins({ sourceRoot = SOURCE, targets, only, expected, dryRun = true, overwriteMcpConfig = false, codexCacheRoot }) {
   const source = checkedPath(sourceRoot, 'directory');
   const { version } = identity(source);
   const useVersionedCache = !Object.hasOwn(targets, 'codex') && codexCacheRoot !== undefined;
   const destinations = useVersionedCache ? { ...targets, codex: versionedCodexDir(version, codexCacheRoot) } : targets;
   const seen = [source];
   const plan = [];
+  function verifyBaseline(host, name, destination) {
+    if (!expected) return;
+    const current = checkedPath(destination, 'file', { missing: true });
+    const hash = current ? createHash('sha256').update(readFileSync(current)).digest('hex') : null;
+    if (expected[host]?.[name] !== hash) throw new Error('Changed installation: ' + host + '/' + name);
+  }
   let newCacheDir;
   for (const [host, target] of Object.entries(destinations)) {
     if (!Object.hasOwn(HOST_FILES, host)) throw new Error(`Unknown sync host: ${host}`);
@@ -82,9 +88,11 @@ export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true, 
     if (existingRoot) identity(root);
     else newCacheDir = root;
     for (const name of HOST_FILES[host]) {
+      if (only && !only.includes(name)) continue;
       const contents = readFileSync(checkedPath(whitelistPath(source, name), 'file'));
       const destination = whitelistPath(root, name);
       const current = checkedPath(destination, 'file', { missing: true });
+      verifyBaseline(host, name, destination);
       const preserve = host === 'antigravity' && name === MCP_CONFIG && !overwriteMcpConfig;
       const action = !current ? 'add' : preserve ? 'preserved' : contents.equals(readFileSync(current)) ? 'unchanged' : 'update';
       plan.push({ host, root, name, destination, contents, action, preserve });
@@ -95,7 +103,7 @@ export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true, 
       checkedPath(dirname(newCacheDir), 'directory');
       mkdirSync(newCacheDir);
     }
-    for (const { action, destination, contents, preserve } of plan) {
+    for (const { host, name, action, destination, contents, preserve } of plan) {
       if (action === 'unchanged' || action === 'preserved') continue;
       checkedPath(destination, 'file', { missing: true });
       const parent = dirname(destination);
@@ -105,6 +113,7 @@ export function syncLocalPlugins({ sourceRoot = SOURCE, targets, dryRun = true, 
       writeFileSync(temporary, contents, { flag: 'wx' });
       try {
         checkedPath(destination, 'file', { missing: true });
+        verifyBaseline(host, name, destination);
         if (preserve) {
           // Publish a missing config atomically without overwriting one created after the plan.
           try {

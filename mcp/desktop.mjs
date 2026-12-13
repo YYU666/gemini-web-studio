@@ -55,10 +55,14 @@ export async function routeGemini(operation, args = {}, cfg = loadConfig(), opti
   const { target = 'chrome' } = cfg;
   const selected = args.target === undefined ? (operation === 'read_active' ? 'desktop' : target) : args.target;
   if (operation === 'read_active' && selected !== 'desktop') return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
-  if (!['desktop', 'chrome'].includes(selected)) return { ok: false, status: 'INVALID_TARGET', submitted: false };
-  if (selected === 'chrome') {
+  if (!['desktop', 'chrome', 'ego'].includes(selected)) return { ok: false, status: 'INVALID_TARGET', submitted: false };
+  if (selected !== 'desktop') {
     if (args.skill !== undefined) return { ok: false, status: 'DESKTOP_SKILL_ONLY', submitted: false };
     if (args.waitForCompletion === false || args.turnId !== undefined) return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
+    if (selected === 'ego') {
+      const { runEgo } = await import('./ego.mjs');
+      return runEgo('gemini', operation, args, cfg, options.ego);
+    }
     const result = await (options.chrome || chrome)[operation](args);
     return {
       ...result, target: selected, backend: 'chrome-cdp',

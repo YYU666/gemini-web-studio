@@ -9,7 +9,7 @@ export async function onePlan(account, proof) {
     !e.closest('[hidden],[aria-hidden=true],[inert]');
   const headers = [...document.querySelectorAll('header a[aria-label],header button[aria-label],' +
     '[role=banner] a[aria-label],[role=banner] button[aria-label]')].filter(b =>
-    visible(b) && /^Google (Account|帐号|账号|帳戶)/i.test(b.ariaLabel));
+    visible(b) && /^Google (Account|帐号|账号|帳戶|账户)/i.test(b.ariaLabel));
   const header = headers[0];
   const label = header?.ariaLabel;
   const ids = label?.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
@@ -41,8 +41,11 @@ export async function onePlan(account, proof) {
 
 // Executed only on the Flow page. Return decisions, never account labels, signed
 // URLs, prompts, body text or account chooser contents to MCP.
-export async function flowUI(action, { account, project, prompt, aspectRatio, asset,
-  maxPlanCredits = 0, planBalance, cost, expectedQuote, shared, preparing, oneCheckedAt } = {}, operation) {
+export async function flowUI(action, state = {}, operation) {
+  // Page.evaluate transports a single JSON value across navigations.
+  if (Array.isArray(action)) [action, state] = action;
+  const { account, project, prompt, aspectRatio, asset, maxPlanCredits = 0,
+    planBalance, cost, expectedQuote, shared, preparing, oneCheckedAt, ego } = state;
   const fail = status => ({ status });
   if (location.origin === 'https://accounts.google.com') {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
@@ -219,7 +222,7 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
   if (action === 'settings') {
     if (!operation) return click(trigger);
     if (!trigger?.matches('button.settings-trigger-button[cdkoverlayorigin]')) {
-      return track || operation.header ? fail('SETTINGS_UNVERIFIED') : click(trigger);
+      return ego || track || operation.header ? fail('SETTINGS_UNVERIFIED') : click(trigger);
     }
     if (!editor || !composer?.contains(trigger) || all('flow-prompt-box').length !== 1 ||
         document.querySelectorAll(overlaySelector).length || all('flow-credit-cost-label').length ||

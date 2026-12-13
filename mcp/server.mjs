@@ -30,14 +30,14 @@ function getServerVersion() {
 }
 
 const stringList = { type: 'array', items: { type: 'string' } };
-const target = { type: 'string', enum: ['chrome', 'desktop'], description: '覆盖配置 target。默认 chrome，desktop 仅连接 Windows Gemini.exe，不回退到网页。' };
+const target = { type: 'string', enum: ['chrome', 'desktop', 'ego'], description: '覆盖配置 target。默认 chrome，desktop 仅连接 Windows Gemini.exe，不回退到网页。ego 仅使用已运行的 ego 专用任务空间。' };
 const model = { type: 'string', description: 'Chrome 默认 Neon High。桌面可指定 Gemini 4 Carbon 等，默认保留当前模型。' };
 
 const TOOLS = [
   {
     name: 'gemini_web_open',
     description:
-      '启动或聚焦 Gemini。默认专用 Chrome，desktop 使用 Windows 客户端，仅 Chrome 支持续聊链接。',
+      '启动或聚焦 Gemini。默认专用 Chrome，desktop 使用 Windows 客户端，Chrome 和 ego 支持续聊链接。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -61,7 +61,7 @@ const TOOLS = [
   {
     name: 'gemini_web_ask',
     description:
-      '在专用 Chrome 或 Windows Gemini 新对话中执行任务，保存回复并默认返回简短回执。仅附带已获授权的材料。',
+      '在专用 Chrome、ego 或 Windows Gemini 新对话中执行任务，保存回复并默认返回简短回执。仅附带已获授权的材料。',
     inputSchema: {
       type: 'object',
       required: ['prompt'],
@@ -234,10 +234,10 @@ async function handleToolCall(name, args = {}, started) {
   } else if (name === 'gemini_web_read_note') {
     payload = readArchiveNote(loadConfig(), args);
   } else if (name === 'gemini_web_cleanup_tabs') {
-    if (args.target !== undefined && args.target !== 'chrome') throw new Error('仅支持 Chrome');
+    if (args.target === undefined ? loadConfig().target === 'ego' : args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await cleanupGeminiTabs(args);
   } else if (name === 'gemini_web_close') {
-    if (args.target !== undefined && args.target !== 'chrome') throw new Error('仅支持 Chrome');
+    if (args.target === undefined ? loadConfig().target === 'ego' : args.target !== 'chrome') throw new Error('仅支持 Chrome');
     payload = await closeGeminiChrome();
   } else {
     throw new Error(`Unknown tool: ${name}`);

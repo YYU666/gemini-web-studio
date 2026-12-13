@@ -79,7 +79,7 @@ test('stdio advertises target on all three tools and rejects malformed desktop o
   });
   assert.equal(child.status, 0);
   const [list, rejected] = child.stdout.trim().split('\n').map((line) => JSON.parse(line).result);
-  for (const tool of list.tools.slice(0, 3)) assert.deepEqual(tool.inputSchema.properties.target.enum, ['chrome', 'desktop']);
+  for (const tool of list.tools.slice(0, 3)) assert.deepEqual(tool.inputSchema.properties.target.enum, ['chrome', 'desktop', 'ego']);
   assert.equal(list.tools[2].inputSchema.properties.skill.type, 'string');
   assert.equal(list.tools[2].inputSchema.properties.waitForCompletion.default, true);
   assert.equal(list.tools[3].name, 'gemini_web_read_active');

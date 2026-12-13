@@ -1,0 +1,356 @@
+import { connect } from 'node:net';
+import { createInterface } from 'node:readline';
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
+import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
+import { resolveNotesDir, todayStr } from './archive.mjs';
+import { check, FLOW, pageOperation, plainDirectory } from './flow-browser.mjs';
+import { flowUI, onePlan } from './flow-ui.mjs';
+import { saveOriginal, outputDirectory } from './flow-download.mjs';
+import { binding, runOnce } from './flow.mjs';
+
+const gemini = 'https://gemini.google.com';
+const one = 'https://one.google.com';
+const authenticated = 'https://accounts.google.com';
+
+// Capabilities live only within the round. No caller-supplied Space, Page,
+// profile, targetId or script is accepted. Never claim or take over a space.
+export async function ownSpace(api, { name, site, spaceId, action }) {
+  const finishing = action === 'finish';
+  check(['gemini', 'flow'].includes(site) && name.startsWith('GWS-' + site + '-') &&
+    /^[0-9a-f-]{36}$/.test(name.slice(site.length + 5)), 'EGO_SPACE_MISMATCH');
+  const match = async () => (await api.listTaskSpaces()).filter(s => s.name === name);
+  const entries = await match();
+  check(finishing ? entries.length === 1 && entries[0].id === spaceId &&
+    entries[0].ownership === 'agent' : !entries.length, 'EGO_SPACE_MISMATCH');
+  const task = finishing ? await api.useTaskSpace(name) : await api.createTaskSpace(name);
+  const id = task.spaceId;
+  check(Number.isSafeInteger(id) && (!finishing || id === spaceId) && task.name === name, 'EGO_SPACE_MISMATCH');
+  const labels = new Set(['p1']);
+  let stopped;
+  async function guard(page) {
+    if (stopped) throw stopped;
+    try {
+      check(!api.disconnected?.(), 'EGO_DISCONNECTED');
+      const list = await match();
+      check(list.length === 1 && list[0].id === id && task.spaceId === id && page.spaceId === id &&
+        labels.has(page.label), 'EGO_SPACE_MISMATCH');
+      check(task.ownership === 'agent' && list[0].ownership === 'agent', 'EGO_USER_CONTROL');
+      const tabs = await task.tabs();
+      check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
+        tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED');
+    } catch (error) {
+      stopped = error;
+      throw error;
+    }
+  }
+  const page = task.page('p1');
+  await guard(page);
+  const scope = {
+    id, page, guard,
+    async step(p, fn) {
+      await guard(p);
+      try { return await fn(); }
+      catch (error) {
+        stopped = error;
+        throw error;
+      }
+    },
+    async proofPage() {
+      const p = await scope.step(page, () => task.newPage());
+      check(p.label !== 'p1', 'EGO_PAGE_CHANGED');
+      labels.add(p.label);
+      await guard(p);
+      return p;
+    },
+    async closeProof(p) {
+      await scope.step(p, () => p.close());
+      labels.delete(p.label);
+    },
+  };
+  if (finishing) {
+    await siteCheck(scope, page, site === 'flow' ? FLOW : gemini);
+    await guard(page);
+    await task.finish({ keep: [] });
+    return { finished: true };
+  }
+  return scope;
+}
+
+async function siteCheck(scope, p, origin) {
+  const url = new URL(await scope.step(p, () => p.url()));
+  if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
+  check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED');
+  if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED');
+  return url.origin + url.pathname;
+}
+
+// A retained object is needed for strict DOM node identity across the two
+// quote checks. Only Page-bound Runtime methods are used for this purpose.
+async function operation(scope, p, origin, fn) {
+  const adapter = new EventEmitter();
+  const step = f => scope.step(p, f);
+  await siteCheck(scope, p, origin);
+  await step(() => p.events());
+  adapter.send = async (method, data, timeout = 8000) => {
+    check(['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
+    await siteCheck(scope, p, origin);
+    const reply = await step(() => p.cdp(method, data, { timeout }));
+    for (const event of await step(() => p.events())) {
+      if (['Page.frameNavigated', 'Page.navigatedWithinDocument'].includes(event.method)) {
+        adapter.emit(event.method, event.params);
+      }
+    }
+    return reply;
+  };
+  return pageOperation(adapter, fn);
+}
+
+async function openProof(scope, account) {
+  const p = await scope.proofPage();
+  await scope.step(p, () => p.goto(one + '/'));
+  const inspect = await operation(scope, p, one, onePlan);
+  const started = Date.now();
+  const valid = () => inspect.valid() && Date.now() - started <= 60000;
+  return {
+    valid,
+    async verify() {
+      check(valid(), 'ULTRA_UNCONFIRMED');
+      const status = await inspect([account]);
+      check(valid() && status === 'OK', status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
+      return Date.now();
+    },
+    async close() {
+      await inspect.dispose();
+      await scope.closeProof(p);
+    },
+  };
+}
+
+// saveAs must run before the ego script ends. Never use the browser filename,
+// browser download directory or a temporary path supplied by the page.
+export async function capture(scope, dir, click, ms, consume) {
+  check(ms > 0, 'DOWNLOAD_TIMEOUT');
+  plainDirectory(dir);
+  const stage = mkdtempSync(join(dir, '.ego-'));
+  const source = join(stage, randomUUID());
+  const p = scope.page;
+  try {
+    await scope.guard(p);
+    const pending = p.waitForEvent('download', { timeout: Math.min(30000, ms) });
+    pending.catch(() => {});
+    await click();
+    const download = await pending;
+    await scope.step(p, () => download.saveAs(source));
+    plainDirectory(stage);
+    await scope.guard(p);
+    return await consume(source);
+  } finally {
+    try { unlinkSync(source); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    rmdirSync(stage);
+  }
+}
+
+export function flowRuntime(scope) {
+  const p = scope.page;
+  const step = async fn => {
+    await siteCheck(scope, p, FLOW);
+    return scope.step(p, fn);
+  };
+  const session = {
+    targetId: 'ego:' + scope.id, shared: true, launched: false,
+    page: {
+      close() {},
+      async send(method, event) {
+        if (method === 'Input.dispatchMouseEvent' && event.type === 'mouseMoved') {
+          return step(() => p.mouse.move(event.x, event.y, { label: 'Inspect generated image details' }));
+        }
+        check(method === 'Input.dispatchKeyEvent' && event.key === 'Escape');
+        if (event.type === 'keyDown') await step(() => p.keyboard.press('Escape'));
+      },
+    },
+    ui: (action, state) => step(() => p.evaluate(flowUI, [action, state])),
+    operation: fn => operation(scope, p, FLOW, fn),
+    openProof: (_, account) => openProof(scope, account),
+    submit: (x, y, validate) => step(() => {
+      validate();
+      return p.mouse.click(x, y, { label: 'Submit one verified image' });
+    }),
+  };
+  return {
+    ego: true,
+    async connect() {
+      await scope.step(p, () => p.goto(FLOW));
+      await step(() => p.snapshot());
+      return session;
+    },
+    download: (_, dir, ratio, click, deadline) => capture(scope, dir, click, deadline - Date.now(),
+      source => saveOriginal(source, dir, ratio)),
+  };
+}
+
+export async function geminiIdentity(account) {
+  const prefix = /^Google (Account|帐号|账号|帳戶|账户)/i;
+  function readLabel(node) {
+    if (prefix.test(node.ariaLabel)) return node.ariaLabel;
+    if (!node.closest('sidenav-mavatar-footer')) return '';
+    const fields = (node.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => document.getElementById(id))
+      .filter(e => e && node.contains(e) && prefix.test(e.textContent.trim()));
+    return fields.length === 1 ? fields[0].textContent.trim() : '';
+  }
+  const visible = e => e.getClientRects().length && e.checkVisibility({ opacityProperty: true }) &&
+    !e.closest('[hidden],[inert],[aria-hidden=true]');
+  const nodes = [...document.querySelectorAll('a[aria-label],sidenav-mavatar-footer a[aria-labelledby]')]
+    .filter(e => e.origin === 'https://accounts.google.com' && visible(e) && readLabel(e));
+  const label = nodes.length === 1 ? readLabel(nodes[0]) : '';
+  const ids = label.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
+  if (!account || nodes.length !== 1 || ids?.length !== 1 ||
+      !/\bmu\b/i.test(label.toLowerCase().replace(ids[0], ''))) return 'ACCOUNT_UNCONFIRMED';
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(ids[0]))), n => n.toString(16).padStart(2, '0')).join('');
+  if (!nodes[0].isConnected || !visible(nodes[0]) || readLabel(nodes[0]) !== label || hash !== account) return 'ACCOUNT_MISMATCH';
+  return 'OK';
+}
+
+async function media(scope, dir, slug) {
+  const p = scope.page;
+  const inspect = index => scope.step(p, () => p.evaluate(i => {
+    const latest = [...document.querySelectorAll('model-response,.response-container,[data-message-author-role=model]')].at(-1);
+    const buttons = [...latest?.querySelectorAll('button,a') || []].filter(b =>
+      b.getClientRects().length && /download|下载|下載/i.test(b.ariaLabel || b.title || b.innerText));
+    if (i < 0) return buttons.length;
+    if (!buttons[i]) return false;
+    buttons[i].click();
+    return true;
+  }, index));
+  const count = await inspect(-1);
+  const files = [];
+  if (!count) return files;
+  const output = outputDirectory(join(dir, todayStr(), slug));
+  for (let i = 0; i < count; i++) {
+    const path = await capture(scope, output, async () => {
+      await siteCheck(scope, p, gemini);
+      check(await inspect(i), 'DOWNLOAD_UNAVAILABLE');
+    }, 30000, file => {
+      const info = lstatSync(file);
+      check(info.isFile() && info.nlink === 1 && info.size <= 256 * 1024 * 1024, 'INVALID_MEDIA');
+      const bytes = readFileSync(file);
+      const head = bytes.subarray(0, 16).toString('hex');
+      const ext = head.startsWith('89504e470d0a1a0a') ? 'png' : head.startsWith('ffd8ff') ? 'jpg' :
+        /^52494646.{8}57454250/.test(head) ? 'webp' : /^.{8}66747970/.test(head) ? 'mp4' :
+        head.startsWith('1a45dfa3') ? 'webm' : '';
+      check(ext, 'INVALID_MEDIA');
+      const destination = join(output, randomUUID() + '.' + ext);
+      writeFileSync(destination, bytes, { flag: 'wx' });
+      return destination;
+    });
+    files.push(path);
+  }
+  return files;
+}
+
+async function web(scope, request, receipt) {
+  const { cfg, args, action, url } = request;
+  const p = scope.page;
+  const account = binding();
+  const step = async fn => {
+    await siteCheck(scope, p, gemini);
+    return scope.step(p, fn);
+  };
+  const evaluate = (fn, value) => step(() => p.evaluate(fn, value));
+  const identity = () => evaluate(geminiIdentity, account);
+  let proof;
+  const cdp = {
+    ego: true, close() {},
+    evalJs: code => code === 'location.href' ? siteCheck(scope, p, gemini) : step(() => p.evaluate(code)),
+    evaluateValue: evaluate,
+    async send(method, event) {
+      if (method === 'Input.insertText') return step(() => p.keyboard.insertText(event.text));
+      check(method === 'Input.dispatchKeyEvent' && event.key === 'Escape');
+      if (event.type === 'keyDown') await step(() => p.keyboard.press('Escape'));
+    },
+    async upload({ x, y }, files) {
+      await this.verify();
+      const pending = p.waitForFileChooser({ timeout: 9000 });
+      pending.catch(() => {});
+      await step(() => p.mouse.click(x, y, { label: 'Choose local Gemini files' }));
+      const chooser = await pending;
+      await step(() => chooser.setFiles(files));
+    },
+    async verify() {
+      check(account && binding() === account, 'ACCOUNT_UNCONFIRMED');
+      const status = await identity();
+      check(status === 'OK', status);
+      proof ??= await openProof(scope, account);
+      return proof.verify();
+    },
+    async beforeSend(expected) {
+      const verified = await this.verify();
+      const current = await inspectGeminiState(this);
+      check(current.status === 'READY', current.status);
+      check(await evaluate(text => {
+        const e = document.activeElement;
+        const normalize = s => s.replace(/\u200B/g, '').replace(/\s+/g, ' ').trim();
+        return (e?.isContentEditable || e?.tagName === 'TEXTAREA') &&
+          normalize(e.value ?? e.innerText ?? '') === normalize(text);
+      }, expected), 'INPUT_INCOMPLETE');
+      check(proof.valid() && Date.now() - verified <= 2500 && binding() === account, 'ULTRA_UNCONFIRMED');
+      receipt.submitted = true;
+    },
+    media: (config, slug) => media(scope, config.mediaArchiveDir, slug),
+  };
+  await scope.step(p, () => p.goto(url));
+  await step(() => p.snapshot());
+  const state = await waitForGeminiReady(cdp, 10000);
+  const href = await siteCheck(scope, p, gemini);
+  check(state?.status === 'READY', state?.status || 'UNAVAILABLE');
+  check(href.replace(/\/$/, '') === url.replace(/\/$/, ''), 'CHAT_UNAVAILABLE');
+  const status = await identity();
+  const data = { href, hasInput: state.hasInput, currentModel: state.currentModel, bound: !!account,
+    identityMatched: status === 'OK', planVerified: false, notesDir: resolveNotesDir(cfg),
+    mediaArchiveDir: cfg.mediaArchiveDir, defaultModel: cfg.chrome.defaultModel };
+  if (action === 'status' || action === 'open') {
+    if (action === 'open' && status === 'OK' && (args.model || !args.chatUrl)) {
+      const { availableOptions, ...model } = await ensureModelSelected(cdp, args.model || cfg.chrome.defaultModel);
+      data.modelResult = model;
+    }
+    return { ...data, ok: status === 'OK', status: status === 'OK' ? 'READY' : status, submitted: false };
+  }
+  check(action === 'ask', 'INVALID_ARGUMENT');
+  check(status === 'OK', status);
+  await cdp.verify();
+  const result = await askGeminiWeb(args, { ...request, cdp });
+  if (result.ok) await proof.close();
+  if (result.url) result.url = await siteCheck(scope, p, gemini);
+  if (result.href) result.href = await siteCheck(scope, p, gemini);
+  return { ...result, submitted: result.submitted ?? receipt.submitted };
+}
+
+export async function execute(api, request) {
+  const receipt = { submitted: false };
+  let scope;
+  try {
+    scope = await ownSpace(api, request);
+    if (request.action === 'finish') return scope;
+    const result = request.site === 'flow' ?
+      await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
+    return { spaceId: scope.id, result };
+  } catch (err) {
+    return { spaceId: scope?.id, result: { ok: false, status: err.status || 'EGO_STOPPED',
+      submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' } };
+  }
+}
+
+export async function serve(pipe, token, api) {
+  const socket = connect(pipe);
+  const lines = createInterface({ input: socket });
+  socket.write(token + '\n');
+  try {
+    const { value } = await lines[Symbol.asyncIterator]().next();
+    const response = await execute({ ...api, disconnected: () => socket.destroyed || socket.readableEnded }, JSON.parse(value));
+    socket.end(JSON.stringify(response) + '\n');
+  } finally { lines.close(); }
+}
