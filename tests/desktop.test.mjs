@@ -628,3 +628,46 @@ test('unstructured UIA text cannot justify empty or merged cells', async t => {
     [['前文', '站点 数量 结果', '北桥 15', '南桥 31 已完成', '后文'], tableReport()],
   ]) await checkTable(t, { ...snapshot, fragments: ui }, text, false);
 });
+
+for (const [kind, raw, grid] of [
+  ['single column', '| 数量 |\n| --- |\n| 15 |',
+    { rows: 2, columns: 1, cells: [['数量'], ['15']] }],
+  ['short delimiter', '| 数量 | 备注 |\n| -- | -- |\n| 15 | 完成 |',
+    { rows: 2, columns: 2, cells: [['数量'], ['备注'], ['15'], ['完成']] }],
+]) {
+  test(`Markdown table detection: ${kind}`, async t => {
+    for (const [label, fragments, valid] of [
+      ['verified grid', [grid], true],
+      ['raw Markdown without a grid', raw.split('\n'), false],
+      ['missing UIA fragments', [], false],
+      ['flat text would hide changed spacing', raw.replace('15', '1 5').split('\n'), false],
+      ['grid with changed spacing', [{ ...grid, cells: grid.cells.map(c => c[0] === '15' ? ['1 ', '5'] : c) }], false],
+      ['grid with wrong width', [{ ...grid, columns: grid.columns + 1 }], false],
+    ]) await t.test(label, st => checkTable(st, { ...snapshot, fragments }, raw, valid));
+  });
+}
+
+test('Markdown table detection rejects inconsistent widths before a flat equality shortcut', async t => {
+  for (const raw of [
+    '| 数量 |\n| -- | -- |\n| 15 |',
+    '| 数量 | 备注 |\n| --- |\n| 15 | 完成 |',
+    '| 数量 | 备注 |\n| - | - |\n| 15 |',
+    '| 数量 | 备注 |\n| -- | |\n| 15 | 完成 |',
+  ]) await checkTable(t, { ...snapshot, fragments: [raw] }, raw, false);
+});
+
+test('Markdown table detection respects fences, ordinary prose, alignment and escaped pipes', async t => {
+  const code = '| 数量 |\n| -- |\n| 15 |';
+  const grid = { rows: 2, columns: 2, cells: [['项目|别名'], ['数量'], ['北|桥'], ['15']] };
+  for (const [raw, fragments] of [
+    ['~~~text\n' + code + '\n~~~', [code]],
+    ['```\n' + code + '\n```', [code]],
+    ['一段普通文字\n甲 | - | 乙', ['一段普通文字', '甲 | - | 乙']],
+    ['第一段 A | B\n这是普通正文。\n---', ['第一段 A | B', '这是普通正文。', '---']],
+    ['A \\| B\n-- \\| --', ['A | B', '-- | --']],
+    ['项目\\|别名 | 数量\n:- | -:\n北\\|桥 | 15', [grid]],
+    ['| 项目\\|别名 | 数量 |\n| :--: | --: |\n| 北\\|桥 | 15 |', [grid]],
+    ['| 项目 |\n| - |\n| ' + String.raw`北\\\|桥` + ' |',
+      [{ rows: 2, columns: 1, cells: [['项目'], ['北\\|桥']] }]],
+  ]) await checkTable(t, { ...snapshot, fragments }, raw, true);
+});

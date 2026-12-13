@@ -118,10 +118,31 @@ function prose(text) {
   return text.normalize('NFC').replace(/[\s\u200b\ufeff]/gu, '');
 }
 
-function inlineText(line) {
-  return line.replace(/`([^`]+)`|\[([^\]\n]+)\]\((?:https?:\/\/|#)[^\s)]+\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~/gu,
-    (_, code, link, bold, strong, strike) => code ?? link ?? bold ?? strong ?? strike);
+function inlineText(line, inCell = false) {
+  return line.replace(/`([^`]+)`|\[([^\]\n]+)\]\((?:https?:\/\/|#)[^\s)]+\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\\(\|)/gu,
+    // tableRow has already decoded escaped pipes in cells.
+    (match, code, link, bold, strong, strike, pipe) => code ?? link ?? bold ?? strong ?? strike ?? (inCell ? match : pipe));
 }
+
+// Only unescaped pipes identify columns. Keep interior empty cells and
+// strip at most one optional outer delimiter on either side.
+function tableRow(line) {
+  if (!line?.includes('|')) return null;
+  const row = line.trim();
+  const cells = [''];
+  for (let i = 0; i < row.length; i++) {
+    if (row[i] === '\\' && (row[i + 1] === '\\' || row[i + 1] === '|')) {
+      cells[cells.length - 1] += row[++i];
+    } else if (row[i] === '|') cells.push('');
+    else cells[cells.length - 1] += row[i];
+  }
+  if (cells.length === 1) return null;
+  if (cells[0] === '') cells.shift();
+  if (cells.at(-1) === '') cells.pop();
+  return cells.map(cell => cell.trim());
+}
+
+const isDelimiter = cell => /^:?-+:?$/u.test(cell);
 
 function displayedLines(markdown) {
   const lines = markdown.split('\n');
@@ -147,21 +168,23 @@ function displayedLines(markdown) {
       table = false;
       continue;
     }
-    if (!line.includes('|')) table = false;
-    const header = !table && line.includes('|') &&
-      /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/u.test(lines[i + 1] || '');
-    if (header) {
+    const cells = tableRow(line);
+    if (!cells) table = false;
+    const separator = !table && tableRow(lines[i + 1]);
+    // A delimiter may have just one column or one dash. Validate the
+    // candidate before any exact-text or whitespace-insensitive fallback.
+    if (separator?.length && (cells ? separator.some(isDelimiter) : separator.every(isDelimiter))) {
+      check(cells && cells.length === separator.length && separator.every(isDelimiter),
+        'MARKDOWN_MISMATCH');
       flush();
-      const columns = lines[++i].trim().replace(/^\||\|$/gu, '').split('|').length;
-      table = { columns, rows: 0, cells: [] };
+      table = { columns: cells.length, rows: 0, cells: [] };
       blocks.push(table);
+      i++;
     }
     if (table) {
-      const cells = line.trim().replace(/^\||(?<!\\)\|$/gu, '').split(/(?<!\\)\|/gu)
-        .map(cell => inlineText(cell.trim().replaceAll('\\|', '|')));
       check(cells.length === table.columns, 'MARKDOWN_MISMATCH');
       table.rows++;
-      table.cells.push(...cells);
+      table.cells.push(...cells.map(cell => inlineText(cell, true)));
     } else {
       text += inlineText(line.replace(/^ {0,3}(?:#{1,6}|[-+*]|>)\s+/u, '')) + '\n';
     }
@@ -175,9 +198,9 @@ function cellText(text) {
 }
 
 function verifyMarkdown(markdown, fragments) {
-  check(Array.isArray(fragments) && fragments.length, 'MARKDOWN_UNAVAILABLE');
   const blocks = displayedLines(markdown);
   const tables = blocks.filter(block => block.cells);
+  check(Array.isArray(fragments) && fragments.length, tables.length ? 'MARKDOWN_MISMATCH' : 'MARKDOWN_UNAVAILABLE');
   const grids = fragments.filter(part => typeof part !== 'string');
   // Even an equal number of flat text runs cannot prove boundaries: a
   // split cell and an empty neighbor produce the same number of runs.
