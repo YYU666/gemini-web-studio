@@ -1,7 +1,48 @@
+// Read only the Google One home header and its explicit current-plan pair.
+// The same remote object is retained for this operation only.
+export async function onePlan(account, proof) {
+  if (location.href === 'about:blank') return 'LOADING';
+  if (!['https://one.google.com/', 'https://one.google.com/?g1_landing_page=1'].includes(location.href) ||
+      proof.changed) return 'ULTRA_UNCONFIRMED';
+  if (document.readyState !== 'complete') return 'LOADING';
+  const visible = e => e.getClientRects().length && e.checkVisibility({ opacityProperty: true }) &&
+    !e.closest('[hidden],[aria-hidden=true],[inert]');
+  const headers = [...document.querySelectorAll('header a[aria-label],header button[aria-label],' +
+    '[role=banner] a[aria-label],[role=banner] button[aria-label]')].filter(b =>
+    visible(b) && /^Google (Account|帐号|账号|帳戶)/i.test(b.ariaLabel));
+  const header = headers[0];
+  const label = header?.ariaLabel;
+  const ids = label?.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
+  if (headers.length !== 1 || ids?.length !== 1) return 'ACCOUNT_UNCONFIRMED';
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(ids[0]))), n => n.toString(16).padStart(2, '0')).join('');
+  if (hash !== account) return 'ACCOUNT_MISMATCH';
+  if (!header.isConnected || header.ariaLabel !== label || !visible(header) ||
+      (proof.header && proof.header !== header) || proof.changed) return 'ACCOUNT_UNCONFIRMED';
+  const labels = [...document.querySelectorAll('main div')].filter(e => !e.childElementCount && visible(e) &&
+    /^(?:Current plan|目前方案|当前方案)$/i.test(e.innerText.trim()));
+  const group = labels[0]?.parentElement;
+  const blocked = 'a,button,[role=button],[role=link],[role=option],[data-promo],[class*="promo" i],' +
+    '[class*="upgrade" i],[data-other-account],.other-account,[data-current-account="false"]';
+  if (labels.length !== 1 || !visible(group) || group.firstElementChild !== labels[0] ||
+      group.childElementCount !== 2 || !visible(group.lastElementChild) ||
+      group.closest(blocked) || group.querySelector(blocked) ||
+      group.innerText.trim().replace(/\s+/g, ' ') !== labels[0].innerText.trim() + ' Google AI Ultra' ||
+      !/^Google AI Ultra$/i.test(group.lastElementChild.innerText.trim().replace(/\s+/g, ' ')) ||
+      (proof.group && group !== proof.group)) return 'ULTRA_UNCONFIRMED';
+  if (!proof.header) {
+    Object.assign(proof, { header, group });
+    proof.observer = new MutationObserver(() => { proof.changed = true; });
+    proof.observer.observe(header, { attributes: true, attributeFilter: ['aria-label'] });
+    proof.observer.observe(group, { characterData: true, childList: true, subtree: true });
+  }
+  return 'OK';
+}
+
 // Executed only on the Flow page. Return decisions, never account labels, signed
 // URLs, prompts, body text or account chooser contents to MCP.
 export async function flowUI(action, { account, project, prompt, aspectRatio, asset,
-  maxPlanCredits = 0, planBalance, cost, expectedQuote, shared, preparing } = {}) {
+  maxPlanCredits = 0, planBalance, cost, expectedQuote, shared, preparing, oneCheckedAt } = {}, operation) {
   const fail = status => ({ status });
   if (location.origin === 'https://accounts.google.com') {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
@@ -68,17 +109,21 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
   if (!account || !identity) return fail('ACCOUNT_UNCONFIRMED');
   if (await digest(identity) !== account) return fail('ACCOUNT_MISMATCH');
   if (!avatar.isConnected || identity !== email(avatar.ariaLabel)) return fail('ACCOUNT_UNCONFIRMED');
+  if (operation?.header && (operation.header !== avatar || operation.changed || operation.href !== location.href)) {
+    return fail('ACCOUNT_UNCONFIRMED');
+  }
+  const excluded = 'button,a,[role=button],[role=link],[role=option],[data-promo],[class*="promo" i],' +
+    '[class*="upgrade" i],[data-other-account],.other-account,[data-current-account="false"]';
+  const currentSelector = '[data-current-account],flow-current-account,.current-account';
   // A bare product name anywhere in a dialog is not evidence of subscription.
   // Require one current-account section and a labelled, non-interactive field
   // in that same section. Unknown markup must fail closed.
   function entitlement(root) {
-    const active = one(all('[data-current-account],flow-current-account,.current-account', root));
+    const active = one(all(currentSelector, root));
     if (!active || email(active.innerText) !== identity) return fail('ACCOUNT_UNCONFIRMED');
     if (shared && !/^mu\b/im.test(active.innerText.split('\n').filter(s => !s.includes('@')).join('\n'))) {
       return fail('ACCOUNT_UNCONFIRMED');
     }
-    const excluded = 'button,a,[role=button],[role=link],[role=option],[data-promo],[class*="promo" i],' +
-      '[class*="upgrade" i],[data-other-account],.other-account,[data-current-account="false"]';
     const field = one(all('[data-current-plan],.current-plan,flow-current-plan,dt,' +
       '[aria-label="Current plan"],[aria-label="目前方案"],[aria-label="当前订阅"]', active)
       .filter(el => el.tagName !== 'DT' || /^(?:Current plan|Subscribed plan|Current subscription|目前方案|目前訂閱|当前方案|当前订阅)$/i.test(text(el))));
@@ -106,6 +151,34 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     if (!current) return fail('ACCOUNT_UNCONFIRMED');
     if (current !== identity) return fail('ACCOUNT_MISMATCH');
     const proof = entitlement(panel);
+    // A badge can identify the supported Flow layout, never prove membership.
+    // This route requires a second, independently authenticated Google One UI.
+    if (shared && operation && proof.status === 'ACCOUNT_UNCONFIRMED' &&
+        panel.closest('flow-account-panel') && !all(currentSelector, panel).length) {
+      const info = one(all('.user-info-container', panel));
+      if (!info || info.closest(excluded) ||
+          all('.user-name,.user-email,.account-badge', info).some(e => e.closest(excluded) || e.querySelector(excluded)) ||
+          email(info.innerText) !== identity || !/^mu\b/i.test(text(one(all('.user-name', info)))) ||
+          text(one(all('.user-email', info))).toLowerCase() !== identity ||
+          !/^Ultra$/i.test(text(one(all('.account-badge', info)))) ||
+          /upgrade\s+to|升級至|升级到|\b(?:Pro|Plus|Free)\b/i.test(text(info)) ||
+          all('[data-current-plan],.current-plan,flow-current-plan,dt', panel).length) return fail('ULTRA_UNCONFIRMED');
+      const link = one(all('a', panel).filter(a => /^(?:Manage subscription|管理訂閱項目|管理订阅)$/i.test(text(a))));
+      if (!link) return fail('ULTRA_UNCONFIRMED');
+      const url = new URL(link.href);
+      if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/AccountChooser' ||
+          url.searchParams.getAll('Email').length !== 1 || url.searchParams.get('Email').toLowerCase() !== identity ||
+          url.searchParams.getAll('continue').length !== 1 ||
+          !/^https:\/\/one\.google\.com\/settings(?:\?|$)/.test(url.searchParams.get('continue'))) return fail('ULTRA_UNCONFIRMED');
+      if (!oneCheckedAt) return fail('ONE_REQUIRED');
+      if (!Number.isFinite(oneCheckedAt) || Date.now() < oneCheckedAt || Date.now() - oneCheckedAt > 2500) return fail('ULTRA_UNCONFIRMED');
+      operation.header = avatar;
+      operation.href = location.href;
+      operation.observer = new MutationObserver(() => { operation.changed = true; });
+      operation.observer.observe(avatar, { attributes: true, attributeFilter: ['aria-label'] });
+      return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'),
+        planBalance: 0, oneVerified: true };
+    }
     if (proof.status !== 'OK') return proof;
     return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'), planBalance: proof.planBalance };
   }
@@ -137,7 +210,38 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     return close ? click(close) : ok;
   }
   if (action === 'standard') return trigger ? ok : click(agent);
-  if (action === 'settings') return click(trigger);
+  const composer = editor?.closest('flow-prompt-box');
+  const overlaySelector = '.cdk-overlay-pane > flow-prompt-box-settings.settings-content-overlay';
+  const overlays = () => all(overlaySelector);
+  const track = operation?.settings;
+  const sameSource = () => track && track.editor === editor && track.composer === composer &&
+    track.trigger === trigger && track.project === id && track.href === location.href && composer.contains(trigger);
+  if (action === 'settings') {
+    if (!operation) return click(trigger);
+    if (!trigger?.matches('button.settings-trigger-button[cdkoverlayorigin]')) {
+      return track || operation.header ? fail('SETTINGS_UNVERIFIED') : click(trigger);
+    }
+    if (!editor || !composer?.contains(trigger) || all('flow-prompt-box').length !== 1 ||
+        document.querySelectorAll(overlaySelector).length || all('flow-credit-cost-label').length ||
+        (track && (!sameSource() || !track.closed || track.overlay.isConnected)) ||
+        (!!track !== (prompt !== undefined))) return fail('SETTINGS_UNVERIFIED');
+    const result = click(trigger);
+    if (result.status !== 'OK') return result;
+    const until = Date.now() + 2200;
+    while (!overlays().length && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 50));
+    const overlay = one(overlays());
+    if (!overlay || overlay === track?.overlay || !editor.isConnected || !trigger.isConnected ||
+        !avatar.isConnected || identity !== email(avatar.ariaLabel) || operation.changed ||
+        location.pathname.split('/')[2] !== project) return fail('SETTINGS_UNVERIFIED');
+    operation.settings = { editor, composer, trigger, project: id, href: location.href, overlay, reopened: !!track };
+    return ok;
+  }
+  if (track && ['image', 'resolution', 'count', 'ratio', 'choose', 'check', 'submit'].includes(action)) {
+    if (!sameSource() || track.closed || one(overlays()) !== track.overlay ||
+        all('flow-prompt-box').length !== 1) return fail('SETTINGS_UNVERIFIED');
+    if (['image', 'resolution', 'count', 'ratio'].includes(action) &&
+        !track.overlay.contains({ image, resolution, count, ratio }[action])) return fail('SETTINGS_UNVERIFIED');
+  }
   if (action === 'image') return selected(image) ? ok : click(image);
   if (action === 'resolution') return !resolution || selected(resolution) ? ok : click(resolution);
   if (action === 'count') return selected(count) ? ok : click(count);
@@ -146,11 +250,15 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     click(one(all('[role=menuitemradio]').filter(b => text(b).split(' ')[0] === aspectRatio)));
   const submit = label('Start generation') || label('開始生成');
   if (action === 'check' || action === 'submit') {
-    const composer = editor?.closest('flow-prompt-box');
     const price = one(all('flow-credit-cost-label'));
     const controls = trigger?.getAttribute?.('aria-controls');
     const settings = controls && document.getElementById(controls);
-    const belongs = e => e && (composer.contains(e) || (settings && visible(settings) && settings.contains(e)));
+    const content = track && one(all('.settings-content', track.overlay));
+    if (track && (!content || !resolution || (controls && !settings?.contains(track.overlay)) ||
+        (track.reopened && (cost === undefined || expectedQuote === undefined)) ||
+        (action === 'submit' && (!track.reopened || track.price !== price)))) return fail('SETTINGS_UNVERIFIED');
+    const belongs = e => e && (track ? content.contains(e) :
+      composer.contains(e) || (settings && visible(settings) && settings.contains(e)));
     if (!composer || !trigger || !composer.contains(trigger) || !belongs(price) ||
         ![image, count, ratio].every(belongs) || (resolution && !belongs(resolution))) return fail('SETTINGS_UNVERIFIED');
     const rect = price.getBoundingClientRect();
@@ -173,10 +281,20 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
     if ((cost !== undefined && cost !== credits) || (expectedQuote !== undefined && expectedQuote !== quote)) return fail('COST_CHANGED');
     // Keep the final settings open. A disappeared or obscured quote cannot
     // authorize a click. Re-read both the quote and plan before locating it.
-    if (action === 'check') return { ...(prompt === undefined ? click(trigger) : ok), credits, quote };
+    if (action === 'check') {
+      if (track) {
+        if (track.reopened !== (prompt !== undefined)) return fail('SETTINGS_UNVERIFIED');
+        track.price = price;
+        track.closed = !track.reopened;
+      }
+      return { ...(prompt === undefined ? click(trigger) : ok), credits, quote };
+    }
     if (!submit || !composer.contains(submit) || cost !== credits || quote !== expectedQuote) return fail('COST_CHANGED');
     const current = entitlement(document);
-    if (current.status !== 'OK') return current;
+    if (operation?.header) {
+      if (!shared || !Number.isFinite(oneCheckedAt) || Date.now() < oneCheckedAt || Date.now() - oneCheckedAt > 2500 ||
+          credits !== 0 || all(currentSelector).length || !track?.reopened) return fail('ULTRA_UNCONFIRMED');
+    } else if (current.status !== 'OK') return current;
     if (credits && (!Number.isSafeInteger(current.planBalance) || current.planBalance < credits)) return fail('PLAN_CREDITS_UNVERIFIED');
   }
   const media = all('img').filter(e => e.naturalWidth >= 256 && e.naturalHeight >= 256 &&
@@ -187,6 +305,8 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
         media.length || all('video,[role=progressbar]').length ||
         !/Start creating or drop media|開始建立或將媒體拖曳到這裡/i.test(document.body.innerText)) return fail('SETTINGS_UNVERIFIED');
     if (action === 'insert') {
+      if (track && (!sameSource() || !track.closed || track.overlay.isConnected ||
+          overlays().length || all('flow-credit-cost-label').length)) return fail('SETTINGS_UNVERIFIED');
       if (editor.textContent.trim()) return fail('UNSENT_DRAFT');
       editor.focus();
       return document.activeElement === editor && document.execCommand('insertText', false, prompt)
@@ -201,21 +321,53 @@ export async function flowUI(action, { account, project, prompt, aspectRatio, as
   const img = one(media);
   if (!img || !img.complete) return { status: 'PENDING', draftStillVisible: editor?.innerText.trim() === prompt,
     emptyGallery: /Start creating or drop media|開始建立或將媒體拖曳到這裡/i.test(document.body.innerText) };
-  const card = img.closest('[data-tile-id],[data-media-id],[data-asset-id],article,[role=listitem],flow-media-tile');
-  const key = card?.dataset.tileId || card?.dataset.mediaId || card?.dataset.assetId || img.currentSrc;
-  if (!card || !key || ![img.alt, img.title, card.ariaLabel, ...all('[data-prompt],p,span', card)
-    .map(el => el.dataset.prompt || el.innerText)].some(s => s?.trim() === prompt)) return fail('RESULT_UNVERIFIED');
+  const tile = img.closest('flow-grid-tile-container');
+  const card = tile || img.closest('[data-tile-id],[data-media-id],[data-asset-id],article,[role=listitem],flow-media-tile');
+  const key = tile ? img.dataset.mediaId : card?.dataset.tileId || card?.dataset.mediaId || card?.dataset.assetId || img.currentSrc;
+  if (!card || !key || (tile && (!operation || one(all('flow-grid-tile-container')) !== tile))) return fail('RESULT_UNVERIFIED');
   const fingerprint = await digest(key);
-  if (asset && asset !== fingerprint) return fail('RESULT_CHANGED');
+  if (!img.isConnected || (asset && asset !== fingerprint)) return fail('RESULT_CHANGED');
+  if (tile) {
+    // Flow shows a generated title, not the prompt, on the grid. Require a
+    // fresh info panel opened by this exact tile and match its full prompt.
+    const panels = all('flow-info-panel');
+    if (action === 'result') {
+      if (panels.length || !prompt) return fail('RESULT_UNVERIFIED');
+      operation.tile = tile;
+    } else {
+      if (operation.tile !== tile || asset !== fingerprint) return fail('RESULT_CHANGED');
+      if (action === 'info') {
+        const button = one(all('button.footer-left[aria-haspopup]', tile));
+        if (panels.length || button?.ariaExpanded !== 'false') return fail('RESULT_UNVERIFIED');
+        operation.info = button;
+        return click(button, 'RESULT_UNVERIFIED');
+      }
+      if (action === 'details') {
+        const panel = one(panels);
+        const field = panel && one(all('flow-expandable-prompt .prompt-text', panel));
+        if (operation.info?.ariaExpanded !== 'true' || !tile.contains(operation.info) ||
+            !field || field.innerText.trim() !== prompt) return fail('RESULT_UNVERIFIED');
+        operation.confirmed = fingerprint;
+        return ok;
+      }
+      if (operation.confirmed !== fingerprint || panels.length) return fail('RESULT_UNVERIFIED');
+    }
+  } else if (operation?.tile || ![img.alt, img.title, card.ariaLabel, ...all('[data-prompt],p,span', card)
+    .map(el => el.dataset.prompt || el.innerText)].some(s => s?.trim() === prompt)) return fail('RESULT_UNVERIFIED');
   if (action === 'result') {
     const r = img.getBoundingClientRect();
-    return { ...ok, asset: fingerprint, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    return { ...ok, asset: fingerprint, needsDetails: !!tile, x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }
   if (action === 'more') return click(one(all('button', card).filter(b =>
     /^more_vert$/.test(text(b)) || /^(?:More (?:options|actions)|更多選項|更多操作)$/i.test(b.ariaLabel))), 'DOWNLOAD_UNAVAILABLE');
   const options = all('[role=menuitem],[role=menuitemradio],[role=menu] button');
+  if (tile && !options.length) return fail('MENU_LOADING');
   if (action === 'download') return click(one(options.filter(b => /^(?:download )?(?:Download|下載)(?: (?:chevron_right|arrow_right))?$/i.test(text(b)))), 'DOWNLOAD_UNAVAILABLE');
-  if (action === 'original') return click(one(options.filter(b =>
-    /^(?:download )?(?:original(?: size| resolution| quality)?|原图|原圖|原始大小|原始解析度|原始畫質|原始檔案)(?: \(\d+K\))?$/i.test(text(b)))), 'ORIGINAL_UNAVAILABLE');
+  if (action === 'original') {
+    const originals = options.filter(b =>
+      /^(?:download |1K )?(?:original(?: size| resolution| quality)?|原图|原圖|原始大小|原始解析度|原始畫質|原始檔案)(?: \(1K\))?$/i.test(text(b)));
+    if (tile && !originals.length && all('[role=menu]').length === 1) return fail('MENU_LOADING');
+    return click(one(originals), 'ORIGINAL_UNAVAILABLE');
+  }
   return fail('CONTROL_UNAVAILABLE');
 }

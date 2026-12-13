@@ -1,0 +1,234 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+import { EventEmitter } from 'node:events';
+import { pageOperation } from '../mcp/flow-browser.mjs';
+import { flowUI, onePlan } from '../mcp/flow-ui.mjs';
+
+const user = 'mu@example.test';
+const account = createHash('sha256').update(user).digest('hex');
+test('operation handle is invalid after a navigation even if the same URL returns', async () => {
+  for (const event of ['Page.frameNavigated', 'Page.navigatedWithinDocument']) {
+    const page = new EventEmitter();
+    page.send = async () => ({ result: { objectId: 'fixture', value: 'OK' } });
+    const read = await pageOperation(page, onePlan);
+    assert.equal(await read([account]), 'OK');
+    page.emit(event, { frame: {} });
+    await assert.rejects(read([account]), { status: 'PAGE_CHANGED' });
+    await read.dispose();
+    assert.equal(page.listenerCount(event), 0);
+  }
+});
+
+const node = (innerText = '', ariaLabel) => ({
+  innerText, ariaLabel, isConnected: true, getClientRects: () => [{}], checkVisibility: () => true,
+  closest: () => null, querySelector: () => null, querySelectorAll: () => [], contains: () => true,
+  getBoundingClientRect: () => ({ x: 0, y: 0, width: 1, height: 1 }), click() {},
+});
+const env = { crypto, TextEncoder, Date, URL, MutationObserver: class {
+  constructor(fn) { this.notify = fn; }
+  observe() {}
+}, getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }) };
+
+function googleOne() {
+  const header = node('', 'Google Account: mu (' + user + ')');
+  const label = { ...node('目前方案'), childElementCount: 0 };
+  const group = label.parentElement = { ...node('目前方案\nGoogle AI Ultra'), firstElementChild: label,
+    lastElementChild: node('Google AI Ultra'), childElementCount: 2 };
+  const state = { headers: [header], labels: [label], proof: {}, group, header,
+    location: new URL('https://one.google.com/?g1_landing_page=1') };
+  const document = { readyState: 'complete', querySelectorAll: q => q === 'main div' ? state.labels : state.headers };
+  state.verify = () => runInNewContext('(' + onePlan + ')(account,proof)', { ...env, ...state, document, account });
+  return state;
+}
+
+test('Google One current-plan pair for exactly one bound identity, invalidated on navigation and changes', async () => {
+  for (const mutate of [
+    s => { s.location = new URL('https://one.google.com.evil.test/'); },
+    s => { s.location = new URL('https://one.google.com/settings'); },
+    s => { s.location = new URL('https://one.google.com/?expand=upgrade'); },
+    s => { s.header.ariaLabel = 'Google Account: other (other@example.test)'; },
+    s => s.headers.push(s.header), s => s.labels.push(s.labels[0]),
+    s => { s.labels[0].innerText = 'Upgrade to'; }, s => { s.group.lastElementChild.innerText = 'Ultra'; },
+    s => { s.group.innerText = '目前方案\nGoogle AI Ultra\nPro'; },
+    s => { s.group.closest = q => q.includes('[data-promo]') ? node() : null; },
+    s => { s.group.querySelector = q => q.includes('[data-other-account]') ? node() : null; },
+    s => { s.group.lastElementChild.checkVisibility = () => false; },
+    s => s.proof.observer.notify(), s => { s.headers[0] = { ...s.header }; },
+  ]) {
+    const s = googleOne();
+    assert.equal(await s.verify(), 'OK');
+    mutate(s);
+    assert.notEqual(await s.verify(), 'OK');
+  }
+});
+
+// Sanitized Flow DOM. The trigger owns no aria-controls. Each toggle attaches
+// or detaches a different CDK pane outside the single editor.
+function studio() {
+  const header = node('', 'Google Account: mu (' + user + ')');
+  const trigger = { ...node('Nano Banana 3 crop_16_9 x 1', '設定觸發條件'), matches: () => true };
+  const submit = node('', '開始生成');
+  const radio = ['image 圖片', '1k', 'x 1'].map(t => ({ ...node(t), ariaChecked: 'true' }));
+  const ratio = node('16:9', '顯示比例：16:9');
+  const composer = { ...node(), contains: e => e === trigger || e === submit };
+  const editor = { ...node('A quiet lake'), closest: q => q === 'flow-prompt-box' ? composer : null };
+  const price = node('生成內容會使用 0 點');
+  const content = { ...node(), contains: e => [price, ratio, ...radio].includes(e) };
+  const badge = node('ULTRA');
+  const info = { ...node('mu\n' + user + '\nULTRA'), querySelectorAll: q =>
+    ({ '.user-email': [node(user)], '.user-name': [node('mu')], '.account-badge': [badge],
+      '.user-name,.user-email,.account-badge': [badge] })[q] || [] };
+  const link = { ...node('管理訂閱項目'), href: 'https://accounts.google.com/AccountChooser?Email=' + user +
+    '&continue=https%3A%2F%2Fone.google.com%2Fsettings' };
+  const dialog = { ...node('切換帳戶\n' + user), closest: q => q === 'flow-account-panel' ? node() : null,
+    querySelectorAll: q => ({ '.user-info-container': [info], a: [link], button: [node('close')] })[q] || [] };
+  const params = { account, shared: true, aspectRatio: '16:9', project: 'fresh' };
+  const s = { header, editor, price, link, badge, content, radio, params, dialog, editors: [editor], panes: [],
+    operation: {}, location: new URL('https://flow.google.com/project/fresh') };
+  trigger.click = () => {
+    if (s.panes.length) s.panes.pop().isConnected = false;
+    else s.panes.push({ ...node(), querySelectorAll: q => q === '.settings-content' ? [content] : [] });
+  };
+  const document = { body: { innerText: '開始建立或將媒體拖曳到這裡' }, elementFromPoint: () => ({}),
+    querySelectorAll: q => ({
+      'button,[role=button],a': [header, trigger, submit, ratio, node('spark_off', 'Flow 代理')],
+      '[role=dialog],[role=alertdialog]': s.panel ? [dialog] : [],
+      '[role=textbox][contenteditable=true]': s.editors, 'flow-prompt-box': [composer],
+      '.cdk-overlay-pane > flow-prompt-box-settings.settings-content-overlay': s.panes,
+      'flow-credit-cost-label': s.panes.length ? [price] : [], '[role=radio]': radio,
+    })[q] || [] };
+  s.run = action => runInNewContext('(' + flowUI + ')(action,params,operation)', { ...env, ...s, action, document });
+  s.first = async () => {
+    assert.equal((await s.run('settings')).status, 'OK');
+    const first = await s.run('check');
+    assert.equal(first.status, 'OK');
+    assert.equal(s.panes.length, 0);
+    s.panel = true;
+    assert.equal((await s.run('verify')).status, 'ONE_REQUIRED');
+    Object.assign(params, { oneCheckedAt: Date.now(), cost: first.credits, expectedQuote: first.quote });
+    assert.ok((await s.run('verify')).oneVerified);
+    s.panel = false;
+    params.prompt = editor.innerText;
+  };
+  return s;
+}
+
+test('Flow badge only requests an independent current-plan proof, rejects promo, stale and wrong links', async () => {
+  for (const change of [
+    s => { s.badge.closest = q => q.includes('[data-promo]') ? node() : null; },
+    s => { s.link.href = s.link.href.replace(user, 'other@example.test'); },
+    s => { s.link.href = s.link.href.replace('one.google.com', 'example.test'); },
+    s => { s.params.oneCheckedAt = Date.now() - 3000; },
+    s => { s.params.shared = false; },
+  ]) {
+    const s = studio();
+    s.panel = true;
+    assert.equal((await s.run('verify')).status, 'ONE_REQUIRED');
+    s.params.oneCheckedAt = Date.now();
+    change(s);
+    assert.notEqual((await s.run('verify')).status, 'OK');
+  }
+});
+
+test('CDK rejects preexisting, stale, mismatched and ambiguous panes before recheck', async () => {
+  const stale = studio();
+  stale.panes.push(node());
+  assert.equal((await stale.run('settings')).status, 'SETTINGS_UNVERIFIED');
+  for (const change of [
+    s => s.editors.push(s.editor), s => { s.editors[0] = { ...s.editor }; },
+    s => { s.operation.settings.overlay.isConnected = true; },
+    s => { s.location.hash = '#elsewhere'; },
+  ]) {
+    const s = studio();
+    await s.first();
+    change(s);
+    assert.notEqual((await s.run('settings')).status, 'OK');
+  }
+});
+
+test('CDK fresh pane reopens, binds price and parameters, stops on last-step change without coordinates', async () => {
+  for (const change of [
+    null, s => { s.price.innerText = '生成內容會使用 2 點'; },
+    s => { s.content.contains = e => e !== s.price; }, s => { s.content.contains = e => e !== s.radio[1]; },
+    s => s.panes.push(node()), s => { s.panes[0] = { ...s.panes[0] }; },
+    s => { s.editors[0] = { ...s.editor }; }, s => { s.radio[2].ariaChecked = 'false'; },
+    s => { s.params.oneCheckedAt -= 5000; }, s => { s.header.ariaLabel = 'Google Account: other@example.test'; },
+    s => s.operation.observer.notify(), s => { s.location.pathname = '/project/other'; },
+  ]) {
+    const s = studio();
+    await s.first();
+    assert.equal((await s.run('settings')).status, 'OK');
+    assert.equal((await s.run('check')).status, 'OK');
+    change?.(s);
+    const reply = await s.run('submit');
+    assert.equal('x' in reply || 'y' in reply, !change);
+    assert.equal(reply.status === 'OK', !change);
+  }
+});
+
+function gallery() {
+  const prompt = 'An original mountain lake';
+  const header = node('', 'Google Account: mu (' + user + ')');
+  const info = { ...node(), ariaExpanded: 'false' };
+  const field = node(prompt);
+  const panel = { ...node(), querySelectorAll: q => q === 'flow-expandable-prompt .prompt-text' ? [field] : [] };
+  const more = node('more_vert', '更多選項');
+  const tile = { ...node(), querySelectorAll: q => q === 'button' ? [more] :
+    q === 'button.footer-left[aria-haspopup]' ? [info] : [] };
+  const image = { ...node(), naturalWidth: 1344, naturalHeight: 756, complete: true,
+    dataset: { mediaId: 'test-media' }, closest: q => q === 'flow-grid-tile-container' ? tile : null };
+  const options = [node('download 下載'), node('1K 原始大小 (1K)'), node('2K 已提升畫質'), node('4K 已提升畫質')];
+  const s = { image, field, options, tiles: [tile], panels: [], operation: {}, clicks: [],
+    params: { account, project: 'fresh', prompt } };
+  info.click = () => { s.panels.push(panel); info.ariaExpanded = 'true'; };
+  for (const option of options) option.click = () => s.clicks.push(option.innerText);
+  const document = { body: { innerText: '' }, elementFromPoint: () => ({}),
+    querySelectorAll: q => ({
+      'button,[role=button],a': [header], img: [image], 'flow-grid-tile-container': s.tiles,
+      'flow-info-panel': s.panels, '[role=menuitem],[role=menuitemradio],[role=menu] button': options,
+    })[q] || [] };
+  s.run = action => runInNewContext('(' + flowUI + ')(action,params,operation)', {
+    ...env, ...s, action, document, location: new URL('https://flow.google.com/project/fresh'),
+  });
+  return s;
+}
+
+test('grid tile requires exact newly opened prompt proof and stable media ID before original-only download', async () => {
+  for (const change of ['valid', 'missing-id', 'multiple', 'stale', 'different', 'changed', 'upscale', 'duplicate']) {
+    const s = gallery();
+    if (change === 'missing-id') s.image.dataset.mediaId = '';
+    if (change === 'multiple') s.tiles.push(node());
+    if (change === 'stale') s.panels.push(node());
+    const result = await s.run('result');
+    if (['missing-id', 'multiple', 'stale'].includes(change)) {
+      assert.notEqual(result.status, 'OK');
+      continue;
+    }
+    assert.ok(result.needsDetails && result.asset);
+    s.params.asset = result.asset;
+    assert.notEqual((await s.run('more')).status, 'OK');
+    assert.equal((await s.run('info')).status, 'OK');
+    if (change === 'different') s.field.innerText += ' extra';
+    const details = await s.run('details');
+    s.panels.length = 0;
+    if (change === 'different') {
+      assert.equal(details.status, 'RESULT_UNVERIFIED');
+      assert.notEqual((await s.run('more')).status, 'OK');
+      continue;
+    }
+    assert.equal(details.status, 'OK');
+    assert.equal((await s.run('more')).status, 'OK');
+    const pending = s.options.splice(0);
+    assert.equal((await s.run('download')).status, 'MENU_LOADING');
+    assert.deepEqual(s.clicks, []);
+    s.options.push(...pending);
+    assert.equal((await s.run('download')).status, 'OK');
+    if (change === 'changed') s.image.dataset.mediaId = 'other-media';
+    if (change === 'upscale') s.options[1].innerText = '2K 已提升畫質';
+    if (change === 'duplicate') s.options.push(node('原始大小 (1K)'));
+    assert.equal((await s.run('original')).status === 'OK', change === 'valid');
+    assert.deepEqual(s.clicks, change === 'valid' ? ['download 下載', '1K 原始大小 (1K)'] : ['download 下載']);
+  }
+});

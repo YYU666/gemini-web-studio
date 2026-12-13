@@ -5,6 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { CdpSession, resolveChromeExecutable } from './chrome-cdp.mjs';
+import { onePlan } from './flow-ui.mjs';
 
 export const FLOW = 'https://flow.google.com';
 export const FLOW_HOME = join(homedir(), '.gemini-web-studio', 'flow');
@@ -141,6 +142,86 @@ export async function disconnectFlow(session) {
       client.close();
     });
   }));
+}
+
+// Keep element references in a CDP object handle, never in DOM attributes,
+// page globals, cookies or local storage. Navigation destroys the handle.
+export async function pageOperation(page, fn) {
+  const { result: { objectId } } = await page.send('Runtime.evaluate', { expression: '({})' });
+  check(objectId, 'CONTROL_UNAVAILABLE');
+  await page.send('Page.enable', {});
+  let invalid = false;
+  const invalidate = () => { invalid = true; };
+  const frameChanged = ({ frame }) => { if (!frame.parentId) invalidate(); };
+  page.on('Page.frameNavigated', frameChanged);
+  page.on('Page.navigatedWithinDocument', invalidate);
+  const invoke = async (args, timeout = 8000) => {
+    check(!invalid, 'PAGE_CHANGED');
+    const reply = await page.send('Runtime.callFunctionOn', {
+      objectId, functionDeclaration: 'function(...args){return (' + fn.toString() + ')(...args,this)}',
+      arguments: args.map(value => ({ value })), returnByValue: true, awaitPromise: true,
+    }, timeout);
+    check(!invalid, 'PAGE_CHANGED');
+    check(!reply.exceptionDetails, 'CONTROL_UNAVAILABLE');
+    return reply.result.value;
+  };
+  invoke.valid = () => !invalid;
+  invoke.dispose = async () => {
+    invalidate();
+    page.off('Page.frameNavigated', frameChanged);
+    page.off('Page.navigatedWithinDocument', invalidate);
+    await page.send('Runtime.callFunctionOn', { objectId,
+      functionDeclaration: 'function(){this.observer?.disconnect()}' }, 1500).catch(() => {});
+    await page.send('Runtime.releaseObject', { objectId }, 1500).catch(() => {});
+  };
+  return invoke;
+}
+
+// Create only a new background tab on the already verified 9333 browser.
+// Never follow account chooser, upgrade, billing or sign-in links.
+export async function openPlanProof(session, account, remaining) {
+  check(session.shared && flowProfile() === shared, 'ISOLATION_UNVERIFIED');
+  const { browser } = session;
+  const url = 'https://one.google.com/';
+  const home = [url, url + '?g1_landing_page=1'];
+  const { targetId } = await browser.send('Target.createTarget', { url, background: true }, remaining());
+  check(/^[a-f0-9]+$/i.test(targetId));
+  const page = new CdpSession();
+  let inspect;
+  const close = async () => {
+    const changed = inspect && !inspect.valid();
+    await inspect?.dispose();
+    await disconnectFlow({ page });
+    const info = await browser.send('Target.getTargetInfo', { targetId }).catch(() => null);
+    if (home.includes(info?.targetInfo.url) && !changed) await browser.send('Target.closeTarget', { targetId }).catch(() => {});
+  };
+  try {
+    await page.connect('ws://127.0.0.1:9333/devtools/page/' + targetId, remaining());
+    const until = Date.now() + 15000;
+    while (true) {
+      const ready = await page.evalJs(`location.href === 'about:blank' ? 'wait' :
+        !${JSON.stringify(home)}.includes(location.href) ? 'stop' : document.readyState`, { timeoutMs: remaining() });
+      check(ready !== 'stop', 'ULTRA_UNCONFIRMED');
+      if (ready === 'complete') break;
+      check(Date.now() < until, 'ULTRA_UNCONFIRMED');
+      await sleep(300);
+    }
+    inspect = await pageOperation(page, onePlan);
+    const started = Date.now();
+    return {
+      close,
+      valid: () => inspect.valid() && page.ws?.readyState === WebSocket.OPEN && Date.now() - started <= 60000,
+      async verify() {
+        check(this.valid(), 'ULTRA_UNCONFIRMED');
+        const status = await inspect([account], remaining());
+        check(status === 'OK' && this.valid(), status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
+        return Date.now();
+      },
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
 }
 
 export async function flowPage(action) {

@@ -2,7 +2,7 @@ import { appendFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { FLOW, FLOW_HOME, check, disconnectFlow, flowPage, localText, plainDirectory } from './flow-browser.mjs';
+import { FLOW, FLOW_HOME, check, disconnectFlow, flowPage, localText, plainDirectory, pageOperation, openPlanProof } from './flow-browser.mjs';
 import { DEFAULT_DIR, downloadOriginal, outputDirectory } from './flow-download.mjs';
 import { flowUI } from './flow-ui.mjs';
 
@@ -126,7 +126,7 @@ async function runOnce(action, args, {
 } = {}) {
   const generate = action === 'generate_image';
   const base = { url: FLOW, backend: 'flow-chrome' };
-  let session, release, submission = 'not_sent', stage = 'validate';
+  let session, release, operation, proof, submission = 'not_sent', stage = 'validate';
   try {
     check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
     check(generate || Object.keys(args).length === 0, 'INVALID_ARGUMENT');
@@ -152,7 +152,8 @@ async function runOnce(action, args, {
       stage = step;
       const end = Math.min(now() + limit, deadline);
       for (;;) {
-        const result = await page.evalJs('(' + flowUI.toString() + ')(' + JSON.stringify(step) + ',' +
+        const result = operation ? await operation([step, state], remaining()) :
+          await page.evalJs('(' + flowUI.toString() + ')(' + JSON.stringify(step) + ',' +
           JSON.stringify(state) + ')', { timeoutMs: remaining() });
         if (!waitFor.includes(result.status)) return result;
         if (step === 'result') base.lastObservation = { draftStillVisible: result.draftStillVisible, emptyGallery: result.emptyGallery };
@@ -180,15 +181,27 @@ async function runOnce(action, args, {
     async function verifyAccount() {
       await perform('account');
       await delay(900);
-      state.planBalance = (await perform('verify', ['ACCOUNT_LOADING'], 20000)).planBalance;
+      delete state.oneCheckedAt;
+      let result = await ui('verify', ['ACCOUNT_LOADING'], 20000);
+      if (result.status === 'ONE_REQUIRED') {
+        proof ??= await openPlanProof(session, account, remaining);
+        state.oneCheckedAt = await proof.verify();
+        result = await perform('verify');
+        check(result.oneVerified, 'ULTRA_UNCONFIRMED');
+      } else check(result.status === 'OK' && !proof, proof ? 'ULTRA_UNCONFIRMED' : result.status);
+      state.planBalance = result.planBalance;
       await delay(500);
     }
+    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     await verifyAccount();
+    await operation?.dispose();
+    operation = undefined;
     const dir = output(outputDir);
     const { existing } = await perform('new');
     await delay(1100);
     state.project = (await perform('project', ['LOADING'], 18000)).project;
     check(state.project && !existing.includes(state.project), 'PROJECT_CHANGED');
+    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     await steps('sidebar', 'standard', 'settings', 'image', 'resolution', 'count', 'ratio', 'choose');
     const quote = await perform('check');
     state.cost = quote.credits;
@@ -198,9 +211,11 @@ async function runOnce(action, args, {
     state.prompt = prompt;
     await steps('insert', 'settings', 'check');
     Object.assign(base, { model: 'Nano Banana 3', outputs: 1, quotedCredits: state.cost, aspectRatio });
+    if (proof) state.oneCheckedAt = await proof.verify();
     check(readBinding() === account, 'ACCOUNT_UNCONFIRMED');
     const { x, y } = await perform('submit');
     check(Number.isFinite(x) && Number.isFinite(y), 'SUBMIT_DISABLED');
+    check(!proof || (operation.valid() && proof.valid() && Date.now() - state.oneCheckedAt <= 2500), 'ULTRA_UNCONFIRMED');
     release.correlate?.(session.targetId, state.project, prompt);
     const timeout = remaining();
     // The composer can leave a draft after HTMLElement.click(). Perform one
@@ -209,20 +224,38 @@ async function runOnce(action, args, {
     submission = 'unknown';
     await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', buttons: 1, ...pointer }, timeout);
     await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', buttons: 0, ...pointer }, timeout);
+    await operation?.dispose();
+    operation = undefined;
+    await proof?.close();
+    proof = undefined;
+    if (session.browser && session.targetId) operation = await pageOperation(page, flowUI);
     const result = await perform('result', ['PENDING'], deadline - now());
     delete base.lastObservation;
     state.asset = result.asset;
-    submission = 'confirmed';
     await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: result.x, y: result.y }, remaining());
     await delay(400);
-    await steps('more', 'download');
-    const image = await download(session, dir, aspectRatio, () => perform('original'), deadline);
+    if (result.needsDetails) {
+      await steps('info', 'details');
+      for (const type of ['keyDown', 'keyUp']) {
+        await page.send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, remaining());
+      }
+      await delay(400);
+    }
+    submission = 'confirmed';
+    await steps('more');
+    // CDK may attach the menu after the transition. Only wait on an absent
+    // menu, never repeat a click or retry a failed browser download.
+    await perform('download', ['MENU_LOADING'], 3500);
+    await delay(400);
+    const image = await download(session, dir, aspectRatio, () => perform('original', ['MENU_LOADING'], 3500), deadline);
     release();
     return { ...base, ok: true, status: 'COMPLETED', submitted: true, submission, aspectRatio, ...image };
   } catch (err) {
     return { ...base, ok: false, status: err.status || 'FLOW_ERROR', stage, submission,
       submitted: submission !== 'not_sent', retryAutomatically: false };
   } finally {
+    await operation?.dispose().catch(() => {});
+    await proof?.close().catch(() => {});
     await disconnectFlow(session);
     if (submission === 'not_sent' && release) {
       try { release(); } catch { /* A remaining lock safely blocks the next operation. */ }
