@@ -390,7 +390,11 @@ export async function execute(api, request) {
     const result = request.site === 'flow' ?
       await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
     const reply = { spaceId: scope.id, result };
-    if (request.site === 'flow' && !result.ok && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
+    // Preserve only the checkpoint already verified at connect. Resuming
+    // and finishing still require a fresh verifyIdle on the same document.
+    const readOnlyQuota = request.action === 'status' && result.status === 'QUOTA_EXCEEDED' &&
+      result.submitted === false && (result.submission === undefined || result.submission === 'not_sent');
+    if (request.site === 'flow' && !result.ok && !readOnlyQuota && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
       try { forgetSpace(); } catch { /* preserve the business response */ }
     }
     if (request.site === 'flow' && result.ok) {

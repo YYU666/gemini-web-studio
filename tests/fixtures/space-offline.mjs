@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { runFlow } from '../../mcp/flow.mjs';
 import { execute } from '../../mcp/ego-round.mjs';
 import { flowLease } from '../../mcp/ego-space.mjs';
@@ -9,13 +10,16 @@ import { FLOW_HOME } from '../../mcp/flow-browser.mjs';
 
 assert.equal(FLOW_HOME, join(process.argv[2], '.gemini-web-studio', 'flow'));
 const lock = join(FLOW_HOME, 'generation.lock');
+const marker = join(FLOW_HOME, 'ego-space.sha256');
+const trace = [];
+let checkpoint;
 const spaces = new Map();
 const historical = Array.from({ length: 8 }, (_, i) => ({ name: 'GWS-flow-old-' + i, id: 101+i, ownership: 'agent' }));
 let creates = 0, uses = 0, peak = 0, finishes = 0, scenario = '', loader, idle = true, tabs;
 const name = 'GWS-flow';
 const api = {
   listTaskSpaces: () => [...historical, ...spaces.values()].map(s => ({ name: s.name, id: s.id, ownership: s.ownership })),
-  useTaskSpace(n) { assert.equal(n, name); uses++; return spaces.get(n); },
+  useTaskSpace(n) { assert.equal(n, name); uses++; trace.push('use:' + spaces.get(n).id); return spaces.get(n); },
   createTaskSpace(n) {
     assert.equal(n, name);
     assert.ok(!spaces.size);
@@ -25,13 +29,30 @@ const api = {
     tabs = [{ label: 'p1', targetId: 'p1-test', openedBy: 'agent' }];
     const page = {
       label: 'p1', targetId: 'p1-test', spaceId: id,
-      goto(s) { url = new URL(s).href; }, url: () => url, events: () => [], snapshot() {},
+      goto(s) { trace.push('goto:' + id); url = new URL(s).href; }, url: () => url,
+      events() { trace.push('events'); return []; }, snapshot() {},
       cdp: method => {
         assert.equal(method, 'Page.getFrameTree');
+        trace.push('frame');
         return { frameTree: { frame: { url, loaderId: loader } } };
       },
       evaluate(fn) {
-        if (fn.name === 'flowIdle') return idle;
+        if (fn.name === 'flowIdle') {
+          trace.push('idle');
+          const visible = { getClientRects: () => [{}], checkVisibility: () => true };
+          const buttons = [{ ...visible, ariaLabel: 'Google Account', innerText: '' }, { ...visible, innerText: 'New project' }];
+          const document = {
+            readyState: 'complete', hasFocus: () => false, querySelector: () => null,
+            body: { innerText: scenario === 'login-page' ? 'Sign in' : 'New project' },
+            querySelectorAll: q => q === 'button,[role=button],a' || q === 'button,[role=button]' ? buttons :
+              q.startsWith('textarea') && scenario === 'draft' ? [{ ...visible, value: 'draft' }] : [],
+          };
+          return idle && runInNewContext('(' + fn + ')()', { document, location: new URL(url) });
+        }
+        if (scenario === 'quota' || scenario === 'ambiguous') {
+          checkpoint = existsSync(marker) && readFileSync(marker, 'utf8');
+          return { status: 'QUOTA_EXCEEDED', ...(scenario === 'ambiguous' && { submission: 'unknown' }) };
+        }
         if (scenario === 'cancel') throw Object.assign(Error('private'), { status: 'EGO_DISCONNECTED' });
         if (scenario === 'timeout') throw Object.assign(Error('private'), { status: 'TIMEOUT' });
         if (scenario === 'login') return { status: 'AUTH_REQUIRED' };
@@ -41,6 +62,7 @@ const api = {
     const task = {
       name, spaceId: id, id, ownership: 'agent', page: () => page, tabs: () => tabs,
       async finish(options) {
+        trace.push('finish:' + id);
         assert.deepEqual(options, { keep: [] });
         if (scenario === 'throw') throw Error('private');
         if (scenario !== 'linger') spaces.delete(name);
@@ -53,10 +75,32 @@ const api = {
   },
 };
 const backend = { ego: { cli: () => 'offline', invoke: async (_, req) => {
+  trace.push('round:' + req.action);
   if (scenario === 'lost-host' && req.action === 'finish') throw Error('transport unavailable');
   return execute(api, req);
 } } };
 const call = (s, action = 'status') => { scenario = s; return runFlow(action, {}, backend); };
+const quota = await call('quota');
+const originalId = spaces.get(name).id;
+const retained = !!checkpoint && existsSync(marker) && readFileSync(marker, 'utf8') === checkpoint;
+assert.equal(quota.status, 'QUOTA_EXCEEDED');
+assert.equal(quota.submitted, false);
+assert.equal(finishes, 0);
+trace.length = 0;
+const retry = await call('');
+console.log(JSON.stringify({ quota: quota.status, submitted: quota.submitted, originalId, priorCheckpoint: !!checkpoint, retained,
+  recovered: retry.status, creates, finishes, remaining: spaces.size, trace }));
+assert.ok(retained);
+assert.equal(retry.finished, true);
+assert.equal(retry.status, 'SIGNED_IN');
+assert.equal(creates, 1);
+assert.equal(finishes, 1);
+assert.equal(spaces.size, 0);
+assert.ok(!existsSync(marker));
+const verification = ['use:' + originalId, 'frame', 'idle', 'frame', 'events'];
+assert.deepEqual(trace.slice(0, 7), ['round:status', ...verification, 'goto:' + originalId]);
+assert.deepEqual(trace.slice(-7), ['round:finish', ...verification, 'finish:' + originalId]);
+
 for (let i = 0; i < 25; i++) {
   const r = await call('', i % 2 ? 'open' : 'status');
   assert.equal(r.finished, true, JSON.stringify(r));
@@ -80,35 +124,61 @@ for (const s of ['throw', 'linger', 'lost-host', 'cancel', 'timeout']) {
 }
 console.log(JSON.stringify({ sequential: 25, recovery: 5, peak, idleRemaining: spaces.size, historicalTouched: 0 }));
 
-await call('throw');
-const current = spaces.get(name);
-const before = creates, closed = finishes;
-for (const issue of ['new-document','user-tab','user','manual','lock','foreign']) {
-  const id = current.id, original = loader;
-  if (issue === 'new-document') loader = 'changed';
-  if (issue === 'user-tab') tabs.push({ openedBy: 'unknown' });
-  if (issue === 'user') current.ownership = 'agentDelegatedToUser';
-  if (issue === 'manual') idle = false;
-  if (issue === 'lock') writeFileSync(lock,'fixture');
-  if (issue === 'foreign') current.id++;
-  const count = uses;
-  const r = await call('');
-  assert.equal(r.ok, false, issue);
-  assert.equal(r.submitted, false);
-  assert.equal(creates, before);
-  assert.equal(finishes, closed);
-  if (['foreign','user','lock'].includes(issue)) assert.equal(uses, count);
-  if (issue === 'lock') { assert.ok(existsSync(lock)); unlinkSync(lock); }
-  idle = true;
-  loader = original;
-  current.ownership = 'agent';
-  current.id = id;
-  tabs.length = 1;
+for (const origin of ['throw', 'quota']) {
+  const initial = await call(origin);
+  if (origin === 'quota') assert.equal(initial.status, 'QUOTA_EXCEEDED');
+  else assert.equal(initial.finished, false);
+  const current = spaces.get(name);
+  const before = creates, closed = finishes;
+  for (const issue of ['new-document','user-tab','user','manual','lock','foreign','login-page','draft']) {
+    const id = current.id, original = loader;
+    if (issue === 'new-document') loader = 'changed';
+    if (issue === 'user-tab') tabs.push({ openedBy: 'unknown' });
+    if (issue === 'user') current.ownership = 'agentDelegatedToUser';
+    if (issue === 'manual') idle = false;
+    if (issue === 'lock') writeFileSync(lock,'fixture');
+    if (issue === 'foreign') current.id++;
+    const count = uses;
+    trace.length = 0;
+    const r = await call(issue);
+    assert.ok(!trace.some(step => step.startsWith('goto:')));
+    console.log(JSON.stringify({ origin, issue, status: r.status, submitted: r.submitted, created: creates - before,
+      finished: finishes - closed, navigated: false }));
+    assert.equal(r.ok, false, issue);
+    assert.equal(r.submitted, false);
+    assert.equal(creates, before);
+    assert.equal(finishes, closed);
+    if (['foreign','user','lock'].includes(issue)) assert.equal(uses, count);
+    if (issue === 'lock') { assert.ok(existsSync(lock)); unlinkSync(lock); }
+    idle = true;
+    loader = original;
+    current.ownership = 'agent';
+    current.id = id;
+    tabs.length = 1;
+  }
+  assert.equal((await call('')).finished, true);
 }
-assert.equal((await call('')).finished, true);
 assert.equal((await call('login')).status, 'AUTH_REQUIRED');
 assert.equal((await call('')).status, 'EGO_SPACE_UNVERIFIED');
 assert.equal(spaces.size, 1);
+
+// Simulate manual closure between independent scenarios. Neither a missing
+// checkpoint nor a different action may gain trust from a quota error.
+for (const [action, fault] of [['status', 'no-checkpoint'], ['status', 'ambiguous'], ['open'], ['generate_image']]) {
+  spaces.clear();
+  idle = fault !== 'no-checkpoint';
+  scenario = fault === 'ambiguous' ? fault : 'quota';
+  if (action === 'generate_image') writeFileSync(join(FLOW_HOME, 'mu-ultra.sha256'), 'a'.repeat(64), { flag: 'wx' });
+  const args = action === 'generate_image' ? { prompt: 'fixture' } : {};
+  const result = await runFlow(action, args, backend);
+  assert.equal(result.status, 'QUOTA_EXCEEDED');
+  assert.equal(result.submitted, false);
+  assert.equal(!!checkpoint, idle);
+  assert.ok(!existsSync(marker) && !existsSync(lock));
+  idle = true;
+  assert.equal((await call('')).status, 'EGO_SPACE_UNVERIFIED');
+  console.log(JSON.stringify({ action, fault, priorCheckpoint: !!checkpoint, retained: false, blocked: true }));
+}
 
 // A second host cannot enter during either the main or cleanup round.
 for (const kind of ['host','round']) {
