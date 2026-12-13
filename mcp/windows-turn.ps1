@@ -71,11 +71,62 @@ if (!$copy.Current.IsEnabled) { return $pending }
 $pending.phase = 'body'
 $panels = @($bodyGroups | Where-Object { $_.Current.ClassName -match '(^| )markdown-main-panel( |$)' })
 if (!$panels.Count) { return $pending }
-$parts = @(foreach ($panel in $panels) { Find-Type $panel Text | ForEach-Object { $_.Current.Name } })
-$text = ($parts -join "`n")
+# Keep the table at its position among the panel's Text nodes. A flat list
+# cannot distinguish missing cells from multiple text runs in the same cell.
+function Read-Grid($table, $descendants) {
+    $grid = $table.GetCurrentPattern([System.Windows.Automation.GridPattern]::Pattern)
+    $height = $grid.Current.RowCount
+    $width = $grid.Current.ColumnCount
+    if ($height -lt 1 -or $width -lt 1) { throw 'MARKDOWN_MISMATCH' }
+    $cells = [Collections.Generic.List[object]]::new()
+    $seen = @{}
+    for ($r = 0; $r -lt $height; $r++) {
+        for ($c = 0; $c -lt $width; $c++) {
+            $cell = $grid.GetItem($r,$c)
+            $pos = $cell.GetCurrentPattern([System.Windows.Automation.GridItemPattern]::Pattern).Current
+            $key = Runtime-Key $cell
+            if (!$key -or $seen[$key] -or $pos.Row -ne $r -or $pos.Column -ne $c -or
+                $pos.RowSpan -ne 1 -or $pos.ColumnSpan -ne 1 -or
+                (Runtime-Key $pos.ContainingGrid) -cne (Runtime-Key $table)) { throw 'MARKDOWN_MISMATCH' }
+            $seen[$key] = $true
+            $pieces = @(foreach ($node in (Find-Type $cell Text)) {
+                $descendants.Enqueue((Runtime-Key $node))
+                $node.Current.Name
+            })
+            if (!$pieces.Count -and $cell.Current.Name) { $pieces = @($cell.Current.Name) }
+            $cells.Add($pieces)
+        }
+    }
+    # No unaccounted text or nested grids may be silently skipped.
+    $all = @(Find-Type $table Text)
+    if ($all.Count -ne $descendants.Count) { throw 'MARKDOWN_MISMATCH' }
+    return [ordered]@{rows=$height; columns=$width; cells=$cells.ToArray()}
+}
+$types = [System.Windows.Automation.Condition[]]@(foreach ($type in 'Text','Table','DataGrid') {
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::$type)
+})
+$condition = [System.Windows.Automation.OrCondition]::new($types)
+$parts = @(foreach ($panel in $panels) {
+    $descendants = [Collections.Generic.Queue[string]]::new()
+    foreach ($node in $panel.FindAll($desc,$condition)) {
+        if ($descendants.Count) {
+            if ($descendants.Dequeue() -cne (Runtime-Key $node)) { throw 'MARKDOWN_MISMATCH' }
+        } elseif ($node.Current.ControlType -in [System.Windows.Automation.ControlType]::Table,
+            [System.Windows.Automation.ControlType]::DataGrid) {
+            try { Read-Grid $node $descendants } catch { throw 'MARKDOWN_MISMATCH' }
+        } else {
+            $node.Current.Name
+        }
+    }
+    if ($descendants.Count) { throw 'MARKDOWN_MISMATCH' }
+})
+$text = @(foreach ($part in $parts) {
+    if ($part -is [string]) { $part } else { foreach ($cell in $part.cells) { $cell } }
+}) -join "`n"
 if (!$text.Trim()) { return $pending }
 if ($text.Trim() -match '^(Something went wrong|An error occurred|Gemini (?:isn.t|is not) available|出了點問題|出现了问题|发生错误|發生錯誤|系統發生問題|系统出现问题|已停止生成|Response stopped)([.。!！\s]|$)') {
     return @{interrupted=$true}
 }
 $id = (Runtime-Key $query) + '/' + (Runtime-Key $copy)
-return @{finished=$true; turnId=$pending.turnId; turn=$id; signature=(Digest $text); button=$copy; fragments=$parts}
+return @{finished=$true; turnId=$pending.turnId; turn=$id; signature=(Digest (ConvertTo-Json -InputObject $parts -Compress -Depth 5)); button=$copy; fragments=$parts}

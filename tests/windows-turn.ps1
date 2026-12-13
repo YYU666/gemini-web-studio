@@ -1,4 +1,5 @@
 ﻿# Fake UIA tree. These tests never open a window or access the clipboard.
+param([switch]$TableFixtures)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $scriptPath = Join-Path $PSScriptRoot '..\mcp\windows-turn.ps1'
@@ -33,6 +34,10 @@ $questionNodes = @(
     (New-TestNode '' 'demo-skill' 9)
 )
 $bodyText = 'first answer'
+Add-Member -InputObject $panel -MemberType ScriptMethod -Name FindAll -Value {
+    if ($this.Nodes) { return $this.Nodes }
+    return Find-Type $this Text
+}
 function Parent($node) {
     if ($node.Id -eq 14 -or $node.Id -eq 13) { return $snippet }
     return $response
@@ -112,6 +117,76 @@ $playing = $true
 $snippet.Current.ClassName = 'lm-play-pause active-lock'
 try { & $scriptPath; throw 'media accepted' } catch { if ($_.Exception.Message -ne 'MEDIA_RESPONSE_UNSUPPORTED') { throw } }
 $playing = $false
+
+if ($TableFixtures) {
+    # Mimic GridPattern, GridItemPattern and the flat descendant order seen by
+    # UIA. Serialize the actual windows-turn result at the bridge's wire depth.
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $desc = [System.Windows.Automation.TreeScope]::Descendants
+    $grid = New-TestNode 'table' '' 100
+    $grid.Current.ControlType = [System.Windows.Automation.ControlType]::Table
+    $grid.Current.RowCount = 3
+    $grid.Current.ColumnCount = 3
+    Add-Member -InputObject $grid -MemberType ScriptMethod -Name GetCurrentPattern -Value { $this }
+    Add-Member -InputObject $grid -MemberType ScriptMethod -Name GetItem -Value {
+        param($r,$c)
+        $this.Cells[$r * 3 + $c]
+    }
+    function Find-Type($root,$type) {
+        if ($root.Id -eq 12 -and $type -eq 'Text') { return $panelText }
+        if ($root.Id -eq 100 -and $type -eq 'Text') { return $panelText[1..($panelText.Count - 2)] }
+        if ($root.Id -ge 101 -and $type -eq 'Text') { return $root.Pieces }
+        & $liveFind $root $type
+    }
+    foreach ($case in 'left','right','merged','split','span','missing','flat') {
+        $values = @('站点','数量','结果','北桥','15','','南桥','31','已完成')
+        if ($case -eq 'right') { $values[4] = ''; $values[5] = '15' }
+        if ($case -eq 'merged') { $values[7] = '31+已完成'; $values[8] = '' }
+        if ($case -eq 'split') { $values[3] = '北+桥'; $values[8] = '已+完+成' }
+        $seq = 300
+        $cells = @()
+        $panelText = @((New-TestNode '' '前文' 200))
+        $panelText[0].Current.ControlType = [System.Windows.Automation.ControlType]::Text
+        $nodes = @($panelText[0])
+        if ($case -ne 'flat') { $nodes += $grid }
+        for ($i = 0; $i -lt $values.Count; $i++) {
+            $cell = New-TestNode 'td' '' (101 + $i)
+            $cell.Current.Row = [math]::Floor($i / 3)
+            $cell.Current.Column = $i % 3
+            $cell.Current.RowSpan = $cell.Current.ColumnSpan = 1
+            $cell.Current.ContainingGrid = $grid
+            if ($case -eq 'span' -and $i -eq 4) { $cell.Current.ColumnSpan = 2 }
+            Add-Member -InputObject $cell -MemberType ScriptMethod -Name GetCurrentPattern -Value { $this }
+            $pieces = @(foreach ($word in $values[$i].Split('+')) {
+                if (!$word) { continue }
+                $piece = New-TestNode '' $word (++$seq)
+                $piece.Current.ControlType = [System.Windows.Automation.ControlType]::Text
+                $piece
+            })
+            Add-Member -InputObject $cell -MemberType NoteProperty -Name Pieces -Value $pieces
+            $panelText += $pieces
+            $nodes += $pieces
+            $cells += $cell
+        }
+        if ($case -eq 'missing') { $cells[5] = $null }
+        $tail = New-TestNode '' '后文' 201
+        $tail.Current.ControlType = [System.Windows.Automation.ControlType]::Text
+        $panelText += $tail
+        $nodes += $tail
+        Add-Member -InputObject $panel -MemberType NoteProperty -Name Nodes -Value $nodes -Force
+        Add-Member -InputObject $grid -MemberType NoteProperty -Name Cells -Value $cells -Force
+        try {
+            $state = & $scriptPath
+            $state.Remove('button')
+        } catch {
+            if ($_.Exception.Message -ne 'MARKDOWN_MISMATCH') { throw }
+            $state = @{error='MARKDOWN_MISMATCH'}
+        }
+        $state.case = $case
+        [Console]::WriteLine((ConvertTo-Json -InputObject $state -Depth 5 -Compress))
+    }
+    return
+}
 
 # Execute only the actual submission function against fake controls. No STA or OS invoke.
 $path = Join-Path $PSScriptRoot '..\mcp\windows-uia.ps1'

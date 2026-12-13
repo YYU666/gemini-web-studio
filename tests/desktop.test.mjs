@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
@@ -472,9 +472,10 @@ function carbonReport() {
     line('\n## ' + location, location);
     const assessment = `下游第 ${i * 7} 号断面与上月相比，流量变化 ${i + 2}%。现场记录显示岸边水草覆盖率为 ${i + 33}%，需复查采样时刻与风向。`;
     line(assessment, assessment.slice(0, 14), assessment.slice(14));
-    line('| 站点 | 样本数 | 复核 |', '站点', '样本数', '复核');
+    line('| 站点 | 样本数 | 复核 |');
     line('| :--- | ---: | :---: |');
-    line(`| **${name}** | ${i * 31} | 已完成 |`, name, String(i * 31), '已完成');
+    line(`| **${name}** | ${i * 31} | 已完成 |`);
+    ui.push({ rows: 2, columns: 3, cells: [['站点'], ['样本数'], ['复核'], [name], [String(i * 31)], ['已', '完成']] });
     line('请参阅[本组台账](https://example.invalid/' + i + ')并核实记录。', '请参阅本组台账并核实记录。');
     if (i % 6 === 0) {
       line('```js', 'JavaScript', '复制代码');
@@ -513,7 +514,9 @@ test('reject matching ends, common templates, reordered body, gaps, truncation a
   const sections = raw.split('\n## ');
   for (const [bad, fragments] of [
     [raw, [ui[0], ui.at(-1)]],
-    [raw, ui.filter(x => !x.includes('断面') && !x.includes('采样'))],
+    [raw, ui.filter(x => typeof x !== 'string' || (!x.includes('断面') && !x.includes('采样')))],
+    [raw, ui.flatMap(x => typeof x === 'string' ? x : x.cells.flat())],
+    [raw.replace('| 31 | 已完成 |', '| 31已完成 | |'), ui],
     [raw.replace('第 126 号', '第 127 号'), ui],
     [raw.replace(sections[16], sections[17]), ui],
     [[...sections.slice(0, 9), sections[10], sections[9], ...sections.slice(11)].join('\n## '), ui],
@@ -536,7 +539,8 @@ test('reject matching ends, common templates, reordered body, gaps, truncation a
 
 test('keep table cell boundaries and literal code even with highlighted token fragments', async t => {
   const raw = '## Survey\n| A | B |\n| --- | --- |\n| 1 | 23 |\n~~~python\nif x != 3:\n    print("A B")\n~~~\nEnd';
-  const ui = ['Survey', 'A', 'B', '1', '23', 'Python', 'Copy code', 'if ', 'x', ' != 3:', '    print("A B")', 'End'];
+  const grid = { rows: 2, columns: 2, cells: [['A'], ['B'], ['1'], ['23']] };
+  const ui = ['Survey', grid, 'Python', 'Copy code', 'if ', 'x', ' != 3:', '    print("A B")', 'End'];
   for (const [text, status] of [
     [raw, 'COMPLETED'],
     [raw.replace('1 | 23', '12 | 3'), 'MARKDOWN_MISMATCH'],
@@ -549,4 +553,78 @@ test('keep table cell boundaries and literal code even with highlighted token fr
     const result = await run({ turnId }, 'read_active');
     assert.equal(result.status, status);
   }
+});
+
+const tableReport = (north = '北桥 | 15 |', south = '南桥 | 31 | 已完成') =>
+  `前文\n| 站点 | 数量 | 结果 |\n| --- | --- | --- |\n| ${north} |\n| ${south} |\n后文`;
+
+async function checkTable(t, state, text, valid) {
+  const { run, cfg } = fixture(t, {
+    observe: () => {
+      if (state.error) throw Object.assign(new Error(), { status: state.error });
+      return state;
+    },
+    copy: () => ({ ...state, sourceSha256: digest(text), markdown: text }),
+  });
+  const result = await run({}, 'read_active');
+  assert.equal(result.status, valid ? 'COMPLETED' : 'MARKDOWN_MISMATCH');
+  if (valid) {
+    assert.equal(result.responseText, text);
+    assert.ok(readFileSync(result.savedNotePath, 'utf8').endsWith(text + '\n'));
+  } else {
+    assert.equal(result.responseText, undefined);
+    assert.equal(result.savedNotePath, undefined);
+    assert.deepEqual(readdirSync(cfg.localNotesDir), []);
+  }
+}
+
+test('PowerShell grid extraction through Node verifies the same cells and refuses ambiguous layouts',
+  { skip: process.platform !== 'win32' }, async t => {
+    const child = spawnSync('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-File', 'tests/windows-turn.ps1', '-TableFixtures'],
+      { encoding: 'utf8', windowsHide: true });
+    assert.equal(child.status, 0, child.stderr);
+    const states = Object.fromEntries(child.stdout.trim().split(/\r?\n/).map(line => {
+      const state = JSON.parse(line);
+      return [state.case, state];
+    }));
+    const left = tableReport(), right = tableReport('北桥 | | 15'), merged = tableReport(undefined, '南桥 | 31已完成 |');
+    for (const [label, key, text, valid] of [
+      ['legitimate empty last cell', 'left', left, true],
+      ['legitimate empty middle cell', 'right', right, true],
+      ['ordered fragments inside one cell', 'split', left, true],
+      ['multi-fragment cell next to empty cell', 'merged', merged, true],
+      ['cell contains different spacing', 'left', left.replace('15', '1 5'), false],
+      ['missing trailing cell', 'left', tableReport('北桥 | 15'), false],
+      ['changed text order inside one cell', 'split', left.replace('已完成', '完成已'), false],
+      ['empty moved left', 'left', right, false],
+      ['empty moved right', 'right', left, false],
+      ['merge two cells', 'left', merged, false],
+      ['split one cell', 'merged', left, false],
+      ['borrow across rows', 'left', tableReport('北桥 | 15 | 南桥', ' | 31 | 已完成'), false],
+      ['span cannot prove boundaries', 'span', left, false],
+      ['missing grid item', 'missing', left, false],
+      ['unstructured empty cell', 'flat', left, false],
+    ]) await t.test(label, st => checkTable(st, states[key], text, valid));
+    await t.test('the wire keeps every cell including empty and multi-fragment ones', () => {
+      assert.deepEqual(states.split.fragments, ['前文', {
+        rows: 3, columns: 3,
+        cells: [['站点'], ['数量'], ['结果'], ['北', '桥'], ['15'], [], ['南桥'], ['31'], ['已', '完', '成']],
+      }, '后文']);
+    });
+    await t.test('different column positions change the turn signature', () => {
+      assert.notEqual(states.left.signature, states.right.signature);
+      assert.notEqual(states.left.signature, states.merged.signature);
+    });
+  });
+
+test('unstructured UIA text cannot justify empty or merged cells', async t => {
+  const fragments = ['前文', '站点', '数量', '结果', '北桥', '15', '正常', '南桥', '31', '已完成', '后文'];
+  for (const [ui, text] of [
+    [fragments, tableReport('北桥 | 15 | 正常')],
+    [fragments, tableReport('北桥 | 15 | 正常', '南桥 | 31已完成 |')],
+    [fragments, tableReport('北桥 | 15 | 正常南桥', ' | 31 | 已完成')],
+    [fragments.flatMap(s => s === '北桥' ? ['北', '桥'] : [s]), tableReport('北桥 | 15 | 正常')],
+    [['前文', '站点 数量 结果', '北桥 15', '南桥 31 已完成', '后文'], tableReport()],
+  ]) await checkTable(t, { ...snapshot, fragments: ui }, text, false);
 });

@@ -151,14 +151,17 @@ function displayedLines(markdown) {
     const header = !table && line.includes('|') &&
       /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/u.test(lines[i + 1] || '');
     if (header) {
-      table = true;
-      i++; // alignment row
+      flush();
+      const columns = lines[++i].trim().replace(/^\||\|$/gu, '').split('|').length;
+      table = { columns, rows: 0, cells: [] };
+      blocks.push(table);
     }
     if (table) {
-      flush();
-      const cells = line.trim().replace(/^\||\|$/gu, '').split(/(?<!\\)\|/gu)
+      const cells = line.trim().replace(/^\||(?<!\\)\|$/gu, '').split(/(?<!\\)\|/gu)
         .map(cell => inlineText(cell.trim().replaceAll('\\|', '|')));
-      blocks.push({ cells });
+      check(cells.length === table.columns, 'MARKDOWN_MISMATCH');
+      table.rows++;
+      table.cells.push(...cells);
     } else {
       text += inlineText(line.replace(/^ {0,3}(?:#{1,6}|[-+*]|>)\s+/u, '')) + '\n';
     }
@@ -167,13 +170,43 @@ function displayedLines(markdown) {
   return blocks;
 }
 
-function verifyMarkdown(markdown, fragments) {
-  check(Array.isArray(fragments) && fragments.length && fragments.every(s => typeof s === 'string'),
-    'MARKDOWN_UNAVAILABLE');
-  const ui = fragments.join('\n').replace(/\r\n/g, '\n');
-  check(ui.trim(), 'MARKDOWN_MISMATCH');
-  if (ui === markdown) return;
+function cellText(text) {
+  return text.normalize('NFC').replace(/[\u200b\ufeff]/gu, '').trim().replace(/\s+/gu, ' ');
+}
 
+function verifyMarkdown(markdown, fragments) {
+  check(Array.isArray(fragments) && fragments.length, 'MARKDOWN_UNAVAILABLE');
+  const blocks = displayedLines(markdown);
+  const tables = blocks.filter(block => block.cells);
+  const grids = fragments.filter(part => typeof part !== 'string');
+  // Even an equal number of flat text runs cannot prove boundaries: a
+  // split cell and an empty neighbor produce the same number of runs.
+  check(tables.length === grids.length, 'MARKDOWN_MISMATCH');
+  if (!tables.length) {
+    const ui = fragments.join('\n').replace(/\r\n/g, '\n');
+    check(ui.trim(), 'MARKDOWN_MISMATCH');
+    if (ui === markdown) return;
+  }
+  let start = 0, offset = 0;
+  for (const [index, table] of tables.entries()) {
+    const grid = grids[index];
+    check(grid && grid.rows === table.rows && grid.columns === table.columns &&
+      Array.isArray(grid.cells) && grid.cells.length === table.cells.length, 'MARKDOWN_MISMATCH');
+    for (const [i, cell] of table.cells.entries()) {
+      const pieces = grid.cells[i];
+      check(Array.isArray(pieces) && pieces.every(s => typeof s === 'string') &&
+        cellText(pieces.join('')) === cellText(cell), 'MARKDOWN_MISMATCH');
+    }
+    const end = blocks.indexOf(table, start);
+    const next = fragments.indexOf(grid, offset);
+    verifyText(blocks.slice(start, end), fragments.slice(offset, next));
+    start = end + 1;
+    offset = next + 1;
+  }
+  verifyText(blocks.slice(start), fragments.slice(offset));
+}
+
+function verifyText(blocks, fragments) {
   // Require complete, ordered coverage including both ends. Only consume
   // code controls next to a matching block. No sliding to the next match.
   const rows = [];
@@ -192,20 +225,12 @@ function verifyMarkdown(markdown, fragments) {
     }
     check(matched === expected.length, 'MARKDOWN_MISMATCH');
   }
-  for (const block of displayedLines(markdown)) {
+  for (const block of blocks) {
     if (block.text) {
       consumeText(prose(block.text));
       continue;
     }
     while (cursor < rows.length && !rows[cursor].trim()) cursor++;
-    if (block.cells) {
-      // A row may be a single text node or a sequence of cell nodes.
-      // Keep cell boundaries, e.g. 12 | 3 cannot stand in for 1 | 23.
-      const row = rows[cursor]?.trim().replace(/\s+/gu, ' ');
-      if (row === block.cells.join(' ').replace(/\s+/gu, ' ')) cursor++;
-      else for (const cell of block.cells) consumeText(prose(cell));
-      continue;
-    }
     const aliases = { js: 'javascript', ts: 'typescript', py: 'python', sh: 'bash' };
     const lines = block.code.split('\n');
     const language = rows[cursor]?.trim().toLowerCase();
