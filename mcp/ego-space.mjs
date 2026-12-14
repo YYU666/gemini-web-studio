@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { check, FLOW, FLOW_HOME, guardError, localText, plainDirectory } from './flow-browser.mjs';
+import { check, entryKind, FLOW, FLOW_HOME, guardError, localText, plainDirectory } from './flow-browser.mjs';
 import { binding } from './flow.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -207,13 +207,16 @@ export async function bootstrapHome(scope) {
   scope.fresh = false;
   await step(() => p.cdp('Page.enable', {}));
   const tree = async () => (await step(() => p.cdp('Page.getFrameTree', {})))?.frameTree;
-  const initial = (await tree())?.frame;
-  const root = initial?.id;
-  check(id(root) && !initial.parentId, status, 'ROOT_MISSING', rootContext);
-  const entry = await step(() => p.url());
-  check([blank, home].includes(entry) && initial.url === entry && !initial.urlFragment,
-    status, 'INITIAL_PAGE', rootContext);
+  let root, entry, entryCommit;
   const childEvents = [];
+  function verifyChildren(fence) {
+    try { fence.drain(childEvents); }
+    catch (error) {
+      if (error.diagnostic) error.diagnostic.phase = 'bootstrap';
+      throw error;
+    }
+    childEvents.length = 0;
+  }
   let started, scheduled, committedLoader, homeCommit = false, expectedLoader;
   function consume(events, beforeGoto = false) {
     check(Array.isArray(events), status, 'EVENT_BATCH', rootContext);
@@ -238,9 +241,10 @@ export async function bootstrapHome(scope) {
       }
       changed = true;
       const url = full ? frame.url : params.url;
-      const allowed = beforeGoto ? url === entry : url === home || url === FLOW ||
-        (url === blank && entry === blank && !homeCommit);
+      const allowed = beforeGoto ? entry && entryKind(url) === entry : url === home || url === FLOW ||
+        (url === blank && entry === 'about_blank' && !homeCommit);
       check(!frame?.parentId && !frame?.urlFragment && !frame?.unreachableUrl &&
+        !event.frame?.parentId && !event.frame?.urlFragment && !event.frame?.unreachableUrl &&
         [params.url, frame?.url, event.url, event.frame?.url].every(v => v === undefined || v === url) &&
         (allowed || (url === undefined && ['Page.frameStartedLoading', 'Page.frameClearedScheduledNavigation'].includes(method))),
         status, 'INITIAL_DESTINATION', context);
@@ -249,7 +253,10 @@ export async function bootstrapHome(scope) {
       if (method === 'Page.frameNavigated') {
         check(id(frame.loaderId) && (!expectedLoader || frame.loaderId === expectedLoader),
           status, 'INITIAL_COMMIT', context);
-        if (url !== blank) {
+        if (beforeGoto) {
+          check(!entryCommit, status, 'INITIAL_COMMIT', context);
+          entryCommit = { kind: entry, loader: frame.loaderId };
+        } else if (url !== blank) {
           homeCommit = true;
           committedLoader = frame.loaderId;
         }
@@ -258,7 +265,8 @@ export async function bootstrapHome(scope) {
       else if (method === 'Page.frameScheduledNavigation') scheduled = method;
       else if (pending.test(method)) {
         if (params.loaderId !== undefined) {
-          check(id(params.loaderId), status, 'INITIAL_COMMIT', context);
+          check(id(params.loaderId) && (!beforeGoto || !expectedLoader || params.loaderId === expectedLoader),
+            status, 'INITIAL_COMMIT', context);
           expectedLoader = params.loaderId;
         }
         started = method;
@@ -267,8 +275,61 @@ export async function bootstrapHome(scope) {
     }
     return changed;
   }
-  consume(await step(() => p.events()), true);
-  check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
+  // Native creation guarantees one target, not a particular document.
+  // Page.url reads location.href independently of Page.getFrameTree.
+  // Require two complete samples on the same root and loader. Only an
+  // observed commit can authorize a transition between documents.
+  const entryDeadline = Date.now() + 2000;
+  const reject = kind => check(false, status, 'INITIAL_PAGE', { ...rootContext, entryKind: kind });
+  let previous, stable, ready = false;
+  for (let attempt = 0; attempt < 8 && Date.now() < entryDeadline; attempt++) {
+    if (attempt && !stable) await sleep(75);
+    const snapshot = await tree();
+    const frame = snapshot?.frame;
+    check(id(frame?.id) && !frame.parentId, status, 'ROOT_MISSING', rootContext);
+    root ??= frame.id;
+    check(root === frame.id, status, 'ROOT_CHANGED', rootContext);
+    if (frame.urlFragment) reject('fragment');
+    if (frame.unreachableUrl) reject('unknown');
+    const href = await step(() => p.url());
+    const from = entryKind(frame.url), to = entryKind(href);
+    for (const kind of [from, to]) {
+      if (!['about_blank', 'chrome_newtab', 'flow_home', 'empty'].includes(kind)) reject(kind);
+    }
+    const kind = to === 'empty' ? from : to;
+    const transition = from === 'about_blank' && to === 'chrome_newtab';
+    if (from !== 'empty' && from !== kind && !transition) reject('mismatch');
+    if (entry && entry !== kind && !(entry === 'about_blank' && kind === 'chrome_newtab')) reject('mismatch');
+    const changedKind = entry && entry !== kind;
+    if (kind !== 'empty') entry = kind;
+    consume(await step(() => p.events()), true);
+    check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
+    if ((transition || changedKind) && entryCommit?.kind !== kind) reject('mismatch');
+    if (previous && previous.loaderId !== frame.loaderId) {
+      check(entryCommit?.loader === frame.loaderId && previous.url !== frame.url,
+        status, 'LOADER_CHANGED', rootContext);
+    }
+    if (from === 'empty' || to === 'empty' || !id(frame.loaderId)) {
+      if (stable) reject('mismatch');
+      continue;
+    }
+    previous = { url: frame.url, loaderId: frame.loaderId };
+    if (transition || changedKind || (entryCommit && entryCommit.loader !== frame.loaderId)) {
+      stable = undefined;
+      continue;
+    }
+    if (stable === frame.loaderId && Date.now() < entryDeadline) {
+      if (childEvents.length) {
+        const fence = navigationFence(frame.url);
+        fence.observe(snapshot);
+        verifyChildren(fence);
+      }
+      ready = true;
+      break;
+    }
+    stable = frame.loaderId;
+  }
+  check(ready, status, 'INITIAL_PAGE', { ...rootContext, entryKind: entry ?? 'empty' });
   await step(() => p.goto(FLOW));
   await step(() => p.snapshot());
   const deadline = Date.now() + 8000;
@@ -279,7 +340,8 @@ export async function bootstrapHome(scope) {
     const frame = snapshot?.frame;
     check(frame?.id === root && !frame.parentId, status, 'ROOT_CHANGED', rootContext);
     const href = await step(() => p.url());
-    check(!frame.urlFragment && [frame.url, href].every(url => url === home || (!landed && url === blank)),
+    check(!frame.urlFragment && !frame.unreachableUrl &&
+      [frame.url, href].every(url => url === home || (!landed && entry === 'about_blank' && url === blank)),
       status, 'INITIAL_DESTINATION', rootContext);
     const changed = consume(await step(() => p.events()));
     if (changed || started || scheduled) candidate = undefined;
@@ -295,11 +357,7 @@ export async function bootstrapHome(scope) {
         !['LOADING', 'BUSY', 'ACCOUNT_HEADER', 'NEW_PROJECT'].includes(idle) || attempt === 24)) {
       const fence = navigationFence(home);
       fence.observe(snapshot);
-      try { fence.drain(childEvents); }
-      catch (error) {
-        if (error.diagnostic) error.diagnostic.phase = 'bootstrap';
-        throw error;
-      }
+      verifyChildren(fence);
       return { fence, idleError: idleFailure(scope.account ? idle : 'BINDING_REQUIRED', 'bootstrap') };
     }
     candidate = frame.loaderId;

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
 import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
 import { resolveNotesDir, todayStr } from './archive.mjs';
-import { check, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
+import { check, entryKind, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
 import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, idleDocument, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
@@ -191,7 +191,8 @@ async function openProof(scope, account, flowDocument) {
   await flowDocument?.verify();
   const p = await scope.proofPage();
   if (flowDocument) {
-    check(await scope.step(p, () => p.url()) === 'about:blank', 'EGO_PAGE_CHANGED', 'INITIAL_PAGE');
+    const kind = entryKind(await scope.step(p, () => p.url()));
+    check(kind === 'about_blank', 'EGO_PAGE_CHANGED', 'INITIAL_PAGE', { entryKind: kind });
     await scope.step(p, () => p.cdp('Page.enable', {}));
   }
   await scope.step(p, () => p.goto(one + '/'));

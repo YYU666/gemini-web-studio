@@ -113,6 +113,42 @@ function refused(reply, statuses) {
   assert.equal(fs.existsSync(lock), false);
 }
 
+for (const [rootURL, pageURL] of [
+  ['chrome://newtab/', 'chrome://new-tab-page/'], ['chrome://new-tab-page/', 'chrome://newtab/'],
+  ['https://flow.google.com', url], [url, 'https://flow.google.com'],
+]) test('R4 accepts stable literal aliases for ' + rootURL, async t => {
+  const f = fixture(t);
+  f.frame.url = rootURL;
+  f.page.url = () => f.log.includes('goto') ? f.frame.url : pageURL;
+  const result = await f.call();
+  assert.ok(result.ok && result.finished && result.identityMatched);
+  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+});
+
+for (const [name, inject] of [
+  ['unverified internal page', f => { f.frame.url = 'ego://newtab/'; }],
+  ['unreachable document', f => { f.frame.unreachableUrl = external; }],
+  ['same root without commit', f => { f.onDrain = () => { f.frame.url = 'chrome://newtab/'; }; }],
+  ['same URL loader change', f => { f.onDrain = () => { f.frame.loaderId = 'replaced'; }; }],
+  ['different root between reads', f => { f.onDrain = () => { f.frame.id = 'replacement'; }; }],
+  ['foreign trip between reads', f => { f.onDrain = () => f.queue.push(...trip()); }],
+  ['conflicting pending loader', f => {
+    for (const loaderId of ['other', f.frame.loaderId]) f.queue.push(event('frameStartedNavigating',
+      { frameId: f.frame.id, loaderId, url: f.frame.url }));
+    f.queue.push(commit(f.frame));
+  }],
+  ['foreign document on a claimed child', f => {
+    f.queue.push(event('frameStartedNavigating', { frameId: 'unknown', url: external }));
+  }],
+]) test('R4 refuses ' + name + ' before the initial goto', async t => {
+  const f = fixture(t);
+  inject(f);
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.deepEqual(f.log, ['create']);
+  assert.ok(!fs.existsSync(marker));
+});
+
 for (const [name, inject] of [
   ['foreign commit between blank and home', f => f.queue.push(commit({ url: 'about:blank', loaderId: 'blank' }), ...trip())],
   ['foreign navigation request before a clean home commit', f => f.queue.push(

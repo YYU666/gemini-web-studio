@@ -29,6 +29,19 @@ const reasons = new Set([
 ]);
 const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'FILE_SELECTED', 'DRAFT',
   'AUTH_SCREEN', 'ACCOUNT_HEADER', 'BINDING_REQUIRED', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
+const entryKinds = new Set(['about_blank', 'chrome_newtab', 'flow_home', 'empty', 'other_scheme',
+  'other_origin', 'other_path', 'fragment', 'mismatch']);
+// Classify the literal value. URL normalization could hide credentials,
+// explicit ports or a path traversing back to the home page.
+export function entryKind(url) {
+  if (url === 'about:blank') return 'about_blank';
+  if (url === 'chrome://newtab/' || url === 'chrome://new-tab-page/') return 'chrome_newtab';
+  if (url === FLOW || url === FLOW + '/') return 'flow_home';
+  if (url === '') return 'empty';
+  if (typeof url !== 'string') return 'unknown';
+  if (url.startsWith(FLOW + '/')) return 'other_path';
+  return /^https?:/i.test(url) ? 'other_origin' : 'other_scheme';
+}
 const pageEvents = new Set(['frameScheduledNavigation', 'frameRequestedNavigation', 'frameStartedNavigating',
   'frameStartedLoading', 'frameNavigated', 'navigatedWithinDocument', 'frameDetached', 'documentOpened',
   'frameAttached', 'frameClearedScheduledNavigation'].map(name => 'Page.' + name));
@@ -38,6 +51,7 @@ export function pageDiagnostic(error, status = error?.status) {
   const reason = reasons.has(d?.reason) ? d.reason : status === 'EGO_SPACE_UNVERIFIED' ? 'IDLE_UNVERIFIED' :
     status === 'EGO_PAGE_CHANGED' ? 'TARGET_CHANGED' : 'OPERATION_INVALID';
   return { reason,
+    ...(reason === 'INITIAL_PAGE' && { entryKind: entryKinds.has(d?.entryKind) ? d.entryKind : 'unknown' }),
     ...(pageEvents.has(d?.event) && { event: d.event }),
     ...(['root', 'child', 'unknown'].includes(d?.frame) && { frame: d.frame }),
     ...(idleConditions.has(d?.idle) && { idle: d.idle }),

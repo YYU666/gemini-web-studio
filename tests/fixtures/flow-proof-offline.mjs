@@ -61,9 +61,10 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    let href = 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
+    const newTab = !proof && key === 'newtab';
+    let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
-    const frame = () => ({ id: 'frame-' + label, url: href, loaderId: loader });
+    const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
     const context = () => ({ ...env, document: proof ? one : flow, location: new URL(href) });
     // First Page.enable can deliver the already committed, tool-initiated
     // navigation. Queue it at goto if Page events were enabled beforehand.
@@ -85,7 +86,7 @@ async function scenario(key) {
         href = new URL(url).href;
         loader = 'loader-' + ++visits;
         if (enabled && key === 'startup') commit();
-        if (initial && ['redirect', 'split', 'blank'].includes(key)) {
+        if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
           const home = href;
           if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
           else commit();
@@ -217,11 +218,11 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
-  if (['redirect', 'split', 'blank'].includes(key)) {
+  if (['redirect', 'split', 'blank', 'newtab'].includes(key)) {
     assert.equal(count('land'), 1);
     assert.ok(log.indexOf('land') < log.indexOf('checkpoint') && log.indexOf('checkpoint') < log.indexOf('open'));
   }
