@@ -63,7 +63,7 @@ function evaluate(fn, data, f) {
   });
 }
 
-async function open(t, options = {}) {
+function session(t, options = {}) {
   const trace = [], queue = [];
   const tab = { label: 'p1', targetId: 'private-target', openedBy: 'agent' };
   const frame = { id: root, loaderId: 'private-ntp', url: 'chrome://new-tab-page/' };
@@ -95,7 +95,7 @@ async function open(t, options = {}) {
       if (method !== 'Page.getFrameTree') return {};
       const tree = { frame: { ...frame } };
       const url = landed ? f.homeTree?.(++samples) : f.ntpTree;
-      if (url) tree.childFrames = [{ frame: widget(url) }];
+      if (url || url === '') tree.childFrames = [{ frame: widget(url) }];
       return { frameTree: tree };
     },
     async evaluate(fn, data) {
@@ -110,18 +110,74 @@ async function open(t, options = {}) {
     mouse: { click: () => trace.push('click'), move: () => trace.push('move') },
   };
   const task = { name: 'GWS-flow', ownership: 'agent', spaceId: 42, tabs: () => f.tabs, page: () => page,
-    finish() { trace.push('finish'); exists = false; } };
+    finish(options) { assert.deepEqual(options, { keep: [] }); trace.push('finish'); exists = false; } };
+  let creates = 0;
   const api = {
     listTaskSpaces: () => exists ? [{ name: task.name, id: 42, ownership: 'agent' }] : [],
-    createTaskSpace() { exists = true; return task; }, useTaskSpace: () => task,
+    createTaskSpace() {
+      creates++;
+      exists = true;
+      landed = false;
+      Object.assign(frame, { url: 'chrome://new-tab-page/', loaderId: 'private-ntp' });
+      return task;
+    }, useTaskSpace: () => task,
   };
-  const reply = await runFlow('open', {}, { ego: { cli: () => 'offline', invoke: (_, req) => execute(api, req) } });
+  const call = action => runFlow(action, {}, { ego: { cli: () => 'offline', invoke(_, req) {
+    f.round?.(req.action);
+    return execute(api, req);
+  } } });
+  return { trace, call, state: () => ({ creates, exists, marker: fs.existsSync(marker) }) };
+}
+
+async function open(t, options) {
+  const { call, trace } = session(t, options);
+  const reply = await call('open');
   t.diagnostic(JSON.stringify({ status: reply.status, diagnostic: reply.diagnostic, finishStatus: reply.finishStatus, trace }));
   assert.doesNotMatch(JSON.stringify(reply), /private-|example\.test/);
   assert.equal(reply.submitted, false);
   assert.ok(!fs.existsSync(marker));
   return { reply, trace };
 }
+
+for (const retained of [false, true]) {
+  test('hidden empty Flow child on ' + (retained ? 'retained Space resume' : 'independent finish'), async t => {
+    let empty = retained, finishes = 0;
+    const checkpoints = [];
+    const { call, trace, state } = session(t, {
+      homeTree: () => empty ? '' : undefined,
+      round(action) {
+        if (action !== 'finish') return;
+        empty = true;
+        checkpoints.push(fs.readFileSync(marker, 'utf8'));
+        if (++finishes === 1 && retained) throw Error('lost finish transport');
+      },
+    });
+    const first = await call('open'), afterOpen = state();
+    const next = await call('status');
+    const result = r => ({ ok: r.ok, status: r.status, diagnostic: r.diagnostic, finished: r.finished,
+      finishStatus: r.finishStatus, finishDiagnostic: r.finishDiagnostic });
+    t.diagnostic(JSON.stringify({ retained, first: result(first), afterOpen, next: result(next), end: state(), trace }));
+    assert.ok(first.ok && first.identityMatched && first.bound && first.loggedIn && first.status === 'SIGNED_IN');
+    assert.equal(first.finished, !retained);
+    assert.equal(first.finishStatus, retained ? 'EGO_FINISH_FAILED' : undefined);
+    assert.deepEqual(afterOpen, { creates: 1, exists: retained, marker: retained });
+    assert.ok(next.ok && next.identityMatched && next.finished && next.status === 'SIGNED_IN');
+    assert.equal(next.finishStatus, undefined);
+    assert.deepEqual(state(), { creates: retained ? 1 : 2, exists: false, marker: false });
+    assert.equal(checkpoints.length, 2);
+    for (const value of checkpoints) assert.match(value, /^[a-f0-9]{64}:[a-f0-9]{64}$/);
+    assert.equal(trace.filter(x => x === 'publish').length, 2);
+    assert.equal(trace.filter(x => x === 'finish').length, retained ? 1 : 2);
+  });
+}
+
+test('hidden empty child becoming visible after status blocks publication', async t => {
+  const { reply, trace } = await refuse(t, { homeTree: () => '', status(f) { f.visible = true; } });
+  assert.deepEqual(trace, ['goto', 'status']);
+  assert.equal((reply.diagnostic ?? reply.finishDiagnostic).idle, 'VISIBLE_FRAME');
+});
+
+test('hidden empty child gives no authority without a binding', t => refuse(t, { homeTree: () => '', unbound: true }));
 
 async function accept(t, options) {
   const { reply, trace } = await open(t, options);

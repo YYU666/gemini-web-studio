@@ -130,7 +130,10 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     root = frame.id;
     loader = frame.loaderId;
     checkTree(tree, root, status, phase, landing ? undefined : f => {
-      if (!trusted(f.url) || f.unreachableUrl || (flow && f.url.startsWith('about:') && f.urlFragment)) {
+      // Only a verified Flow child snapshot may be empty. Keep walking its
+      // descendants and require real destinations for navigation events.
+      const placeholder = flow && f.url === '' && [f.unreachableUrl, f.urlFragment].every(v => v === undefined || v === '');
+      if (!placeholder && (!trusted(f.url) || f.unreachableUrl || (flow && f.url.startsWith('about:') && f.urlFragment))) {
         check(!flow && id(f.url), status, 'FRAME_DESTINATION',
           { phase, frame: 'child', frameKind: f.unreachableUrl ? 'unreachable' : frameKind(f.url) });
         detach(f.id);

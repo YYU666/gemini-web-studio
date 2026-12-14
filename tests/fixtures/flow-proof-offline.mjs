@@ -188,6 +188,7 @@ async function scenario(key) {
           return {};
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: frame(),
+          ...(spa && navigatedIn && { childFrames: [{ frame: { ...child, id: 'placeholder', url: '' } }] }),
           ...(background && !navigatedIn && { childFrames: [
             { frame: slot ? { ...child, url: '', loaderId: '9fe5c928-39e1-4ba0-9086-bfd090b0a15e' } :
               key === 'ntp-empty' ? { ...child, url: '', loaderId: '' } : child },

@@ -101,7 +101,8 @@ for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/fl
     for (const url of [undefined, '', 'about:srcdoc#x', 'http://a.google.com/', 'https://google.com/',
       'https://x..google.com/', 'https://@a.google.com/', 'https://a.google.com.invalid/',
       'https://a.gstatic.com@www.google.com/', 'https://a.gstatic.com:9443/', 'https://untrusted.invalid/']) {
-      reject(() => fence.observe(make(url)));
+      if (url === '') fence.observe(make(url));
+      else reject(() => fence.observe(make(url)));
       reject(() => fence.begin([request(url)], [home]));
       reject(() => fence.drain([request(url)]));
     }
@@ -112,9 +113,35 @@ for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/fl
   });
 }
 
+for (const status of ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']) {
+  test('empty Flow snapshots grant no navigation or descendant exemption under ' + status, () => {
+    const fence = navigationFence(href, status);
+    const blank = { ...widget, url: '' };
+    const nested = { ...blank, parentId: blank.id, id: 'nested' };
+    const tree = (frame = blank, child = nested) => ({ frame: root, childFrames: [{ frame, childFrames: [{ frame: child }] }] });
+    fence.observe(tree());
+    fence.observe(tree(blank, { ...nested, url: widget.url }));
+    const deny = fn => assert.throws(fn, { status });
+    for (const change of [{ url: undefined }, { url: null }, { url: ' ' }, { unreachableUrl: href },
+      { urlFragment: '#x' }, { urlFragment: false }, { parentId: 'invalid' }, { id: root.id }, { frameId: root.id }]) {
+      deny(() => fence.observe(tree({ ...blank, ...change })));
+    }
+    deny(() => fence.observe(tree(blank, { ...nested, url: 'https://outside.invalid/' })));
+    deny(() => fence.observe(tree(blank, { ...nested, parentId: root.id })));
+    for (const change of [{ url: '' }, { id: 'changed' }, { loaderId: 'changed' }]) {
+      deny(() => fence.observe({ frame: { ...root, ...change } }));
+    }
+    for (const url of ['', undefined, 'https://outside.invalid/']) {
+      deny(() => fence.drain([event('frameNavigated', { frame: { ...blank, url } })]));
+      deny(() => fence.drain([event('frameRequestedNavigation', { frameId: nested.id, url })]));
+    }
+  });
+}
+
 test('the Flow extension does not expand the One or Gemini child policy', () => {
   for (const url of ['https://one.google.com/', 'https://gemini.google.com/app']) {
     const fence = navigationFence(url);
+    reject(() => fence.observe({ frame: { ...root, url }, childFrames: [{ frame: { ...widget, url: '' } }] }));
     fence.observe({ frame: { ...root, url }, childFrames: [{ frame: widget }] });
     for (const target of ['about:srcdoc', 'https://other.google.com/', 'https://fonts.gstatic.com/']) {
       reject(() => fence.drain([event('frameRequestedNavigation', { frameId: widget.id, url: target })]));
