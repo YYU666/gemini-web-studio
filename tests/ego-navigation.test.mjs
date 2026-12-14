@@ -87,7 +87,8 @@ test('owned startup admits one exact commit, not another root load or mixed hist
   ]) reject(() => watch().begin(batch, [href]));
 });
 
-for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/flow/']) {
+const proofHomes = ['https://one.google.com/', 'https://one.google.com/?g1_landing_page=1'];
+for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/flow/', ...proofHomes]) {
   test('operation child policies apply to trees, initial batches and ongoing events on ' + home, () => {
     const make = url => ({ frame: { ...root, url: home }, childFrames: [{ frame: { ...widget, url } }] });
     const request = url => event('frameRequestedNavigation', { frameId: widget.id, url });
@@ -99,6 +100,7 @@ for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/fl
       fence.drain([request(url)]);
     }
     for (const url of [undefined, '', 'about:srcdoc#x', 'http://a.google.com/', 'https://google.com/',
+      'https://gstatic.com/', 'https://notgoogle.com/', 'https://google.com.invalid/', 'https://a.gstatic.com.invalid/',
       'https://x..google.com/', 'https://@a.google.com/', 'https://a.google.com.invalid/',
       'https://a.gstatic.com@www.google.com/', 'https://a.gstatic.com:9443/', 'https://untrusted.invalid/']) {
       if (url === '') fence.observe(make(url));
@@ -138,8 +140,39 @@ for (const status of ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']) {
   });
 }
 
-test('the Flow extension does not expand the One or Gemini child policy', () => {
-  for (const url of ['https://one.google.com/', 'https://gemini.google.com/app']) {
+for (const url of proofHomes) {
+  test('One validates descendants, early child events and the exact proof root on ' + url, () => {
+    const frame = { ...root, url };
+    const child = { ...widget, url: '' };
+    const nested = { id: 'nested', parentId: child.id, url: 'https://fonts.gstatic.com/widget' };
+    const tree = (f, g) => ({ frame, childFrames: [{ frame: { ...child, ...f }, childFrames: [{ frame: { ...nested, ...g } }] }] });
+    const fence = navigationFence(url);
+    fence.observe(tree());
+    const commit = event('frameNavigated', { frame });
+    const request = target => event('frameRequestedNavigation', { frameId: child.id, url: target });
+    fence.begin([commit, request('https://accounts.google.com/widget')], proofHomes);
+    fence.drain([event('frameNavigated', { frame: nested })]);
+    for (const change of [{ url: undefined }, { unreachableUrl: url }, { urlFragment: '#x' },
+      { id: root.id }, { frameId: root.id }, { parentId: 'unknown' }]) reject(() => fence.observe(tree(change)));
+    reject(() => fence.observe(tree({}, { url: 'https://untrusted.invalid/' })));
+    for (const target of ['', undefined, 'https://notgoogle.com/']) {
+      reject(() => fence.begin([request(target), commit], proofHomes));
+      reject(() => fence.begin([commit, event('frameNavigated', { frame: { ...child, url: target } })], proofHomes));
+      reject(() => fence.drain([event('documentOpened', { frame: { ...child, url: target } })]));
+    }
+    for (const change of [{ id: 'other' }, { loaderId: 'changed' }, { url: '' }, { url: 'https://one.google.com/settings' },
+      { url: '', urlFragment: url }, { urlFragment: '#fragment' }, { unreachableUrl: url }]) {
+      reject(() => fence.observe({ frame: { ...frame, ...change } }));
+    }
+    reject(() => navigationFence(url, 'PAGE_CHANGED', true).observe(tree({ url: 'https://outside.invalid/' })));
+    reject(() => fence.begin([commit, commit], proofHomes));
+    reject(() => fence.drain([event('frameRequestedNavigation', { frameId: root.id, url })]));
+  });
+}
+
+test('no new child permissions on Gemini or other One routes', () => {
+  for (const url of ['https://one.google.com/settings', 'https://one.google.com/?g1_landing_page=2',
+    'https://one.google.com.evil.test/', 'https://gemini.google.com/app']) {
     const fence = navigationFence(url);
     reject(() => fence.observe({ frame: { ...root, url }, childFrames: [{ frame: { ...widget, url: '' } }] }));
     fence.observe({ frame: { ...root, url }, childFrames: [{ frame: widget }] });

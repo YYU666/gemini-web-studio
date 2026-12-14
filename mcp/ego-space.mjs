@@ -51,6 +51,7 @@ const labsHome = 'https://labs.google/fx/tools/flow';
 export const flowHref = href => href === FLOW || href === labsHome ? href + '/' : href;
 export const isFlowHome = href => [FLOW + '/', labsHome + '/'].includes(flowHref(href));
 export const isFlowDocument = href => isFlowHome(href) || /^https:\/\/flow\.google\.com\/project\/[\w-]+\/?$/.test(href);
+export const oneHome = Object.freeze(['https://one.google.com/', 'https://one.google.com/?g1_landing_page=1']);
 
 function frameKind(url) {
   if (url === undefined) return 'missing';
@@ -98,7 +99,8 @@ function checkTree(tree, root, status, phase, visit) {
 export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) {
   href = flowHref(href);
   const origin = new URL(href).origin;
-  const flow = isFlowDocument(href);
+  const flowOrProof = isFlowDocument(href) || oneHome.includes(href);
+  landing &&= isFlowDocument(href);
   const children = new Map();
   let root, loader;
   const phase = status === 'EGO_SPACE_UNVERIFIED' ? 'idle' : 'operation';
@@ -107,11 +109,11 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     return { phase, event: e?.method, frame: key === root ? 'root' : children.has(key) ? 'child' : 'unknown' };
   }
   const trusted = url => {
-    if (url === 'about:blank' || (flow && url === 'about:srcdoc')) return true;
+    if (url === 'about:blank' || (flowOrProof && url === 'about:srcdoc')) return true;
     if (typeof url !== 'string' || !URL.canParse(url)) return false;
     const u = new URL(url);
     if (u.protocol !== 'https:' || u.username || u.password) return false;
-    if (!flow) return u.origin === origin || u.origin === 'https://ogs.google.com';
+    if (!flowOrProof) return u.origin === origin || u.origin === 'https://ogs.google.com';
     if (!/^https:\/\/[a-z0-9.-]+(?::443)?(?:[/?#]|$)/i.test(url) || /[\\\x00-\x20\x7f]/.test(url)) return false;
     return u.origin === origin || /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:google|gstatic)\.com$/.test(u.hostname);
   };
@@ -125,16 +127,16 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     check(rootFrame(frame) && id(frame.loaderId), status, 'ROOT_MISSING', rootDetails);
     check(!root || root === frame.id, status, 'ROOT_CHANGED', rootDetails);
     check(!root || loader === frame.loaderId, status, 'LOADER_CHANGED', rootDetails);
-    check(!frame.unreachableUrl && (flow ? !frame.urlFragment && flowHref(frame.url) === href :
+    check(!frame.unreachableUrl && (flowOrProof ? !frame.urlFragment && flowHref(frame.url) === href :
       frame.url + (frame.urlFragment || '') === href), status, 'URL_CHANGED', rootDetails);
     root = frame.id;
     loader = frame.loaderId;
     checkTree(tree, root, status, phase, landing ? undefined : f => {
-      // Only a verified Flow child snapshot may be empty. Keep walking its
+      // Only a verified Flow or One child snapshot may be empty. Keep walking its
       // descendants and require real destinations for navigation events.
-      const placeholder = flow && f.url === '' && [f.unreachableUrl, f.urlFragment].every(v => v === undefined || v === '');
-      if (!placeholder && (!trusted(f.url) || f.unreachableUrl || (flow && f.url.startsWith('about:') && f.urlFragment))) {
-        check(!flow && id(f.url), status, 'FRAME_DESTINATION',
+      const placeholder = flowOrProof && f.url === '' && [f.unreachableUrl, f.urlFragment].every(v => v === undefined || v === '');
+      if (!placeholder && (!trusted(f.url) || f.unreachableUrl || (flowOrProof && f.url.startsWith('about:') && f.urlFragment))) {
+        check(!flowOrProof && id(f.url), status, 'FRAME_DESTINATION',
           { phase, frame: 'child', frameKind: f.unreachableUrl ? 'unreachable' : frameKind(f.url) });
         detach(f.id);
         return false;
@@ -153,7 +155,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
       const { key, frame, full, sources } = identify(event, root, status, phase);
       if (landing && key !== root) continue;
       const context = details(event, key);
-      if (flow && key !== root) {
+      if (flowOrProof && key !== root) {
         const attaching = method === 'Page.frameAttached';
         if (!full && !attaching) check(children.has(key), status, 'FRAME_UNKNOWN', context);
         if (attaching) check(parentKnown(params.parentFrameId), status, 'FRAME_CONFLICT', context);
@@ -192,8 +194,8 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
   }
   function begin(events, destinations) {
     check(Array.isArray(events), status, 'EVENT_BATCH', { phase });
-    if (flow) {
-      // Resumed goto and project creation have no fresh-page exception.
+    if (flowOrProof) {
+      // Resumed goto, project creation and One have no fresh-page exception.
       // Admit only the prefix of one owned root commit on this exact loader.
       let started, landed = false;
       for (const e of events) {

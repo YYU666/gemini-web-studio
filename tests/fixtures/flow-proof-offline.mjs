@@ -52,7 +52,9 @@ async function scenario(key) {
   label.parentElement = { ...node('Current plan\n' + plan), firstElementChild: label,
     lastElementChild: node(plan), childElementCount: 2 };
   const oneHeader = node('', header.ariaLabel);
-  const one = { readyState: 'complete', querySelectorAll: q => q === 'main div' ? [label] : [oneHeader] };
+  const hidden = { ...node(), getClientRects: () => [], checkVisibility: () => false };
+  const one = { readyState: 'complete', querySelectorAll: q =>
+    q === 'main div' ? [label] : q === 'iframe' ? [hidden] : q.startsWith('header ') ? [oneHeader] : [] };
   const env = { crypto, TextEncoder, Date, URL, MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }) };
 
@@ -66,6 +68,7 @@ async function scenario(key) {
     // Synthetic empty snapshot. The isolated R8 probe only saw about:blank.
     const slot = key === 'ntp-slot';
     const spa = !proof && ['ntp-spa', 'ntp-spa-labs'].includes(key);
+    const proofFrames = proof && ['ntp-spa', 'ntp-spa-labs'].includes(key);
     const labs = !proof && ['ntp-labs', 'ntp-spa-labs'].includes(key);
     const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
@@ -98,6 +101,12 @@ async function scenario(key) {
         href = labs ? home : new URL(url).href;
         if (spa && current === 'generate_image') href = home.slice(0, -1);
         loader = 'loader-' + ++visits;
+        if (proofFrames) {
+          if (key === 'ntp-spa-labs') href += '?g1_landing_page=1';
+          commit();
+          queue.push({ method: 'Page.frameRequestedNavigation',
+            params: { frameId: 'slot', url: 'https://accounts.google.com/widget' } });
+        }
         if (enabled && key === 'startup') commit();
         if (initial && background) {
           log.push('goto');
@@ -188,6 +197,13 @@ async function scenario(key) {
           return {};
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: frame(),
+          ...(proofFrames && { childFrames: [
+            { frame: { ...child, id: 'slot', url: '' }, childFrames: [
+              { frame: { id: 'fonts', parentId: 'slot', url: 'https://fonts.gstatic.com/widget' } },
+            ] },
+            { frame: { ...child, id: 'bar', url: 'https://ogs.google.com/widget' } },
+            { frame: { ...child, id: 'embedded', url: 'about:srcdoc' } },
+          ] }),
           ...(spa && navigatedIn && { childFrames: [{ frame: { ...child, id: 'placeholder', url: '' } }] }),
           ...(background && !navigatedIn && { childFrames: [
             { frame: slot ? { ...child, url: '', loaderId: '9fe5c928-39e1-4ba0-9086-bfd090b0a15e' } :
@@ -268,7 +284,7 @@ async function scenario(key) {
   const before = { creates, uses, tabs: tabs.length, panel: !!panel, checkpoint: existsSync(marker), lock: existsSync(lock) };
   const next = await call(key === 'bad-plan' ? 'status' : 'generate_image');
   const follow = result.ok ? await call('status') : next;
-  console.log(JSON.stringify({ key, first: result.status, stage: result.stage, next: next.status,
+  console.log(JSON.stringify({ key, first: result.status, stage: result.stage, diagnostic: result.diagnostic, next: next.status,
     follow: follow.status, before, log }));
   return { key, result, next, follow, before, count, log };
 }

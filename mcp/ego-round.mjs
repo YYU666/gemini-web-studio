@@ -11,12 +11,11 @@ import { check, entryKind, FLOW, flowStatus, pageDiagnostic, pageOperation, plai
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
 import { bootstrapHome, checkUnresolved, flowHref, flowIdle, flowLease, flowName, forgetSpace, idleDocument, isFlowDocument,
-  isFlowHome, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
+  isFlowHome, knownSpace, navigationFence, oneHome, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
 const one = 'https://one.google.com';
-const oneHome = [one + '/', one + '/?g1_landing_page=1'];
 const authenticated = 'https://accounts.google.com';
 
 // Capabilities live only within the round. No caller-supplied Space, Page,
@@ -155,6 +154,7 @@ function pinnedDocument(scope, p, initial, fence) {
   return {
     drain, initial, fence,
     async verify() {
+      if (oneHome.includes(initial)) await checkOverlay(scope, p);
       await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
       await scope.step(p, async () => check(flowHref(await p.url()) === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
       await drain();
@@ -162,8 +162,8 @@ function pinnedDocument(scope, p, initial, fence) {
   };
 }
 
-async function checkOverlay(scope) {
-  const result = await scope.step(scope.page, () => scope.page.evaluate(flowIdle, [null, true]));
+async function checkOverlay(scope, page = scope.page) {
+  const result = await scope.step(page, () => page.evaluate(flowIdle, [null, true]));
   check(result === true, 'PAGE_CHANGED', 'IDLE_CONDITION', { phase: 'operation', idle: result });
 }
 

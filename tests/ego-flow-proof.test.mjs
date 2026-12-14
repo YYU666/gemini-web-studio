@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 // Resolve the production checkpoint and lock paths only under a private home.
 const home = mkdtempSync(join(tmpdir(), 'gws-proof-'));
@@ -38,14 +39,19 @@ function fixture() {
       label: t.label, targetId: t.targetId, spaceId: 7,
       url: () => t.url, snapshot() {}, events: () => t.events.splice(0),
       goto(url) { log.push('goto:' + t.label); t.url = new URL(url).href; },
-      mouse: { click: () => log.push('click') },
+      mouse: { click: () => log.push('click'), move: () => log.push('move') },
       close() {
         log.push('close:' + t.label);
         if (f.onClose) return f.onClose();
         tabs.splice(tabs.indexOf(t), 1);
       },
       evaluate(fn, [action] = []) {
-        if (fn.name === 'flowIdle') return true;
+        if (fn.name === 'flowIdle') {
+          if (t !== one) return true;
+          const iframe = { getClientRects: () => t.visible ? [{}] : [], checkVisibility: () => !!t.visible };
+          const document = { querySelectorAll: q => q === 'iframe' ? [iframe] : [] };
+          return runInNewContext('(' + fn + ')([null, true])', { document });
+        }
         log.push(action);
         if (action === 'status') {
           f.onStatus?.();
@@ -61,13 +67,14 @@ function fixture() {
         if (method === 'Page.bringToFront') f.onActivate?.();
         if (method === 'Page.getFrameTree') return { frameTree: {
           frame: { id: 'root-' + t.label, loaderId: t.loaderId, url: t.url },
+          childFrames: t.children,
         } };
         if (method === 'Runtime.evaluate') return { result: { objectId: 'object-' + t.label } };
         if (!params.arguments) return {};
         if (t === one) {
           log.push('read');
           f.onRead?.();
-          return { result: { value: 'OK' } };
+          return { result: { value: t.verdict ?? 'OK' } };
         }
         const [action, state] = params.arguments.map(a => a.value);
         log.push(action === 'submit' ? 'locate' : action);
@@ -77,7 +84,10 @@ function fixture() {
           value = state.oneCheckedAt ? { status: 'OK', oneVerified: true } : { status: 'ONE_REQUIRED' };
         }
         if (action === 'check') value = { status: 'OK', credits: 0, quote: '0 credits' };
-        if (action === 'submit') value = { status: 'OK', x: 1, y: 2 };
+        if (action === 'submit') {
+          value = { status: 'OK', x: 1, y: 2 };
+          f.onLocate?.();
+        }
         return { result: { value } };
       },
     };
@@ -128,6 +138,35 @@ test('Flow pending redirect after signed-in status blocks before One and cannot 
 });
 
 const read = ['create', 'goto:p2', 'read'];
+for (const [name, change, status = 'PAGE_CHANGED'] of [
+  ['unreachable placeholder', (one, child) => { child.unreachableUrl = 'https://one.google.com/'; }],
+  ['fragment on placeholder', (one, child) => { child.urlFragment = '#x'; }],
+  ['nested foreign child', one => { one.children[0].childFrames = [
+    { frame: { id: 'nested', parentId: 'slot', url: 'https://cdn.gstatic.com.invalid/' } },
+  ]; }],
+  ['empty request', one => one.events.push({ method: 'Page.frameRequestedNavigation', params: { frameId: 'slot', url: '' } })],
+  ['visible child', one => { one.visible = true; }],
+  ['different identity', one => { one.verdict = 'ACCOUNT_MISMATCH'; }, 'ACCOUNT_MISMATCH'],
+  ['unverified plan', one => { one.verdict = 'PLAN_UNCONFIRMED'; }, 'ULTRA_UNCONFIRMED'],
+]) test('One placeholder does not authorize ' + name, async t => {
+  const f = fixture();
+  const child = { id: 'slot', parentId: 'root-p2', url: '' };
+  f.one.children = [{ frame: child }];
+  change(f.one, child);
+  const result = await runOnce(request.action, request.args, {
+    ...await f.runtime(), delay: async () => {}, output: () => home,
+  });
+  t.diagnostic(JSON.stringify({ oneCase: name, status: result.status, stage: result.stage,
+    diagnostic: result.diagnostic, submission: result.submission, trace: f.log }));
+  assert.equal(result.stage, 'verify');
+  assert.equal(result.status, status);
+  if (name === 'visible child') assert.equal(result.diagnostic.idle, 'VISIBLE_FRAME');
+  if (name === 'nested foreign child') assert.equal(result.diagnostic.frameKind, 'other_origin');
+  if (name === 'empty request') assert.equal(result.diagnostic.event, 'Page.frameRequestedNavigation');
+  assert.deepEqual([result.submitted, result.submission, existsSync(lock)], [false, 'not_sent', false]);
+  assert.ok(!f.log.some(x => ['click', 'move', 'locate', 'new'].includes(x)));
+});
+
 for (const [name, inject, expected] of [
   ['pre-existing agent One tab', f => {
     f.onNeedProof = () => f.tabs.push({ ...f.one, url: 'https://one.google.com/' });
@@ -235,3 +274,21 @@ for (const [name, change, status] of [
     t.diagnostic(JSON.stringify({ status, trace: f.log }));
   });
 }
+
+test('a trusted One child becoming visible at the second locate stops before the gesture', async t => {
+  const f = fixture();
+  f.inline = true;
+  f.one.children = [{ frame: { id: 'bar', parentId: 'root-p2', url: 'https://ogs.google.com/widget' } }];
+  let locations = 0;
+  f.onLocate = () => { if (++locations === 2) f.one.visible = true; };
+  const result = await runOnce(request.action, request.args, {
+    ...await f.runtime(), delay: async () => {}, output: () => home,
+  });
+  t.diagnostic(JSON.stringify({ oneCase: 'late visible', locations, status: result.status, diagnostic: result.diagnostic,
+    submission: result.submission, trace: f.log }));
+  assert.equal(locations, 2);
+  assert.equal(result.status, 'PAGE_CHANGED');
+  assert.equal(result.diagnostic.idle, 'VISIBLE_FRAME');
+  assert.deepEqual([result.submitted, result.submission, existsSync(lock)], [false, 'not_sent', false]);
+  assert.ok(!f.log.includes('click') && !f.log.includes('move'));
+});
