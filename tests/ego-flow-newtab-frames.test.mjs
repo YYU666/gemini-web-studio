@@ -183,6 +183,8 @@ for (const [name, batches] of [
   ['parent then subtree across root', [[...branch, detach(), landed], [detach('middle'), detach('leaf')]]],
   ['descendant before parent', [[...branch, detach('leaf'), landed, detach('middle'), detach()]]],
   ['Flow widget interleaved', [[landed, attach('fresh'), detach(), request('fresh', ogs)]]],
+  ['duplicate across root', [[detach(), landed, detach()]]],
+  ['duplicate after root', [[landed, detach()], [detach()]]],
 ]) test('R7 synthetic NTP cleanup ' + name, async t => {
   const { reply, trace } = await run(t, { treeChild: true, batches });
   assert.ok(reply.ok && reply.identityMatched && reply.finished, JSON.stringify(reply));
@@ -190,8 +192,6 @@ for (const [name, batches] of [
 });
 
 for (const [name, batches] of [
-  ['duplicate across root', [[detach(), landed, detach()]]],
-  ['duplicate after root', [[landed, detach()], [detach()]]],
   ['second root commit', [[landed, landed, detach()]]],
   ['retired attachment', [[landed, attach()]]],
   ['retired full navigation', [[landed, commit({ ...image, url: ogs })]]],
@@ -217,7 +217,7 @@ for (const flowChild of [true, 'once']) test('R7 synthetic retired ID in landing
 
 for (const [name, input, frameState] of [
   ['unknown early', { before: [detach()] }, 'unseen'],
-  ['duplicate', { treeChild: true, batches: [[landed, detach(), detach()]] }, 'consumed'],
+  ['request after removal', { treeChild: true, batches: [[landed, detach(), request(child, ogs)]] }, 'consumed'],
   ['retired', { treeChild: true, batches: [[landed, request(child, ogs)]] }, 'retired'],
 ]) test('R7 anonymous frame diagnostics ' + name, async t => {
   const d = await reject(t, input);

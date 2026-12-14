@@ -58,13 +58,17 @@ function frameKind(url) {
 }
 
 function validateDetach(event, key, parent, details) {
-  const params = event.params ?? event;
-  check(['remove', 'swap'].includes(params.reason) && [params, event].every(source =>
-    (source.reason === undefined || source.reason === params.reason) &&
-    [source.frameId, source.id].every(value => value === undefined || value === key) &&
-    [source.parentFrameId, source.parentId].every(value => value === undefined || value === parent) &&
-    source.frame === undefined && source.url === undefined && source.urlFragment === undefined &&
-    source.loaderId === undefined && source.unreachableUrl === undefined),
+  // Page.events() preserves the CDP envelope, including its sessionId.
+  // Only the envelope may carry routing fields. Check flat events too.
+  const params = Object.hasOwn(event, 'params') ? event.params : event;
+  const matches = source => Object.entries(source).every(([field, value]) => {
+    if (field === 'frameId' || field === 'id') return value === key;
+    if (field === 'parentId' || field === 'parentFrameId') return value === parent;
+    if (field === 'reason') return value === params.reason;
+    return source === event && (field === 'method' || field === 'params' || (field === 'sessionId' && id(value)));
+  });
+  check(params && typeof params === 'object' && !Array.isArray(params) && params.frameId === key &&
+    ['remove', 'swap'].includes(params.reason) && matches(event) && (params === event || matches(params)),
   'PAGE_CHANGED', 'FRAME_CONFLICT', details);
 }
 
@@ -247,8 +251,8 @@ function idleFailure(idle, phase) {
 
 // Native new-tab frames can still be navigating when goto starts.
 // Only the outgoing document can use the Chrome destinations.
-// A revoked NTP frame may still owe one detach. Its ID can never be
-// registered as a live child again, even with an explicit attachment.
+// Repeated detach notifications can only confirm the original parent.
+// They cannot extend teardown or restore the revoked child's rights.
 function bootstrapChildren(root, loader) {
   const parents = new Map();
   const seen = new Set();
@@ -305,7 +309,8 @@ function bootstrapChildren(root, loader) {
     if (node.frame.id === root) sampled = true;
   }
   function consume(event, key, full, onFlow) {
-    const { method, params = event } = event;
+    const { method } = event;
+    const params = event.params ?? event;
     const details = { ...context, event: method };
     const frame = params.frame;
     const unknown = { ...details, frame: 'unknown', frameState: consumed.has(key) ? 'consumed' :
@@ -315,7 +320,8 @@ function bootstrapChildren(root, loader) {
       check(parent && !late.has(key) && !late.has(parent), 'PAGE_CHANGED', 'FRAME_UNKNOWN', unknown);
       validateDetach(event, key, parent, details);
       if (parents.has(key)) detach(key);
-      teardown.delete(key);
+      // Keep the original edge until the same teardown window expires.
+      // consumed is diagnostic history, never evidence for another event.
       consumed.add(key);
       return true;
     }
@@ -370,7 +376,6 @@ function bootstrapChildren(root, loader) {
         const key = (event?.params ?? event)?.frameId;
         if (event?.method === 'Page.frameDetached' && once.has(key)) {
           validateDetach(event, key, once.get(key), { event: event.method, frame: 'child', phase: 'operation' });
-          once.delete(key);
         } else fence.drain([event]);
       }
     } };

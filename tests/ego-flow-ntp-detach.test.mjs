@@ -111,6 +111,9 @@ for (const [name, batches, cascade] of [
   ['parent and descendant straddling commit', [[...start, detach(old), ...land], [detach(nested)]], true],
   ['parent then descendant across handoff', [navigation, [detach(old)], [detach(nested)]], true],
   ['fresh Flow OGS identity', [[...navigation, attach(fresh), request(fresh)]]],
+  ['duplicate in one batch', [[...navigation, detach(old), detach(old)]]],
+  ['duplicate across commit', [[...start, detach(old), ...land, detach(old)]]],
+  ['duplicate across handoff', [navigation, [detach(old)], [detach(old)]]],
 ]) test('synthetic NTP cleanup accepts ' + name, t => accept(t, { batches, cascade }));
 
 for (const [name, input, badEvent] of [
@@ -121,9 +124,6 @@ for (const [name, input, badEvent] of [
   ['contradictory frame IDs', { batches: [[...navigation, { ...detach(old), frameId: root }]] }],
   ['contradictory parent', { batches: [[...navigation, detach(old, { parentFrameId: fresh })]] }],
   ['detach carrying an outside URL', { batches: [[...navigation, detach(old, { url: outside })]] }],
-  ['duplicate in one batch', { batches: [[...navigation, detach(old), detach(old)]] }],
-  ['duplicate across commit', { batches: [[...start, detach(old), ...land, detach(old)]] }],
-  ['duplicate across handoff', { batches: [navigation, [detach(old)], [detach(old)]] }],
   ['orphan navigating during cascade', { cascade: true, batches: [[...start, detach(old), request(nested, image.url), ...land]] },
     'Page.frameRequestedNavigation'],
   ['explicit old ID reattachment as OGS', { batches: [[...navigation, attach(old), request(old)]] }],
@@ -152,4 +152,69 @@ test('synthetic late detach cannot borrow ownership in a separate finish round',
   assert.ok(reply.ok && !reply.finished);
   assert.equal(reply.finishStatus, 'EGO_SPACE_UNVERIFIED');
   assert.deepEqual(trace, ['goto', 'status', 'publish']);
+});
+
+// SDK Page.events() drains a session queue of CDP envelopes. The reason
+// sequences below are permutations, not observations or ordering guarantees.
+const swap = { ...detach(old, { reason: 'swap' }), sessionId: 'private-session' };
+const remove = { ...detach(old), sessionId: 'private-session' };
+const flat = { method: 'Page.frameDetached', frameId: old, reason: 'remove', parentFrameId: root };
+for (const [name, bad] of [
+  ['extra navigation field', detach(old, { navigationType: 'reload' })],
+  ['outer navigation field', { ...remove, navigationType: 'reload' }],
+  ['outer parent', { ...remove, parentFrameId: fresh }],
+  ['injected payload', detach(old, { extra: { url: outside } })],
+]) for (const pinned of [false, true]) test('R9 first detach rejects ' + name + ', handoff=' + pinned, async t => {
+  const { reply, trace } = await run(t, { batches: pinned ? [navigation, [], [bad]] : [[bad, ...navigation]] });
+  assert.equal(reply.status, 'PAGE_CHANGED');
+  assert.deepEqual(trace, ['goto']);
+  assert.equal(reply.diagnostic.reason, 'FRAME_CONFLICT');
+  assert.equal(reply.diagnostic.event, 'Page.frameDetached');
+  assert.equal(reply.diagnostic.phase, pinned ? 'operation' : 'bootstrap');
+});
+
+for (const [name, batches, cascade] of [
+  ['swap then remove before home', [[...start, swap, remove, ...land]]],
+  ['remove then swap across home', [[remove, ...navigation, swap]]],
+  ['swap twice across drains', [[swap, ...navigation], [swap]]],
+  ['both forms in first pinned drain', [navigation, [], [swap, flat, remove]]],
+  ['matching aliases across handoff', [[...navigation, swap], [], [
+    { ...detach(old, { parentFrameId: root }), frameId: old, parentId: root, reason: 'remove' }]]],
+  ['cascade with original parents', [[swap, detach(nested), ...navigation], [remove],
+    [detach(nested, { parentId: old }), flat]], true],
+]) test('R9 synthetic cleanup accepts ' + name, t => accept(t, { batches, cascade }));
+
+for (const [name, bad] of [
+  ['inconsistent parent', detach(old, { parentId: fresh })],
+  ['outer alias', { ...remove, id: root }],
+  ['outer reason', { ...remove, reason: 'swap' }],
+  ['missing reason', event('frameDetached', { frameId: old })],
+  ['null params', { ...flat, params: null }],
+  ['unreachable', { ...remove, unreachableUrl: outside }],
+  ['extra destination', detach(old, { destination: outside })],
+  ['nested session', detach(old, { sessionId: 'private-session' })],
+  ['unexpected metadata', { ...remove, payload: { url: outside } }],
+  ['malformed session', { ...remove, sessionId: {} }],
+]) for (const pinned of [false, true]) test('R9 rechecks ' + name + ', handoff=' + pinned, async t => {
+  const { reply, trace } = await run(t, { batches: pinned ? [[...navigation, swap], [], [bad]] :
+    [[...start, swap, bad, ...land]] });
+  assert.deepEqual(trace, ['goto']);
+  assert.equal(reply.status, 'PAGE_CHANGED');
+  assert.equal(reply.diagnostic.reason, 'FRAME_CONFLICT');
+  assert.equal(reply.diagnostic.event, 'Page.frameDetached');
+  assert.equal(reply.diagnostic.phase, pinned ? 'operation' : 'bootstrap');
+});
+
+for (const [name, batches, method] of [
+  ['another pinned drain', [[...navigation, swap], [], [remove, remove], [remove]], 'frameDetached'],
+  ['empty first drain', [[...navigation, swap, remove], [], [], [swap]], 'frameDetached'],
+  ['second home commit', [[...navigation, swap, remove, commit(flow), swap]], 'frameDetached'],
+  ['later request', [[...navigation, swap, remove, request(old, outside)]], 'frameRequestedNavigation'],
+  ['loading at handoff', [[...navigation, swap], [], [remove, event('frameStartedLoading', { frameId: old })]], 'frameStartedLoading'],
+  ['old parent', [[...navigation, swap, remove, attach(fresh, old)]], 'frameAttached'],
+]) test('R9 repeats do not authorize ' + name, async t => {
+  const { reply, trace } = await run(t, { batches });
+  assert.equal(reply.status, 'PAGE_CHANGED');
+  assert.equal(reply.diagnostic.event, 'Page.' + method);
+  assert.deepEqual(trace, ['goto']);
 });

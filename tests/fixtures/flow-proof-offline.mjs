@@ -96,12 +96,15 @@ async function scenario(key) {
           log.push('goto');
           queue.push({ method: 'Page.frameStartedNavigating', params: { frameId: frame().id, url: href, loaderId: loader } },
             { method: 'Page.frameNavigated', params: { frame: { ...child, url: childURL } } });
+          // Synthetic only. No reason sequence was observed in the field.
+          const detach = reason => ({ method: 'Page.frameDetached', sessionId: 'fixture-session',
+            params: { frameId: child.id, reason } });
+          if (key === 'ntp-repeat') queue.push(detach('swap'));
           deferred = () => {
             commit();
             log.push('land');
-            // Synthetic late teardown. The isolated SDK control saw no detach.
-            if (key === 'ntp-detach' || slot) queue.push({ method: 'Page.frameDetached',
-              params: { frameId: child.id, reason: 'remove' } });
+            if (key === 'ntp-detach' || slot || key === 'ntp-repeat') queue.push(detach('remove'));
+            if (key === 'ntp-repeat') queue.push(detach('remove'));
           };
         } else if (fromNtp) {
           // Post-replay status creates another Space. Its placeholder also
@@ -249,7 +252,7 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-repeat', 'ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
