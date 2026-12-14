@@ -200,3 +200,14 @@ test('fixed Flow space lifecycle, ownership, recovery and cross-process exclusio
   assert.match(r.stdout, /exclusion passed/);
   t.diagnostic(r.stdout.trim());
 });
+
+test('Flow resumes one checked home, reads One, restores Flow and releases only its own proof', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const dir = temporary(t);
+  const r = spawnSync(process.execPath, ['tests/fixtures/flow-proof-offline.mjs', dir], {
+    encoding: 'utf8', timeout: 90000, env: { ...process.env, USERPROFILE: dir, HOME: dir },
+  });
+  t.diagnostic(r.stdout.trim());
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+});

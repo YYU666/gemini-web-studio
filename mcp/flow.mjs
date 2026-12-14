@@ -164,7 +164,7 @@ export async function runOnce(action, args, {
 } = {}) {
   const generate = action === 'generate_image';
   const base = { url: FLOW, backend: ego ? 'ego-flow' : 'flow-chrome' };
-  let session, release, operation, proof, submission = 'not_sent', stage = 'validate';
+  let session, release, operation, proof, state, submission = 'not_sent', stage = 'validate';
   try {
     check(args && typeof args === 'object' && !Array.isArray(args), 'INVALID_ARGUMENT');
     check(generate || Object.keys(args).length === 0, 'INVALID_ARGUMENT');
@@ -181,7 +181,7 @@ export async function runOnce(action, args, {
     const { page, launched } = session;
     if (!page) return { ...base, ok: false, status: session.status, submitted: false, submission };
     base.launched = launched;
-    const state = { ego, account, aspectRatio, maxPlanCredits, shared: session.shared, preparing: generate };
+    state = { ego, account, aspectRatio, maxPlanCredits, shared: session.shared, preparing: generate };
     base.profile = ego ? 'ego-task' : session.shared ? 'studio-9333' : 'flow-9435';
     const remaining = () => {
       check(now() < deadline, 'TIMEOUT');
@@ -344,6 +344,16 @@ export async function runOnce(action, args, {
     else release();
     return { ...base, ok: true, status: 'COMPLETED', submitted: true, submission, aspectRatio, ...image };
   } catch (err) {
+    if (ego && proof && submission === 'not_sent') {
+      try {
+        await proof.close();
+        if (stage === 'verify' && err.status === 'ULTRA_UNCONFIRMED' && !state.oneCheckedAt) {
+          await session.dismissAccount(operation, state);
+        }
+      } catch (cleanup) {
+        base.cleanupStatus = cleanup.status || 'EGO_CLEANUP_FAILED';
+      }
+    }
     return { ...base, ok: false, status: err.status || 'FLOW_ERROR', stage, submission,
       submitted: submission !== 'not_sent', retryAutomatically: false };
   } finally {

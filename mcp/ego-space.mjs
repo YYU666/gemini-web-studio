@@ -102,13 +102,37 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
       if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
     }
   }
-  function begin(events) {
+  function begin(events, destinations) {
     check(Array.isArray(events), status);
     const committedAt = events.findLastIndex(e => {
       const params = e?.params ?? e;
       return e?.method === 'Page.frameNavigated' && params.frame?.id === root &&
         !params.frame.parentId && params.frame.loaderId === loader;
     });
+    // For our own goto / new-project gesture there can be at most one
+    // matching commit. Never rebase across a reload or a trip away and back.
+    if (destinations) {
+      for (const [index, e] of events.entries()) {
+        const params = e?.params ?? e;
+        check(typeof e?.method === 'string', status);
+        const frame = params.frame;
+        if (e.method === 'Page.frameNavigated' && !frame?.parentId) {
+          check(index === committedAt && frame.url + (frame.urlFragment || '') === href, status);
+        }
+        if (params.frameId === root || frame?.id === root) {
+          check((params.frameId === undefined || params.frameId === root) &&
+            (frame === undefined || frame.id === root) && (e.frameId === undefined || e.frameId === root) &&
+            (e.frame === undefined || e.frame.id === root), status);
+          if (pending.test(e.method) && index < committedAt) {
+            check((params.url === undefined || destinations.includes(params.url)) &&
+              (params.loaderId === undefined || params.loaderId === loader), status);
+          }
+          if (committed.test(e.method) && index !== committedAt) {
+            check(e.method === 'Page.navigatedWithinDocument' && params.url === href, status);
+          }
+        }
+      }
+    }
     // historyApi does not cancel a redirect. An explicit clear applies only
     // to the scheduled navigation of this frame, never to a started load.
     let scheduled = false;
@@ -130,12 +154,12 @@ export async function idleDocument(scope) {
   let fence;
   const inspect = async () => {
     const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
-    const { loaderId, url } = frameTree.frame;
+    const { id, loaderId, url } = frameTree.frame;
     check(loaderId && /^https:\/\/flow\.google\.com\/(?:project\/[\w-]+\/?)?$/.test(url) &&
       url === await scope.step(p, () => p.url()), 'EGO_SPACE_UNVERIFIED');
     fence ??= navigationFence(url, 'EGO_SPACE_UNVERIFIED');
     fence.observe(frameTree);
-    return digest([flowName, scope.id, loaderId, url]);
+    return digest([flowName, scope.id, id, loaderId, url]);
   };
   const before = await inspect();
   const idle = await scope.step(p, () => p.evaluate(function flowIdle() {
@@ -153,8 +177,8 @@ export async function idleDocument(scope) {
       active('flow-prompt-box').length === 1);
   }));
   check(idle === true && before === await inspect(), 'EGO_SPACE_UNVERIFIED');
-  await scope.guard(p);
-  fence.drain(await p.events(), true);
+  if (scope.document) await scope.document.verify();
+  else fence.drain(await scope.step(p, () => p.events()));
   return before;
 }
 

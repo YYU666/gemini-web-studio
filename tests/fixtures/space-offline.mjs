@@ -33,6 +33,7 @@ const api = {
       goto(s) { trace.push('goto:' + id); url = new URL(s).href; }, url: () => url,
       events() { trace.push('events'); return []; }, snapshot() {},
       cdp: method => {
+        if (method === 'Page.enable') return {};
         assert.equal(method, 'Page.getFrameTree');
         trace.push('frame');
         return { frameTree: { frame: { id: 'root', url, loaderId: loader } } };

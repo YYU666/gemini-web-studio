@@ -1,6 +1,7 @@
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
@@ -14,6 +15,7 @@ import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
 const one = 'https://one.google.com';
+const oneHome = [one + '/', one + '/?g1_landing_page=1'];
 const authenticated = 'https://accounts.google.com';
 
 // Capabilities live only within the round. No caller-supplied Space, Page,
@@ -36,7 +38,8 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   const task = resume ? await api.useTaskSpace(name) : await api.createTaskSpace(name);
   const id = task.spaceId;
   check(Number.isSafeInteger(id) && (!resume || id === entries[0].id) && task.name === name, 'EGO_SPACE_MISMATCH');
-  const labels = new Set(['p1']);
+  const page = task.page('p1');
+  const labels = new Map([['p1', page]]);
   // Tab identities are meaningful only within this generation round.
   const targets = new Map();
   let stopped;
@@ -46,7 +49,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       check(!api.disconnected?.(), 'EGO_DISCONNECTED');
       const list = await match();
       check(list.length === 1 && list[0].id === id && task.spaceId === id && page.spaceId === id &&
-        labels.has(page.label), 'EGO_SPACE_MISMATCH');
+        labels.get(page.label) === page, 'EGO_SPACE_MISMATCH');
       check(task.ownership === 'agent' && list[0].ownership === 'agent', 'EGO_USER_CONTROL');
       const tabs = await task.tabs();
       check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
@@ -55,7 +58,9 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
         const tab = tabs.find(t => t.label === page.label);
         check(new Set(tabs.map(t => t.label)).size === labels.size &&
           new Set(tabs.map(t => t.targetId)).size === labels.size &&
-          [...targets].every(([known, target]) => tabs.some(t => t.label === known.label && t.targetId === target)) &&
+          [...targets].every(([known, target]) => labels.get(known.label) === known &&
+            known.spaceId === id && (known.targetId === undefined || known.targetId === target) &&
+            tabs.some(t => t.label === known.label && t.targetId === target)) &&
           typeof tab.targetId === 'string' && tab.targetId &&
           (!targets.has(page) || targets.get(page) === tab.targetId) &&
           (page.targetId === undefined || page.targetId === tab.targetId), 'EGO_PAGE_CHANGED');
@@ -66,7 +71,6 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       throw error;
     }
   }
-  const page = task.page('p1');
   await guard(page);
   const scope = {
     id, page, guard,
@@ -80,15 +84,18 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
     },
     async proofPage() {
       const p = await scope.step(page, () => task.newPage());
-      check(p.label !== 'p1', 'EGO_PAGE_CHANGED');
-      labels.add(p.label);
+      check(p && p !== page && typeof p.label === 'string' && p.label.trim() &&
+        !labels.has(p.label) && labels.size === 1, 'EGO_PAGE_CHANGED');
+      labels.set(p.label, p);
       await guard(p);
       return p;
     },
     async closeProof(p) {
+      check(p !== page && labels.get(p.label) === p, 'EGO_PAGE_CHANGED');
       await scope.step(p, () => p.close());
       targets.delete(p);
       labels.delete(p.label);
+      await guard(page);
     },
   };
   if (flow && resume && !finishing) await verifyIdle(scope);
@@ -115,23 +122,23 @@ async function siteCheck(scope, p, origin, exact = false) {
   return exact ? url.href : url.origin + url.pathname;
 }
 
-async function watchDocument(scope, p, initial) {
+async function watchDocument(scope, p, initial, destinations) {
   const fence = navigationFence(initial);
   // Begin after the expected goto / new-project commit. Pending main-frame
   // loads in the initial batch must not disappear with that transition.
   const prior = await scope.step(p, () => p.events());
   const snapshot = async () => {
-    const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
-    fence.observe(frameTree);
+    await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
   };
   await snapshot();
-  fence.begin(prior);
-  const drain = async () => fence.drain(await scope.step(p, () => p.events()));
+  fence.begin(prior, destinations);
+  // A failed drain is terminal, even when a CDP object disposal catches it.
+  const drain = () => scope.step(p, async () => fence.drain(await p.events()));
   return {
     drain, initial,
     async verify() {
       await snapshot();
-      check(await scope.step(p, () => p.url()) === initial, 'PAGE_CHANGED');
+      await scope.step(p, async () => check(await p.url() === initial, 'PAGE_CHANGED'));
       await drain();
     },
   };
@@ -139,14 +146,17 @@ async function watchDocument(scope, p, initial) {
 
 // A retained object is needed for strict DOM node identity across the two
 // quote checks. Only Page-bound Runtime methods are used for this purpose.
-async function operation(scope, p, origin, fn) {
+async function operation(scope, p, origin, fn, watched) {
   const adapter = new EventEmitter();
   const step = f => scope.step(p, f);
   const initial = await siteCheck(scope, p, origin, true);
-  const navigation = await watchDocument(scope, p, initial);
+  const navigation = watched ?? await watchDocument(scope, p, initial);
+  check(initial === navigation.initial, 'PAGE_CHANGED');
+  if (watched) await navigation.verify();
   adapter.send = async (method, data, timeout = 8000) => {
     const upload = method === 'DOM.setFileInputFiles' && origin === FLOW && p === scope.page && fn === flowUI;
     check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
+    if (method === 'Page.enable' && watched) return {}; // Enabled before the owned goto.
     check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
     if (upload) await navigation.verify();
     const reply = await step(() => p.cdp(method, data, { timeout }));
@@ -156,7 +166,7 @@ async function operation(scope, p, origin, fn) {
   const invoke = await pageOperation(adapter, fn);
   invoke.finalCheck = async project => {
     const allowed = origin === FLOW ? [FLOW + '/project/' + project, FLOW + '/project/' + project + '/'] :
-      [one + '/', one + '/?g1_landing_page=1'];
+      oneHome;
     check(invoke.valid() && allowed.includes(initial),
       origin === FLOW ? 'PROJECT_CHANGED' : 'ULTRA_UNCONFIRMED');
     await navigation.verify();
@@ -164,24 +174,60 @@ async function operation(scope, p, origin, fn) {
   return invoke;
 }
 
-async function openProof(scope, account) {
+async function openProof(scope, account, flowDocument) {
+  await flowDocument?.verify();
   const p = await scope.proofPage();
+  if (flowDocument) {
+    check(await scope.step(p, () => p.url()) === 'about:blank', 'EGO_PAGE_CHANGED');
+    await scope.step(p, () => p.cdp('Page.enable', {}));
+  }
   await scope.step(p, () => p.goto(one + '/'));
-  const inspect = await operation(scope, p, one, onePlan);
+  const href = await siteCheck(scope, p, one, true);
+  check(oneHome.includes(href), 'ULTRA_UNCONFIRMED');
+  const navigation = flowDocument && await watchDocument(scope, p, href, oneHome);
+  const inspect = await operation(scope, p, one, onePlan, navigation);
   const started = Date.now();
   const valid = () => inspect.valid() && Date.now() - started <= 60000;
+  let restore = !!flowDocument, identified = false;
+  async function activateFlow(document) {
+    await document.verify();
+    await scope.step(scope.page, () => scope.page.cdp('Page.bringToFront', {}));
+    await document.verify();
+  }
   return {
     valid,
     finalCheck: inspect.finalCheck,
     async verify() {
       check(valid(), 'ULTRA_UNCONFIRMED');
-      const status = await inspect([account]);
+      identified = false;
+      let status = await inspect([account]);
+      // A newly opened One tab can still be loading. Wait only for its
+      // first document, never retry a negative account or plan decision.
+      for (let i = 0; navigation && restore && status === 'LOADING' && i < 15; i++) {
+        await sleep(250);
+        await navigation.verify();
+        status = await inspect([account]);
+      }
+      identified = status === 'OK' || status === 'PLAN_UNCONFIRMED';
+      const checkedAt = Date.now();
+      if (restore && identified) {
+        await navigation.verify();
+        await activateFlow(flowDocument);
+        restore = false;
+      }
       check(valid() && status === 'OK', status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
-      return Date.now();
+      return checkedAt;
     },
     async close() {
+      if (navigation) {
+        check(identified, 'ACCOUNT_UNCONFIRMED');
+        await scope.document?.verify();
+        await navigation.verify();
+      }
       await inspect.dispose();
+      await navigation?.verify();
       await scope.closeProof(p);
+      if (navigation && scope.document) await activateFlow(scope.document);
     },
   };
 }
@@ -212,6 +258,17 @@ export async function capture(scope, dir, click, ms, consume) {
 
 export function flowRuntime(scope) {
   const p = scope.page;
+  let creating = false;
+  async function currentDocument() {
+    if (creating) {
+      const href = await siteCheck(scope, p, FLOW, true);
+      check(/^https:\/\/flow\.google\.com\/project\/[\w-]+\/?$/.test(href), 'PROJECT_CHANGED');
+      scope.document = await watchDocument(scope, p, href, [href]);
+      creating = false;
+    }
+    check(scope.document, 'PAGE_CHANGED');
+    return scope.document;
+  }
   const step = async fn => {
     await siteCheck(scope, p, FLOW);
     return scope.step(p, fn);
@@ -228,9 +285,27 @@ export function flowRuntime(scope) {
         if (event.type === 'keyDown') await step(() => p.keyboard.press('Escape'));
       },
     },
-    ui: (action, state) => step(() => p.evaluate(flowUI, [action, state])),
-    operation: fn => operation(scope, p, FLOW, fn),
-    openProof: (_, account) => openProof(scope, account),
+    async ui(action, state) {
+      if (action === 'new') await scope.document.verify();
+      const result = await step(() => p.evaluate(flowUI, [action, state]));
+      if (action === 'new' && result.status === 'OK') creating = true;
+      if (action === 'status') await scope.document.verify();
+      if (action === 'project' && result.status === 'OK') {
+        const { initial: href } = await currentDocument();
+        const expected = FLOW + '/project/' + result.project;
+        check(href === expected || href === expected + '/', 'PROJECT_CHANGED');
+      }
+      return result;
+    },
+    operation: async fn => operation(scope, p, FLOW, fn, await currentDocument()),
+    openProof: async (_, account) => openProof(scope, account, await currentDocument()),
+    async dismissAccount(operation, state) {
+      await scope.document.verify();
+      const result = await operation(['dismissAccount', state]);
+      check(result.status === 'OK', result.status);
+      await scope.document.verify();
+      scope.dismissed = true;
+    },
     async submit(x, y, operation, proof, project, validate) {
       // Drain both Page queues after the last DOM reads. No more asynchronous
       // work between this barrier and dispatching the single gesture.
@@ -243,9 +318,13 @@ export function flowRuntime(scope) {
   };
   return {
     ego: true,
-    async connect() {
+    async connect(action) {
+      // Subscribe before navigating. A startup batch is evaluated against
+      // the committed home once, never drained as if it followed status.
+      if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
       await scope.step(p, () => p.goto(FLOW));
       await step(() => p.snapshot());
+      scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
       // A crashed read-only round can resume only on this same empty home.
       // Active generation remains fenced by generation.lock.
       try { await rememberIdle(scope); } catch { /* manual or still loading */ }
@@ -420,7 +499,14 @@ export async function execute(api, request) {
     // and finishing still require a fresh verifyIdle on the same document.
     const readOnlyQuota = request.action === 'status' && result.status === 'QUOTA_EXCEEDED' &&
       result.submitted === false && (result.submission === undefined || result.submission === 'not_sent');
-    if (request.site === 'flow' && !result.ok && !readOnlyQuota && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
+    let recovered = false;
+    if (request.site === 'flow' && scope.dismissed && result.status === 'ULTRA_UNCONFIRMED' &&
+        !result.submitted && result.submission === 'not_sent' && scope.document.initial === FLOW + '/') {
+      // Preserve only the original checkpoint, after the lock is released.
+      try { await verifyIdle(scope); recovered = true; }
+      catch (error) { result.cleanupStatus = error.status || 'EGO_SPACE_UNVERIFIED'; }
+    }
+    if (request.site === 'flow' && !result.ok && !readOnlyQuota && !recovered && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
       try { forgetSpace(); } catch { /* preserve the business response */ }
     }
     if (request.site === 'flow' && result.ok) {

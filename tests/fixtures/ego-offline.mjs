@@ -69,7 +69,7 @@ function makeSpace(name) {
     return tabs;
   }
   function page(label) {
-    const tab = { label, openedBy: 'agent', targetId: spaceId + ':' + label, events: [] };
+    const tab = { label, openedBy: 'agent', targetId: spaceId + ':' + label, url: 'about:blank', events: [] };
     tabs.push(tab);
     return {
       label, spaceId, targetId: tab.targetId, url: () => tab.url,

@@ -29,7 +29,7 @@ export async function onePlan(account, proof) {
       group.closest(blocked) || group.querySelector(blocked) ||
       group.innerText.trim().replace(/\s+/g, ' ') !== labels[0].innerText.trim() + ' Google AI Ultra' ||
       !/^Google AI Ultra$/i.test(group.lastElementChild.innerText.trim().replace(/\s+/g, ' ')) ||
-      (proof.group && group !== proof.group)) return 'ULTRA_UNCONFIRMED';
+      (proof.group && group !== proof.group)) return 'PLAN_UNCONFIRMED';
   if (!proof.header) {
     Object.assign(proof, { header, group });
     proof.observer = new MutationObserver(() => { proof.changed = true; });
@@ -145,9 +145,21 @@ export async function flowUI(action, state = {}, operation) {
     const planBalance = balance ? Number(balance[1].replaceAll(',', '')) : 0;
     return { status: 'OK', planBalance };
   }
-  if (action === 'account') return panel ? { status: 'OK' } :
-    click(one(all('flow-header-user-icon .header-user-button')) || label('帳戶詳細資料') ||
+  if (action === 'account') {
+    if (panel) return { status: 'OK' };
+    const result = click(one(all('flow-header-user-icon .header-user-button')) || label('帳戶詳細資料') ||
       label('Account details') || (buttons.includes(avatar) && avatar), 'ACCOUNT_UNCONFIRMED');
+    if (ego && operation && result.status === 'OK') operation.opened = { avatar, href: location.href };
+    return result;
+  }
+  if (action === 'dismissAccount') {
+    const opened = operation?.opened;
+    if (!ego || !panel || opened?.panel !== panel || opened.avatar !== avatar || opened.href !== location.href ||
+        email(panel.innerText) !== identity || opened.close !== one(all('button', panel).filter(b => /^close$/i.test(text(b))))) {
+      return fail('MANUAL_REQUIRED');
+    }
+    return click(opened.close, 'MANUAL_REQUIRED');
+  }
   if (action === 'verify') {
     if (!panel) return fail('ACCOUNT_UNCONFIRMED');
     const current = email(panel.innerText);
@@ -173,13 +185,17 @@ export async function flowUI(action, state = {}, operation) {
           url.searchParams.getAll('Email').length !== 1 || url.searchParams.get('Email').toLowerCase() !== identity ||
           url.searchParams.getAll('continue').length !== 1 ||
           !/^https:\/\/one\.google\.com\/settings(?:\?|$)/.test(url.searchParams.get('continue'))) return fail('ULTRA_UNCONFIRMED');
-      if (!oneCheckedAt) return fail('ONE_REQUIRED');
+      const close = one(all('button', panel).filter(b => /^close$/i.test(text(b))));
+      if (!oneCheckedAt) {
+        if (ego && operation.opened && close) Object.assign(operation.opened, { panel, close });
+        return fail('ONE_REQUIRED');
+      }
       if (!Number.isFinite(oneCheckedAt) || Date.now() < oneCheckedAt || Date.now() - oneCheckedAt > 2500) return fail('ULTRA_UNCONFIRMED');
       operation.header = avatar;
       operation.href = location.href;
       operation.observer ??= new MutationObserver(() => { operation.changed = true; });
       operation.observer.observe(avatar, { attributes: true, attributeFilter: ['aria-label'] });
-      return { ...click(one(all('button', panel).filter(b => /^close$/i.test(text(b)))), 'MANUAL_REQUIRED'),
+      return { ...click(close, 'MANUAL_REQUIRED'),
         planBalance: 0, oneVerified: true };
     }
     if (proof.status !== 'OK') return proof;
