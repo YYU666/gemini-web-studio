@@ -29,7 +29,7 @@ const request = { name: 'GWS-flow', site: 'flow', action: 'generate_image',
 
 // Keep handles separate from tab snapshots. A label can survive target replacement.
 function fixture() {
-  const tab = label => ({ label, openedBy: 'agent', targetId: 'id-' + label, events: [], loaderId: 'doc-' + label });
+  const tab = label => ({ label, openedBy: 'agent', targetId: 'id-' + label, url: 'about:blank', events: [], loaderId: 'doc-' + label });
   const flow = tab('p1'), one = tab('p2');
   const tabs = [flow], log = [];
   const f = { flow, one, tabs, log };
@@ -51,10 +51,14 @@ function fixture() {
           f.onStatus?.();
           return { status: 'SIGNED_IN', identityMatched: true };
         }
-        if (action === 'new') t.url = 'https://flow.google.com/project/new';
+        if (action === 'new') {
+          if (log.includes('create')) throw Object.assign(Error(), { status: 'UNEXPECTED_NEW' });
+          t.url = 'https://flow.google.com/project/new';
+        }
         return { status: 'OK', existing: [], project: 'new' };
       },
       cdp(method, params) {
+        if (method === 'Page.bringToFront') f.onActivate?.();
         if (method === 'Page.getFrameTree') return { frameTree: {
           frame: { id: 'root-' + t.label, loaderId: t.loaderId, url: t.url },
         } };
@@ -135,6 +139,22 @@ for (const [name, inject, expected] of [
   ['extra agent One tab concurrent with newPage', f => {
     f.onCreate = () => f.tabs.push({ ...f.one, label: 'p3', targetId: 'other', url: 'https://one.google.com/' });
   }, ['create']],
+  ['nonblank same-origin page returned by newPage', f => {
+    f.onCreate = () => { f.one.url = 'https://one.google.com/'; };
+  }, ['create']],
+  ['Flow redirect pending during proof read', f => {
+    f.onRead = () => f.flow.events.push({ method: 'Page.frameScheduledNavigation',
+      params: { frameId: 'root-p1', url: 'https://one.google.com/' } });
+  }, read],
+  ['One redirected during proof read', f => {
+    f.onRead = () => { f.one.url = 'https://other.test/'; };
+  }, read],
+  ['Flow home replaced during proof read', f => {
+    f.onRead = () => { f.flow.loaderId = 'other'; };
+  }, read],
+  ['One reloaded while activating Flow', f => {
+    f.onActivate = () => { f.one.loaderId = 'other'; };
+  }, read],
   ['unknown tab during proof read', f => {
     f.onRead = () => f.tabs.push({ label: 'p3', targetId: 'other', openedBy: 'unknown' });
   }, read],
@@ -165,7 +185,10 @@ for (const [name, inject, expected] of [
     const trace = f.log.filter(x => read.includes(x));
     assert.deepEqual(trace.slice(0, 3), expected);
     assert.ok(trace.slice(3).every(x => x === 'read'));
-    if (!f.inline) assert.ok(f.log.includes('verify') && !f.log.includes('new'));
+    if (!f.inline) {
+      assert.equal(f.log.filter(x => x === 'verify').length, 1);
+      assert.ok(!f.log.includes('new'));
+    }
     assert.ok(!f.log.some(x => x.startsWith('close:') || ['click', 'finish'].includes(x)), f.log.join(' '));
     t.diagnostic(JSON.stringify({ status: result.status, submission: result.submission, trace: f.log }));
   });
@@ -173,6 +196,15 @@ for (const [name, inject, expected] of [
 
 // Exercise cleanup directly, without issuing a submit gesture to get there.
 for (const [name, change, status] of [
+  ['One changed origin', f => { f.one.url = 'https://other.test/'; }, 'PAGE_CHANGED'],
+  ['One changed to settings', f => { f.one.url = 'https://one.google.com/settings'; }, 'PAGE_CHANGED'],
+  ['One reloaded', f => { f.one.loaderId = 'other'; }, 'PAGE_CHANGED'],
+  ['Flow reloaded during close', f => {
+    f.onClose = () => { f.tabs.pop(); f.flow.loaderId = 'other'; };
+  }, 'PAGE_CHANGED'],
+  ['unexpected tab during close', f => {
+    f.onClose = () => { f.tabs.pop(); f.tabs.push({ ...f.one, label: 'p3', targetId: 'other' }); };
+  }, 'EGO_PAGE_CHANGED'],
   ['user takeover', f => { f.task.ownership = 'agentDelegatedToUser'; }, 'EGO_USER_CONTROL'],
   ['replaced One target', f => { f.one.targetId = 'replacement'; }, 'EGO_PAGE_CHANGED'],
   ['lost One ownership', f => { f.one.openedBy = 'unknown'; }, 'EGO_PAGE_CHANGED'],

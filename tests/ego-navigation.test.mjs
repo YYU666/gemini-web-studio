@@ -68,3 +68,18 @@ test('ego idle retains the root pending barrier and checks newly attached child 
       { status: 'EGO_SPACE_UNVERIFIED' });
   }
 });
+
+test('owned startup admits one exact commit, not another root load or mixed history', () => {
+  const start = event('frameStartedNavigating', { frameId: root.id, loaderId: root.loaderId, url: href });
+  const commit = event('frameNavigated', { frame: root });
+  const history = event('navigatedWithinDocument', { frameId: root.id, url: href, navigationType: 'historyApi' });
+  watch().begin([start, commit, history], [href]);
+  for (const batch of [
+    [start, history], [commit, start, history], [commit, start, commit],
+    [event('frameNavigated', { frame: { ...root, loaderId: 'old' } }), commit],
+    [event('frameStartedNavigating', { ...start.params, loaderId: 'other' }), commit],
+    [event('frameRequestedNavigation', { frameId: root.id, url: 'https://one.google.com/' }), commit],
+    [event('navigatedWithinDocument', { ...history.params, url: href + '/other' }), history],
+    [event('frameNavigated', { frame: { ...root, url: href + '/other' } })],
+  ]) reject(() => watch().begin(batch, [href]));
+});

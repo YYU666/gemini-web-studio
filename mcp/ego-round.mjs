@@ -158,6 +158,10 @@ async function operation(scope, p, origin, fn, watched) {
     check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
     if (method === 'Page.enable' && watched) return {}; // Enabled before the owned goto.
     check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
+    if (origin === FLOW && data.arguments?.[0]?.value === 'verify' && scope.proofNavigation) {
+      // The verify callback may click the panel's Close button.
+      await Promise.all([navigation.verify(), scope.proofNavigation.verify()]);
+    }
     if (upload) await navigation.verify();
     const reply = await step(() => p.cdp(method, data, { timeout }));
     await navigation.drain();
@@ -186,6 +190,7 @@ async function openProof(scope, account, flowDocument) {
   check(oneHome.includes(href), 'ULTRA_UNCONFIRMED');
   const navigation = flowDocument && await watchDocument(scope, p, href, oneHome);
   const inspect = await operation(scope, p, one, onePlan, navigation);
+  if (navigation) scope.proofNavigation = navigation;
   const started = Date.now();
   const valid = () => inspect.valid() && Date.now() - started <= 60000;
   let restore = !!flowDocument, identified = false;
@@ -215,19 +220,23 @@ async function openProof(scope, account, flowDocument) {
         await activateFlow(flowDocument);
         restore = false;
       }
+      if (navigation) await Promise.all([navigation.verify(), scope.document.verify()]);
       check(valid() && status === 'OK', status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
       return checkedAt;
     },
     async close() {
       if (navigation) {
         check(identified, 'ACCOUNT_UNCONFIRMED');
-        await scope.document?.verify();
+        await scope.document.verify();
         await navigation.verify();
       }
       await inspect.dispose();
       await navigation?.verify();
       await scope.closeProof(p);
-      if (navigation && scope.document) await activateFlow(scope.document);
+      if (navigation) {
+        scope.proofNavigation = undefined;
+        await activateFlow(scope.document);
+      }
     },
   };
 }
@@ -286,7 +295,7 @@ export function flowRuntime(scope) {
       },
     },
     async ui(action, state) {
-      if (action === 'new') await scope.document.verify();
+      if (action === 'new') await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
       const result = await step(() => p.evaluate(flowUI, [action, state]));
       if (action === 'new' && result.status === 'OK') creating = true;
       if (action === 'status') await scope.document.verify();
