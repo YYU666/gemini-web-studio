@@ -50,7 +50,7 @@ export async function flowUI(action, state = {}, operation) {
   if (location.origin === 'https://accounts.google.com') {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   }
-  const labsHome = ego && location.href === 'https://labs.google/fx/tools/flow/';
+  const labsHome = ego && ['https://labs.google/fx/tools/flow', 'https://labs.google/fx/tools/flow/'].includes(location.href);
   if ((!labsHome && location.origin !== 'https://flow.google.com') || location.protocol !== 'https:') {
     return fail(location.href === 'about:blank' ? 'LOADING' : 'UNAVAILABLE');
   }

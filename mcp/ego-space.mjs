@@ -45,8 +45,11 @@ const redirectOnly = source => !source.unreachableUrl && !source.urlFragment &&
 
 // The existing product entry remains the goto target. Only this exact
 // alternate landing is recognized by the ego Flow backend.
-const labsHome = 'https://labs.google/fx/tools/flow/';
-export const isFlowHome = href => href === FLOW + '/' || href === labsHome;
+const labsHome = 'https://labs.google/fx/tools/flow';
+// Only these two literal home paths have alternate spellings. Never
+// normalize a project, another origin, a query or a fragment.
+export const flowHref = href => href === FLOW || href === labsHome ? href + '/' : href;
+export const isFlowHome = href => [FLOW + '/', labsHome + '/'].includes(flowHref(href));
 export const isFlowDocument = href => isFlowHome(href) || /^https:\/\/flow\.google\.com\/project\/[\w-]+\/?$/.test(href);
 
 function frameKind(url) {
@@ -93,6 +96,7 @@ function checkTree(tree, root, status, phase, visit) {
 // Frame IDs are scoped to one Page, not to a TaskSpace. Never infer a child
 // from the destination alone: the main frame could navigate to that same URL.
 export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) {
+  href = flowHref(href);
   const origin = new URL(href).origin;
   const flow = isFlowDocument(href);
   const children = new Map();
@@ -121,7 +125,8 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     check(rootFrame(frame) && id(frame.loaderId), status, 'ROOT_MISSING', rootDetails);
     check(!root || root === frame.id, status, 'ROOT_CHANGED', rootDetails);
     check(!root || loader === frame.loaderId, status, 'LOADER_CHANGED', rootDetails);
-    check(!frame.unreachableUrl && frame.url + (frame.urlFragment || '') === href, status, 'URL_CHANGED', rootDetails);
+    check(!frame.unreachableUrl && (flow ? !frame.urlFragment && flowHref(frame.url) === href :
+      frame.url + (frame.urlFragment || '') === href), status, 'URL_CHANGED', rootDetails);
     root = frame.id;
     loader = frame.loaderId;
     checkTree(tree, root, status, phase, landing ? undefined : f => {
@@ -198,10 +203,10 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         check(!landed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
           (s.loaderId === undefined || s.loaderId === loader)), status, 'INITIAL_COMMIT', context);
         if (method === 'Page.frameNavigated') {
-          check(frame.loaderId === loader && url === href, status, 'INITIAL_COMMIT', context);
+          check(frame.loaderId === loader && flowHref(url) === href, status, 'INITIAL_COMMIT', context);
           landed = true;
         } else {
-          check(pending.test(method) && ((destinations ?? [href]).includes(url) ||
+          check(pending.test(method) && ((destinations ?? [href]).some(d => flowHref(d) === flowHref(url)) ||
             (method === 'Page.frameStartedLoading' && url === undefined)), status, 'INITIAL_DESTINATION', context);
           started = method;
         }
@@ -281,7 +286,7 @@ export async function flowIdle([account, framesOnly] = []) {
     return 'ACCOUNT_MISMATCH';
   }
   if (active('flow-prompt-box').length === 1) return true;
-  if (location.pathname !== '/' && location.href !== 'https://labs.google/fx/tools/flow/') return 'PROMPT_BOX';
+  if (location.pathname !== '/' && !['https://labs.google/fx/tools/flow', 'https://labs.google/fx/tools/flow/'].includes(location.href)) return 'PROMPT_BOX';
   return active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) || 'NEW_PROJECT';
 }
 
@@ -297,7 +302,6 @@ function idleFailure(idle, phase) {
 export async function bootstrapHome(scope) {
   const p = scope.page;
   const step = fn => scope.step(p, fn);
-  const homeURL = url => isFlowHome(url) || url === FLOW;
   const blank = 'about:blank';
   const status = 'PAGE_CHANGED';
   const rootContext = { phase: 'bootstrap', frame: 'root' };
@@ -305,7 +309,7 @@ export async function bootstrapHome(scope) {
   scope.fresh = false;
   await step(() => p.cdp('Page.enable', {}));
   const tree = async () => (await step(() => p.cdp('Page.getFrameTree', {})))?.frameTree;
-  let root, entry, entryCommit, started, scheduled, expectedLoader, committed, initialized;
+  let root, entry, entryCommit, started, scheduled, expectedLoader, committed, initialized, observed;
   function consume(events, beforeGoto = false) {
     check(Array.isArray(events), status, 'EVENT_BATCH', rootContext);
     let changed = false;
@@ -321,11 +325,23 @@ export async function bootstrapHome(scope) {
       if (key !== root) continue;
       changed = true;
       const url = full ? frame.url : params.url;
-      const allowed = beforeGoto ? entry && entryKind(url) === entry : homeURL(url) ||
+      const allowed = beforeGoto ? entry && entryKind(url) === entry : isFlowHome(url) ||
         (url === blank && entry === 'about_blank' && !committed);
       check(sources.every(s => !s.urlFragment && !s.unreachableUrl && (s.url === undefined || s.url === url)) &&
         (allowed || (url === undefined && ['Page.frameStartedLoading', 'Page.frameClearedScheduledNavigation'].includes(method))),
         status, 'INITIAL_DESTINATION', context);
+      if (!beforeGoto && method === 'Page.navigatedWithinDocument') {
+        // SPA initialization can restate an already identified home. It
+        // cannot establish a loader, finish a load or clear a redirect.
+        const doc = committed ?? observed;
+        check(doc && flowHref(url) === flowHref(doc.href) &&
+          [undefined, 'historyApi', 'other', 'navigation'].includes(params.navigationType) &&
+          sources.every(s => (s.navigationType === undefined || s.navigationType === params.navigationType) &&
+            (s.loaderId === undefined || s.loaderId === doc.loader) && s.reason === undefined),
+        status, 'NAVIGATION_COMMITTED', context);
+        if (committed) committed.href = url;
+        continue;
+      }
       check(!committed && sources.every(s => redirectOnly(s) &&
         (s.loaderId === undefined || s.loaderId === (full ? frame.loaderId : params.loaderId))),
         status, 'NAVIGATION_COMMITTED', context);
@@ -338,7 +354,7 @@ export async function bootstrapHome(scope) {
         } else if (url === blank) {
           check(!initialized && !entryCommit && frame.loaderId === stable, status, 'INITIAL_COMMIT', context);
           initialized = true;
-        } else committed = { loader: frame.loaderId, href: url === FLOW ? FLOW + '/' : url };
+        } else committed = { loader: frame.loaderId, href: url };
         scheduled = started = expectedLoader = undefined;
       } else if (method === 'Page.frameClearedScheduledNavigation') scheduled = undefined;
       else if (method === 'Page.frameScheduledNavigation') scheduled = method;
@@ -408,14 +424,14 @@ export async function bootstrapHome(scope) {
   await step(() => p.goto(FLOW));
   await step(() => p.snapshot());
   const deadline = Date.now() + 8000;
-  let candidate, observed, idle;
+  let candidate, idle;
   for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt++) {
     if (attempt) await sleep(150);
     const snapshot = await tree();
     const frame = snapshot?.frame;
     check(rootFrame(frame) && frame.id === root, status, 'ROOT_CHANGED', rootContext);
     checkTree(snapshot, root, status, 'bootstrap');
-    const href = await step(() => p.url());
+    const href = flowHref(await step(() => p.url()));
     const outgoing = !observed && !committed && entryKind(frame.url) === entry &&
       (entry === 'chrome_newtab' || entry === 'about_blank');
     if (outgoing) check(frame.loaderId === stable, status, 'LOADER_CHANGED', rootContext);
@@ -425,9 +441,9 @@ export async function bootstrapHome(scope) {
     const changed = consume(await step(() => p.events()));
     if (changed || started || scheduled) candidate = undefined;
     if (outgoing) continue;
-    check(href === frame.url && id(frame.loaderId), status, 'INITIAL_DESTINATION', rootContext);
+    check(href === flowHref(frame.url) && id(frame.loaderId), status, 'INITIAL_DESTINATION', rootContext);
     observed ??= { loader: frame.loaderId, href };
-    check([observed, committed].every(doc => !doc || (doc.loader === frame.loaderId && doc.href === href)),
+    check([observed, committed].every(doc => !doc || (doc.loader === frame.loaderId && flowHref(doc.href) === href)),
       status, 'LOADER_CHANGED', rootContext);
     if (started || scheduled) continue;
     idle = await step(() => p.evaluate(flowIdle, [scope.account]));
@@ -457,10 +473,11 @@ export async function idleDocument(scope) {
   let fence;
   const inspect = async () => {
     const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
-    const { id, loaderId, url } = frameTree?.frame ?? {};
+    const { id, loaderId } = frameTree?.frame ?? {};
+    const url = flowHref(frameTree?.frame?.url);
     check(id && loaderId, 'EGO_SPACE_UNVERIFIED', 'ROOT_MISSING', { phase: 'idle', frame: 'root' });
     check(isFlowDocument(url) &&
-      url === await scope.step(p, () => p.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED', { phase: 'idle', frame: 'root' });
+      url === flowHref(await scope.step(p, () => p.url())), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED', { phase: 'idle', frame: 'root' });
     fence ??= scope.document?.fence ?? navigationFence(url, 'EGO_SPACE_UNVERIFIED');
     fence.observe(frameTree);
     return digest([flowName, scope.id, id, loaderId, url]);
@@ -488,12 +505,12 @@ export async function idleDocument(scope) {
 
 export async function rememberIdle(scope, expectedHash) {
   requireBinding(scope.account, 'idle');
-  const href = await scope.step(scope.page, () => scope.page.url());
+  const href = flowHref(await scope.step(scope.page, () => scope.page.url()));
   const expected = 'https://flow.google.com/' + (scope.project ? 'project/' + scope.project : '');
   check(scope.project ? href === expected || href === expected + '/' : isFlowHome(href), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
   const hash = await idleDocument(scope);
   check(!expectedHash || expectedHash === hash, 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
-  check(href === await scope.step(scope.page, () => scope.page.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');
+  check(href === flowHref(await scope.step(scope.page, () => scope.page.url())), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');
   await scope.document?.verify();
   await scope.guard(scope.page);
   plainDirectory(FLOW_HOME, true);

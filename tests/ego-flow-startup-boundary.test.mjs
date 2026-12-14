@@ -161,7 +161,7 @@ for (const [name, batch, method] of [
   ['another root', f => [commit({ ...f, id: 'unknown' }), commit(f)]],
   ['conflicting identity', f => [{ ...request(child, outside), frameId: root }, commit(f)]],
   ['missing frame ID', f => [request(undefined, outside), commit(f)]],
-  ['root history', f => [commit(f), event('navigatedWithinDocument', { frameId: root, url: f.url, navigationType: 'historyApi' })]],
+  ['cross-origin history', f => [commit(f), event('navigatedWithinDocument', { frameId: root, url: labs, navigationType: 'historyApi' })]],
   ['refresh', f => [event('frameStartedNavigating', { frameId: root, url: f.url, navigationType: 'reload' }), commit(f)]],
   ['second home commit', f => [commit(f), commit(f)]],
   ['unreachable root', f => [commit({ ...f, unreachableUrl: outside })]],
@@ -223,4 +223,22 @@ test('no fresh-page exception for an existing unmarked Space', async t => {
   const { reply, trace } = await refuse(t, { resumed: true });
   assert.deepEqual(trace, []);
   assert.equal(reply.status, 'EGO_SPACE_UNVERIFIED');
+});
+
+test('a previously observed home can restate its URL while idle is checked', t => accept(t, {
+  batch: () => [],
+  idle(f, n) {
+    if (n === 1) f.queue.push(event('navigatedWithinDocument', {
+      frameId: root, url: legacy.slice(0, -1), navigationType: 'historyApi', loaderId: f.frame.loaderId,
+    }));
+  },
+}));
+
+test('an accepted home history event cannot hide a silent loader swap', async t => {
+  const { reply, trace } = await refuse(t, {
+    batch: f => [commit(f), event('navigatedWithinDocument', { frameId: root, url: legacy, navigationType: 'historyApi' })],
+    idle(f, n) { if (n === 1) f.frame.loaderId = 'private-replacement'; },
+  });
+  assert.deepEqual(trace, ['goto']);
+  assert.equal(reply.diagnostic.reason, 'LOADER_CHANGED');
 });

@@ -10,7 +10,7 @@ import { resolveNotesDir, todayStr } from './archive.mjs';
 import { check, entryKind, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
-import { bootstrapHome, checkUnresolved, flowIdle, flowLease, flowName, forgetSpace, idleDocument, isFlowDocument,
+import { bootstrapHome, checkUnresolved, flowHref, flowIdle, flowLease, flowName, forgetSpace, idleDocument, isFlowDocument,
   isFlowHome, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
@@ -128,7 +128,7 @@ async function siteCheck(scope, p, origin, exact = false) {
   if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   if (origin === FLOW) {
     check(isFlowDocument(raw), 'PAGE_CHANGED', 'SITE_CHANGED');
-    return raw;
+    return flowHref(raw);
   }
   check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED', 'SITE_CHANGED');
   if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
@@ -156,7 +156,7 @@ function pinnedDocument(scope, p, initial, fence) {
     drain, initial, fence,
     async verify() {
       await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
-      await scope.step(p, async () => check(await p.url() === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
+      await scope.step(p, async () => check(flowHref(await p.url()) === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
       await drain();
     },
   };

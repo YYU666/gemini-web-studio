@@ -65,10 +65,13 @@ async function scenario(key) {
     const background = !proof && key.startsWith('ntp-');
     // Synthetic empty snapshot. The isolated R8 probe only saw about:blank.
     const slot = key === 'ntp-slot';
+    const spa = !proof && ['ntp-spa', 'ntp-spa-labs'].includes(key);
+    const labs = !proof && ['ntp-labs', 'ntp-spa-labs'].includes(key);
     const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
+    const home = labs ? 'https://labs.google/fx/tools/flow/' : 'https://flow.google.com/';
     const child = { id: 'backgroundImage', parentId: frame().id, loaderId: 'child', url: 'about:blank' };
     const childURL = ['ntp-other', 'ntp-labs'].includes(key) ? 'https://widget.invalid/hidden' :
       'chrome-untrusted://new-tab-page/custom_background_image?url=fixture';
@@ -80,7 +83,8 @@ async function scenario(key) {
         { method: 'Page.frameNavigated', params: { frame: frame() } });
     }
     return {
-      ...tab, spaceId: 42, url: () => href, snapshot() {},
+      ...tab, spaceId: 42, url: () =>
+        spa && href === home && current === 'status' ? home.slice(0, -1) : href, snapshot() {},
       events() {
         const events = queue.splice(0);
         if (deferred) { deferred(); deferred = undefined; }
@@ -91,7 +95,8 @@ async function scenario(key) {
         navigatedIn = current;
         const initial = !proof && visits === 0;
         if (initial && key === 'redirect') commit(); // Delayed blank initialization.
-        href = !proof && key === 'ntp-labs' ? 'https://labs.google/fx/tools/flow/' : new URL(url).href;
+        href = labs ? home : new URL(url).href;
+        if (spa && current === 'generate_image') href = home.slice(0, -1);
         loader = 'loader-' + ++visits;
         if (enabled && key === 'startup') commit();
         if (initial && background) {
@@ -104,6 +109,10 @@ async function scenario(key) {
           if (key === 'ntp-repeat') queue.push(detach('swap'));
           deferred = () => {
             commit();
+            if (spa) {
+              queue.push({ method: 'Page.navigatedWithinDocument', params: {
+                frameId: frame().id, url: home, navigationType: 'historyApi' } });
+            }
             log.push('land');
             if (key === 'ntp-detach' || slot || key === 'ntp-repeat') queue.push(detach('remove'));
             if (key === 'ntp-repeat') queue.push(detach('remove'));
@@ -149,7 +158,7 @@ async function scenario(key) {
         if (action === 'status') return runInNewContext('(' + fn + ')(data)', { ...context(), data });
         if (action === 'new') {
           assert.equal(active, 'p1');
-          if (key === 'ntp-labs') assert.equal(href, 'https://labs.google/fx/tools/flow/');
+          if (labs) assert.equal(href, spa ? home.slice(0, -1) : home);
           buttons[1].click = () => {
             href = 'https://flow.google.com/project/test';
             flow.body.innerText = 'Start creating or drop media';
@@ -264,7 +273,7 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-other', 'ntp-labs', 'ntp-repeat', 'ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-spa', 'ntp-spa-labs', 'ntp-other', 'ntp-labs', 'ntp-repeat', 'ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
