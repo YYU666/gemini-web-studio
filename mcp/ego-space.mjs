@@ -37,6 +37,26 @@ const pending = /^Page\.(frameScheduledNavigation|frameRequestedNavigation|frame
 const committed = /^Page\.(frameNavigated|navigatedWithinDocument|frameDetached|documentOpened)$/;
 const id = value => typeof value === 'string' && value.trim().length > 0;
 
+// Match the serialized WebUI paths literally, before any URL normalization.
+// The query is opaque data. Never use it, a frame name or a title as proof.
+function frameKind(url) {
+  if (url === undefined) return 'missing';
+  if (url === '') return 'empty';
+  if (typeof url !== 'string') return 'unknown';
+  if (url === 'chrome-error://chromewebdata/') return 'unreachable';
+  if (url === 'about:blank') return 'about_blank';
+  if (url === 'about:srcdoc') return 'about_srcdoc';
+  if (/^https?:/i.test(url)) return 'other_origin';
+  if (!/^(?:chrome(?:-untrusted|-error|-search)?|ego):/i.test(url)) return 'other_scheme';
+  if (!/[\\#\x00-\x20\x7f]/.test(url)) {
+    const path = url.split('?', 1)[0];
+    if (path === 'chrome-untrusted://new-tab-page/background_image' ||
+        path === 'chrome-untrusted://new-tab-page/custom_background_image') return 'ntp_background';
+    if (path === 'chrome-untrusted://new-tab-page/one-google-bar') return 'ntp_one_google_bar';
+  }
+  return 'other_internal';
+}
+
 // Frame IDs are scoped to one Page, not to a TaskSpace. Never infer a child
 // from the destination alone: the main frame could navigate to that same URL.
 export function navigationFence(href, status = 'PAGE_CHANGED') {
@@ -107,11 +127,13 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
       if (full) {
         check(parentKnown(frame.parentId) && frame.parentId !== key &&
           (!children.has(key) || children.get(key) === frame.parentId), status, 'FRAME_CONFLICT', context);
-        check(trusted(frame.url), status, 'FRAME_DESTINATION', context);
+        check(trusted(frame.url) && !frame.unreachableUrl, status, 'FRAME_DESTINATION',
+          { ...context, frameKind: frame.unreachableUrl ? 'unreachable' : frameKind(frame.url) });
         children.set(key, frame.parentId);
       }
       check(children.has(key), status, 'FRAME_UNKNOWN', context);
-      check(params.url === undefined || trusted(params.url), status, 'FRAME_DESTINATION', context);
+      check(params.url === undefined || trusted(params.url), status, 'FRAME_DESTINATION',
+        { ...context, frameKind: frameKind(params.url) });
       if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
     }
   }
@@ -193,56 +215,88 @@ function idleFailure(idle, phase) {
   return guardError('EGO_SPACE_UNVERIFIED', 'IDLE_CONDITION', { idle: idle || 'UNKNOWN', phase });
 }
 
-// The native new-tab background can still be navigating when goto starts.
-// Only the outgoing document can use the Chrome background destination.
+// Native new-tab frames can still be navigating when goto starts.
+// Only the outgoing document can use the Chrome destinations.
 // Retain retired IDs solely to require explicit reattachment after a commit.
 function bootstrapChildren(root, loader) {
   const parents = new Map();
   const seen = new Set();
-  const valid = url => url === 'about:blank' || (typeof url === 'string' &&
-    url.startsWith('chrome-untrusted://new-tab-page/') && !/[\\\x00-\x20]/.test(url));
+  const slots = new Set();
+  const late = new Set();
+  let sampled = false;
+  const valid = kind => ['about_blank', 'ntp_background', 'ntp_one_google_bar'].includes(kind);
   const context = { phase: 'bootstrap', frame: 'child' };
+  function classify(url, sources, onFlow = false) {
+    const present = value => value !== undefined && value !== '';
+    if (sources.some(s => present(s?.unreachableUrl))) return 'unreachable';
+    if (sources.some(s => s?.url !== undefined && s.url !== url)) return 'mismatch';
+    if (!onFlow && sources.some(s => present(s?.urlFragment))) return 'fragment';
+    return frameKind(url);
+  }
   function attach(key, parent, details) {
-    check(id(key) && key !== root && key !== parent && (parent === root || parents.has(parent)) &&
+    check(id(key) && key !== root && key !== parent && !slots.has(parent) && (parent === root || parents.has(parent)) &&
       (!parents.has(key) || parents.get(key) === parent), 'PAGE_CHANGED', 'FRAME_CONFLICT', details);
     parents.set(key, parent);
     seen.add(key);
   }
   function detach(key) {
     parents.delete(key);
+    slots.delete(key);
     for (const [child, parent] of parents) if (parent === key) detach(child);
   }
-  function observe(node) {
+  function observe(node, ids = new Set()) {
     for (const child of node.childFrames || []) {
       const f = child?.frame;
-      check(f && f.parentId === node.frame.id, 'PAGE_CHANGED', 'FRAME_INVALID', context);
+      check(f && f.parentId === node.frame.id && !ids.has(f.id), 'PAGE_CHANGED', 'FRAME_INVALID', context);
+      ids.add(f.id);
       check(!seen.has(f.id) || parents.has(f.id), 'PAGE_CHANGED', 'FRAME_UNKNOWN', context);
+      // Only the first tree seeds the queue. Later snapshots may have
+      // overtaken events which were already waiting to be drained.
+      if (sampled && !seen.has(f.id)) late.add(f.id);
       attach(f.id, f.parentId, context);
-      check(valid(f.url) && !f.unreachableUrl, 'PAGE_CHANGED', 'FRAME_DESTINATION', context);
-      observe(child);
+      const kind = classify(f.url, [f]);
+      // Both fields must be explicitly empty. A slot has no document
+      // which could parent another frame or authorize a destination.
+      const placeholder = kind === 'empty' && f.loaderId === '';
+      check(placeholder || valid(kind), 'PAGE_CHANGED', 'FRAME_DESTINATION', { ...context, frameKind: kind });
+      if (placeholder) slots.add(f.id);
+      observe(child, ids);
     }
+    if (node.frame.id === root) sampled = true;
   }
   function consume(event, key, full, onFlow) {
     const { method, params = event } = event;
     const details = { ...context, event: method };
     const frame = params.frame;
     if (method !== 'Page.frameAttached' && seen.has(key)) {
-      check(parents.has(key), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+      check(parents.has(key) && (!late.has(key) || full), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
     }
     const parent = full ? frame.parentId : method === 'Page.frameAttached' ? params.parentFrameId : parents.get(key);
-    check(parent, 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+    check(parent && !late.has(parent), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
     check([params.parentFrameId, params.parentId, frame?.parentId, event.parentFrameId, event.parentId, event.frame?.parentId]
       .every(value => value === undefined || value === parent), 'PAGE_CHANGED', 'FRAME_CONFLICT', details);
     attach(key, parent, details);
+    late.delete(key);
     const url = full ? frame.url : params.url;
     const optional = ['Page.frameAttached', 'Page.frameDetached', 'Page.frameStartedLoading',
       'Page.frameClearedScheduledNavigation'].includes(method);
-    check(!frame?.unreachableUrl && !event.frame?.unreachableUrl && [params.url, frame?.url, event.url, event.frame?.url]
-      .every(value => value === undefined || value === url) && (onFlow || (optional && url === undefined) || valid(url)),
-    'PAGE_CHANGED', 'FRAME_DESTINATION', details);
+    const kind = classify(url, [frame, params, event.frame, event], onFlow);
+    // Flow destinations go straight through navigationFence below. Do not
+    // admit addresses on bookkeeping events that fence does not inspect.
+    const allowed = onFlow
+      ? pending.test(method) || committed.test(method)
+      : valid(kind);
+    check((optional && kind === 'missing') ||
+      (allowed && !['unreachable', 'mismatch', 'missing', 'empty'].includes(kind)),
+    'PAGE_CHANGED', 'FRAME_DESTINATION', { ...details, frameKind: kind });
+    if (full) slots.delete(key);
     if (method === 'Page.frameDetached') detach(key);
   }
-  return { loader, observe, consume, retire: () => parents.clear() };
+  return { loader, observe, consume, drained: () => late.clear(), retire() {
+    parents.clear();
+    slots.clear();
+    late.clear();
+  } };
 }
 
 // Only the caller that just created p1 may enter this one-shot bootstrap.
@@ -343,6 +397,7 @@ export async function bootstrapHome(scope) {
       }
       else check(method === 'Page.navigatedWithinDocument', status, 'NAVIGATION_COMMITTED', context);
     }
+    lineage?.drained();
     return changed;
   }
   // Native creation guarantees one target, not a particular document.

@@ -118,7 +118,7 @@ const background = { id: 'backgroundImage', parentId: frame.id, url: wallpaper, 
 const requestBackground = event('frameRequestedNavigation', { frameId: background.id, url: wallpaper });
 const commitBackground = event('frameNavigated', { frame: background });
 
-function withBackground(t) {
+function withBackground(t, initial = background, nested = []) {
   const f = fixture(t);
   f.frame.url = 'chrome://new-tab-page/';
   f.frame.loaderId = 'old';
@@ -127,13 +127,112 @@ function withBackground(t) {
   f.page.cdp = method => {
     const result = cdp(method);
     if (first && result.frameTree) {
-      result.frameTree.childFrames = [{ frame: { ...background } }];
+      result.frameTree.childFrames = [{ frame: { ...initial }, childFrames: nested }];
       first = false;
     }
     return result;
   };
   return f;
 }
+
+const bar = 'chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=';
+for (const [name, initial, target] of [
+  ['uncommitted child', '', wallpaper],
+  ['blank document', 'about:blank', bar],
+  ['native background', 'chrome-untrusted://new-tab-page/background_image?ts=123', wallpaper],
+  ['One Google Bar', bar, bar],
+]) test('R6 verifies the NTP tree and the subsequent child destination for ' + name, async t => {
+  const f = withBackground(t, { ...background, url: initial, loaderId: initial ? 'paint' : '' });
+  f.queue.push(event('frameRequestedNavigation', { frameId: background.id, url: target }));
+  f.onGoto = () => {
+    Object.assign(f.frame, frame);
+    f.queue.push(event('frameNavigated', { frame: { ...background, url: target } }), commit());
+  };
+  const result = await f.call();
+  assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
+  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+});
+
+for (const [name, change, frameKind] of [
+  ['unreachable background', { unreachableUrl: external }, 'unreachable'],
+  ['unreachable placeholder', { url: '', unreachableUrl: external }, 'unreachable'],
+  ['unreachable error document', { url: 'chrome-error://chromewebdata/' }, 'unreachable'],
+  ['unknown native path', { url: 'chrome-untrusted://new-tab-page/private-probe' }, 'other_internal'],
+  ['path traversal', { url: 'chrome-untrusted://new-tab-page/../background_image' }, 'other_internal'],
+  ['lookalike suffix', { url: 'chrome-untrusted://new-tab-page/background_image.html' }, 'other_internal'],
+  ['fragment', { urlFragment: '#private-probe' }, 'fragment'],
+  ['another WebUI', { url: 'chrome-untrusted://ntp-microsoft-auth/' }, 'other_internal'],
+  ['srcdoc', { url: 'about:srcdoc' }, 'about_srcdoc'],
+  ['third-party', { url: external }, 'other_origin'],
+  ['missing', { url: undefined }, 'missing'],
+  ['empty on loaded child', { url: '' }, 'empty'],
+]) for (const via of ['tree', 'event']) test('R6 classifies ' + name + ' from the ' + via, async t => {
+  const child = { ...background, ...change };
+  const f = withBackground(t, via === 'tree' ? child : { ...background, url: '', loaderId: '' });
+  if (via === 'event') f.queue.push(event('frameNavigated', { frame: child }));
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.deepEqual(result.diagnostic, { reason: 'FRAME_DESTINATION', phase: 'bootstrap', frame: 'child',
+    frameKind, ...(via === 'event' && { event: 'Page.frameNavigated' }) });
+  assert.deepEqual(f.log, ['create']);
+  assert.ok(!fs.existsSync(marker));
+});
+
+for (const method of ['frameRequestedNavigation', 'frameNavigated']) {
+  test('R6 an empty snapshot cannot authorize an empty ' + method, async t => {
+    const empty = { ...background, url: '', loaderId: '' };
+    const f = withBackground(t, empty);
+    f.queue.push(event(method, method === 'frameNavigated' ? { frame: empty } : { frameId: empty.id, url: '' }));
+    const result = await f.call();
+    refused(result, ['PAGE_CHANGED']);
+    assert.deepEqual(result.diagnostic, { reason: 'FRAME_DESTINATION', phase: 'bootstrap', frame: 'child',
+      frameKind: 'empty', event: 'Page.' + method });
+    assert.deepEqual(f.log, ['create']);
+  });
+}
+
+test('R6 rejects a nested foreign child even under the native One Google Bar', async t => {
+  const f = withBackground(t, { ...background, url: bar }, [
+    { frame: { id: 'private-nested', parentId: background.id, url: external } },
+  ]);
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.equal(result.diagnostic.frameKind, 'other_origin');
+  assert.deepEqual(f.log, ['create']);
+});
+
+test('R6 an uncommitted slot cannot parent another frame before its own commit', async t => {
+  const f = withBackground(t, { ...background, url: '', loaderId: '' });
+  f.queue.push(requestBackground, event('frameAttached', { frameId: 'private-nested', parentFrameId: background.id }));
+  refused(await f.call(), ['PAGE_CHANGED']);
+  assert.deepEqual(f.log, ['create']);
+});
+
+for (const attached of [false, true]) test('R6 a later NTP tree and queued request, attached=' + attached, async t => {
+  const f = withBackground(t);
+  const cdp = f.page.cdp;
+  f.onDrain = () => {
+    f.onDrain = undefined;
+    const late = { ...background, id: 'private-late', url: bar };
+    f.page.cdp = method => {
+      const result = cdp(method);
+      if (result.frameTree && f.frame.url !== url) result.frameTree.childFrames = [{ frame: late }];
+      return result;
+    };
+    if (attached) f.queue.push(event('frameAttached', { frameId: late.id, parentFrameId: frame.id }));
+    f.queue.push(event('frameRequestedNavigation', { frameId: late.id, url: bar }));
+  };
+  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
+  const result = await f.call();
+  if (attached) {
+    assert.ok(result.ok && result.finished);
+    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+  } else {
+    refused(result, ['PAGE_CHANGED']);
+    assert.equal(result.diagnostic.reason, 'FRAME_UNKNOWN');
+    assert.deepEqual(f.log, ['create']);
+  }
+});
 
 for (const timing of ['entry', 'same batch', 'split batches', 'outgoing snapshot']) {
   test('R5 preserves the first snapshot child until home commit, ' + timing, async t => {

@@ -61,7 +61,7 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    const background = !proof && key === 'ntp-child';
+    const background = !proof && ['ntp-child', 'ntp-empty'].includes(key);
     const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
@@ -154,7 +154,9 @@ async function scenario(key) {
           return {};
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: frame(),
-          ...(background && !navigatedIn && { childFrames: [{ frame: child }] }) } };
+          ...(background && !navigatedIn && { childFrames: [
+            { frame: key === 'ntp-empty' ? { ...child, url: '', loaderId: '' } : child },
+          ] }) } };
         if (method === 'Runtime.evaluate') {
           const objectId = label + '-handle';
           handles.set(objectId, {});
@@ -231,12 +233,12 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
-  if (key === 'ntp-child') assert.deepEqual(log.slice(0, 4), ['background', 'goto', 'land', 'checkpoint']);
-  if (['redirect', 'split', 'blank', 'newtab', 'ntp-child'].includes(key)) {
+  if (['ntp-child', 'ntp-empty'].includes(key)) assert.deepEqual(log.slice(0, 4), ['background', 'goto', 'land', 'checkpoint']);
+  if (['redirect', 'split', 'blank', 'newtab', 'ntp-child', 'ntp-empty'].includes(key)) {
     assert.equal(count('land'), 1);
     assert.ok(log.indexOf('land') < log.indexOf('checkpoint') && log.indexOf('checkpoint') < log.indexOf('open'));
   }
