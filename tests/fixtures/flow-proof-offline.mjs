@@ -40,8 +40,9 @@ async function scenario(key) {
   const dialog = { ...node('Switch account\n' + email), closest: q => q === 'flow-account-panel' ? node() : null,
     querySelectorAll: q => ({ '.user-info-container': [info], a: [link], button: [close] })[q] || [] };
   const buttons = [header, node('add\nNew Project')];
-  const flow = { readyState: 'complete', body: { innerText: 'New project' }, elementFromPoint: () => ({}),
-    hasFocus: () => false, querySelector: () => null, querySelectorAll: q => {
+  const flow = { readyState: 'complete', visibilityState: 'visible', body: { innerText: 'New project' }, elementFromPoint: () => ({}),
+    hasFocus: () => active === 'p1', querySelector: () => null, querySelectorAll: q => {
+      if (q === '[role=textbox][contenteditable=true]') return [{ ...node(), textContent: '' }];
       if (q.startsWith('[role=dialog]')) return panel ? [dialog] : [];
       if (q.startsWith('button,[role=button]')) return buttons;
       return q === 'flow-prompt-box' ? [node()] : [];
@@ -69,7 +70,8 @@ async function scenario(key) {
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
     const child = { id: 'backgroundImage', parentId: frame().id, loaderId: 'child', url: 'about:blank' };
-    const childURL = 'chrome-untrusted://new-tab-page/custom_background_image?url=fixture';
+    const childURL = ['ntp-other', 'ntp-labs'].includes(key) ? 'https://widget.invalid/hidden' :
+      'chrome-untrusted://new-tab-page/custom_background_image?url=fixture';
     const context = () => ({ ...env, document: proof ? one : flow, location: new URL(href) });
     // First Page.enable can deliver the already committed, tool-initiated
     // navigation. Queue it at goto if Page events were enabled beforehand.
@@ -89,7 +91,7 @@ async function scenario(key) {
         navigatedIn = current;
         const initial = !proof && visits === 0;
         if (initial && key === 'redirect') commit(); // Delayed blank initialization.
-        href = new URL(url).href;
+        href = !proof && key === 'ntp-labs' ? 'https://labs.google/fx/tools/flow/' : new URL(url).href;
         loader = 'loader-' + ++visits;
         if (enabled && key === 'startup') commit();
         if (initial && background) {
@@ -113,7 +115,7 @@ async function scenario(key) {
         } else if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
           const home = href;
           if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
-          else commit();
+          else loader = 'landing';
           queue.push({ method: 'Page.frameStartedNavigating', params: {
             frameId: frame().id, url: home, loaderId: 'landing' } });
           const land = () => {
@@ -147,11 +149,16 @@ async function scenario(key) {
         if (action === 'status') return runInNewContext('(' + fn + ')(data)', { ...context(), data });
         if (action === 'new') {
           assert.equal(active, 'p1');
-          href = 'https://flow.google.com/project/test';
-          return { status: 'OK', existing: [] };
+          if (key === 'ntp-labs') assert.equal(href, 'https://labs.google/fx/tools/flow/');
+          buttons[1].click = () => {
+            href = 'https://flow.google.com/project/test';
+            flow.body.innerText = 'Start creating or drop media';
+            log.push('project');
+          };
+          return runInNewContext('(' + fn + ')(data)', { ...context(), data });
         }
         assert.equal(action, 'project');
-        return { status: 'OK', project: 'test' };
+        return runInNewContext('(' + fn + ')(data)', { ...context(), data });
       },
       async cdp(method, data) {
         if (method === 'Page.enable') {
@@ -192,12 +199,17 @@ async function scenario(key) {
           log.push('read');
         }
         if (!proof && args.length && active !== label) return { result: { value: { status: 'MANUAL_REQUIRED' } } };
-        if (!args.length || proof || ['account', 'verify', 'dismissAccount'].includes(action)) {
+        if (!args.length || proof || ['account', 'verify', 'dismissAccount', 'confirmSubmit'].includes(action)) {
+          if (action === 'confirmSubmit') log.push('hit');
           const value = await runInNewContext('(' + data.functionDeclaration + ').apply(object,args)',
             { ...context(), object, args });
           return { result: { value } };
         }
-        if (action === 'submit') log.push('locate');
+        if (action === 'submit') {
+          log.push('locate');
+          object.settings ??= { target: { ...node(), getBoundingClientRect: () => ({ x: 2, y: 3, width: 2, height: 2 }) },
+            avatar: header, editor: node(), price: node(), href };
+        }
         return { result: { value: { status: 'OK', credits: 0, quote: '0 credits', x: 3, y: 4, asset: 'fixture' } } };
       },
       mouse: { click() { assert.equal(active, 'p1'); log.push('click'); }, move() {} },
@@ -252,7 +264,7 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-repeat', 'ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-other', 'ntp-labs', 'ntp-repeat', 'ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
@@ -266,6 +278,8 @@ for (const { key, result, next, follow, before, count, log } of cases) {
   assert.ok(follow.finished && follow.identityMatched && follow.status === 'SIGNED_IN');
   assert.deepEqual(before, { creates: 1, uses: bad ? 2 : 3, tabs: Number(bad), panel: false, checkpoint: bad, lock: false });
   assert.equal(count('click'), Number(!bad));
+  assert.equal(count('project'), Number(!bad));
+  assert.equal(count('hit'), Number(!bad));
   assert.equal(count('locate'), bad ? 0 : 2);
   assert.equal(count('read'), bad ? 1 : key === 'loading' ? 5 : 4);
   assert.equal(count('open'), 1);

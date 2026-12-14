@@ -10,7 +10,8 @@ import { resolveNotesDir, todayStr } from './archive.mjs';
 import { check, entryKind, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
-import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, idleDocument, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
+import { bootstrapHome, checkUnresolved, flowIdle, flowLease, flowName, forgetSpace, idleDocument, isFlowDocument,
+  isFlowHome, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
@@ -125,6 +126,10 @@ async function siteCheck(scope, p, origin, exact = false) {
   check(typeof raw === 'string' && URL.canParse(raw), 'PAGE_CHANGED', 'SITE_CHANGED');
   const url = new URL(raw);
   if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
+  if (origin === FLOW) {
+    check(isFlowDocument(raw), 'PAGE_CHANGED', 'SITE_CHANGED');
+    return raw;
+  }
   check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED', 'SITE_CHANGED');
   if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
   return exact ? url.href : url.origin + url.pathname;
@@ -136,6 +141,10 @@ async function watchDocument(scope, p, initial, destinations) {
   // loads in the initial batch must not disappear with that transition.
   const prior = await scope.step(p, () => p.events());
   await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
+  if (p === scope.page && isFlowDocument(initial)) {
+    check(fence.root === (scope.document?.fence.root ?? scope.resumeRoot), 'PAGE_CHANGED', 'ROOT_CHANGED',
+      { frame: 'root', phase: 'operation' });
+  }
   fence.begin(prior, destinations);
   return pinnedDocument(scope, p, initial, fence);
 }
@@ -144,13 +153,18 @@ function pinnedDocument(scope, p, initial, fence) {
   // A failed drain is terminal, even when a CDP object disposal catches it.
   const drain = () => scope.step(p, async () => fence.drain(await p.events()));
   return {
-    drain, initial,
+    drain, initial, fence,
     async verify() {
       await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
       await scope.step(p, async () => check(await p.url() === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
       await drain();
     },
   };
+}
+
+async function checkOverlay(scope) {
+  const result = await scope.step(scope.page, () => scope.page.evaluate(flowIdle, [null, true]));
+  check(result === true, 'PAGE_CHANGED', 'IDLE_CONDITION', { phase: 'operation', idle: result });
 }
 
 // A retained object is needed for strict DOM node identity across the two
@@ -171,7 +185,10 @@ async function operation(scope, p, origin, fn, watched) {
       // The verify callback may click the panel's Close button.
       await Promise.all([navigation.verify(), scope.proofNavigation.verify()]);
     }
-    if (upload) await navigation.verify();
+    if (origin === FLOW && (upload || data.arguments?.length)) {
+      await checkOverlay(scope);
+      await navigation.verify();
+    }
     const reply = await step(() => p.cdp(method, data, { timeout }));
     await navigation.drain();
     return reply;
@@ -308,6 +325,8 @@ export function flowRuntime(scope) {
     page: {
       close() {},
       async send(method, event) {
+        await checkOverlay(scope);
+        await scope.document.verify();
         if (method === 'Input.dispatchMouseEvent' && event.type === 'mouseMoved') {
           return step(() => p.mouse.move(event.x, event.y, { label: 'Inspect generated image details' }));
         }
@@ -319,7 +338,10 @@ export function flowRuntime(scope) {
       if (scope.idleError && action !== 'status') throw scope.idleError;
       const statusDocument = scope.document ?? scope.readOnly;
       if (action === 'status') await statusDocument.verify();
-      if (action === 'new') await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
+      if (action === 'new') {
+        await checkOverlay(scope);
+        await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
+      }
       const result = await step(async () => {
         try { return await p.evaluate(flowUI, [action, state]); }
         catch (error) {
@@ -369,6 +391,8 @@ export function flowRuntime(scope) {
     async submit(x, y, operation, proof, project, validate) {
       // Drain both Page queues after the last DOM reads. No more asynchronous
       // work between this barrier and dispatching the single gesture.
+      const hit = await operation(['confirmSubmit', { ego: true, x, y }]);
+      check(hit?.status === 'OK', 'SUBMIT_CHANGED');
       await Promise.all([operation.finalCheck(project), proof.finalCheck()]);
       check(typeof p.mouse?.click === 'function', 'SUBMIT_DISABLED');
       scope.project = project;
@@ -381,8 +405,8 @@ export function flowRuntime(scope) {
     async connect(action) {
       statusOnly = action === 'status';
       if (scope.fresh) {
-        const { fence, idleError } = await bootstrapHome(scope);
-        const document = pinnedDocument(scope, p, FLOW + '/', fence);
+        const { fence, href, idleError } = await bootstrapHome(scope);
+        const document = pinnedDocument(scope, p, href, fence);
         await document.verify();
         if (idleError) {
           // Report a login or quota screen without allowing any page action,
@@ -399,9 +423,12 @@ export function flowRuntime(scope) {
         await scope.resumeBarrier();
         await scope.step(p, () => p.goto(FLOW));
         await step(() => p.snapshot());
-        scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
+        const href = await siteCheck(scope, p, FLOW, true);
+        check(isFlowHome(href), 'PAGE_CHANGED', 'INITIAL_DESTINATION');
+        scope.document = await watchDocument(scope, p, href, [FLOW, FLOW + '/', href]);
       }
       scope.home = await idleDocument(scope);
+      scope.document.fence.activate();
       if (action !== 'generate_image') checkUnresolved();
       return session;
     },
@@ -571,7 +598,7 @@ export async function execute(api, request) {
       await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
     const reply = { spaceId: scope.id, result };
     if (request.site === 'flow' && scope.dismissed && result.status === 'ULTRA_UNCONFIRMED' &&
-        !result.submitted && result.submission === 'not_sent' && scope.document.initial === FLOW + '/') {
+        !result.submitted && result.submission === 'not_sent' && isFlowHome(scope.document.initial)) {
       // Recheck the original in-memory home after the lock is released.
       try {
         check(scope.matched, 'ACCOUNT_UNCONFIRMED');

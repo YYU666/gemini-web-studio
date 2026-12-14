@@ -27,12 +27,11 @@ const reasons = new Set([
   'IDLE_CONDITION', 'IDLE_UNVERIFIED', 'OPERATION_INVALID', 'TARGET_CHANGED',
   'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT', 'INVALID_STATUS', 'BINDING_CHANGED', 'IDENTITY_UNCONFIRMED',
 ]);
-const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'FILE_SELECTED', 'DRAFT',
+const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'VISIBLE_FRAME', 'FILE_SELECTED', 'DRAFT',
   'AUTH_SCREEN', 'ACCOUNT_HEADER', 'BINDING_REQUIRED', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
 const entryKinds = new Set(['about_blank', 'chrome_newtab', 'flow_home', 'empty', 'other_scheme',
   'other_origin', 'other_path', 'fragment', 'mismatch']);
-const frameKinds = new Set(['empty', 'missing', 'about_blank', 'about_srcdoc', 'ntp_background',
-  'ntp_one_google_bar', 'other_internal', 'other_origin', 'other_scheme', 'fragment', 'unreachable', 'mismatch']);
+const frameKinds = new Set(['empty', 'missing', 'other_origin', 'other_scheme', 'unreachable']);
 // Classify the literal value. URL normalization could hide credentials,
 // explicit ports or a path traversing back to the home page.
 export function entryKind(url) {
@@ -55,8 +54,6 @@ export function pageDiagnostic(error, status = error?.status) {
   return { reason,
     ...(reason === 'INITIAL_PAGE' && { entryKind: entryKinds.has(d?.entryKind) ? d.entryKind : 'unknown' }),
     ...(reason === 'FRAME_DESTINATION' && { frameKind: frameKinds.has(d?.frameKind) ? d.frameKind : 'unknown' }),
-    ...(reason === 'FRAME_UNKNOWN' && ['unseen', 'unconfirmed', 'retired', 'consumed'].includes(d?.frameState) &&
-      { frameState: d.frameState }),
     ...(pageEvents.has(d?.event) && { event: d.event }),
     ...(['root', 'child', 'unknown'].includes(d?.frame) && { frame: d.frame }),
     ...(idleConditions.has(d?.idle) && { idle: d.idle }),

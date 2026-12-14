@@ -120,34 +120,32 @@ async function reject(t, input) {
   return reply.diagnostic;
 }
 
-// A rejection at the old request would be a false positive. The bad event
-// after the root commit deliberately uses a different CDP method.
-for (const split of [false, true]) {
-  test('Flow rejects only the post-commit child in ' + (split ? 'separate batches' : 'one batch'), async t => {
-    const old = [start, attach(), request(), landed];
-    const current = [attach('fresh'), commit({ ...image, id: 'fresh', loaderId: 'private-new' })];
-    const diagnostic = await reject(t, { generate: true, batches: split ? [old, current] : [[...old, ...current]] });
-    assert.equal(diagnostic.reason, 'FRAME_DESTINATION');
-    assert.equal(diagnostic.event, 'Page.frameNavigated');
-    assert.equal(diagnostic.frame, 'child');
-  });
-}
+for (const [name, input] of [
+  ['unseen child replaced before goto', { before: [request('transient', outside)] }],
+  ['root commit and hidden child mixed', { batches: [[attach(), request(), landed, attach(), request(child, outside)]] }],
+  ['cross-batch swap and detach', { batches: [[start, attach()], [landed, detach('swap')], [detach('remove'), detach('remove')]] }],
+  ['late activity during handoff', { batches: [[landed], [], [request(child, outside)], [commit(image)]] }],
+  ['old child ID with a different parent', { before: [attach(), commit({ ...image, parentId: 'other' })] }],
+  ['unannounced child detach', { before: [detach('remove')] }],
+  ['nested parent-first removal', { before: [attach(), attach('nested', child), detach('remove'),
+    event('frameDetached', { frameId: 'nested', reason: 'remove' })] }],
+  ['new OGS with reused ID', { treeChild: true, flowChild: true, batches: [[landed, attach(), request(child, ogs)]] }],
+]) test('startup tolerates ' + name, async t => {
+  const { reply, trace } = await run(t, input);
+  assert.ok(reply.ok && reply.identityMatched && reply.finished);
+  assert.deepEqual(trace, ['goto', 'status', 'publish', 'finish']);
+});
+
+function detach(reason) { return event('frameDetached', { frameId: child, reason }); }
 
 for (const [name, input] of [
-  // R7 retires NTP IDs even when an attachment explicitly reuses one.
-  ['old background then newly attached OGS with the same ID', {
-    batches: [[start, attach(), request(), landed, attach(), request(child, ogs)]],
-  }],
-  ['Chrome child on a blank entry', { entry: 'about:blank', before: [attach(), request()] }],
-  ['Chrome child on an existing Flow document', { entry: flow.url, before: [attach(), request()] }],
-  ['Chrome request after Flow commit', { batches: [[landed, attach(), request()]] }],
-  ['stale child ID without a new attachment', { batches: [[attach(), landed, request(child, ogs)]] }],
-  ['stale ID across batches', { batches: [[start, attach(), landed], [request(child, ogs)]] }],
-  ['unknown old ID matching a later Flow tree child', { flowChild: true, batches: [[start, request(child, ogs), landed]] }],
-  ['detached ID used before commit', { before: [attach(), event('frameDetached', { frameId: child, reason: 'remove' }), request()] }],
-  ['unknown old child', { batches: [[start, request(), landed]] }],
-  ['unknown parent', { before: [attach(child, 'missing'), request()] }],
-  ['conflicting child parent', { before: [attach(), commit({ ...image, parentId: 'missing' })] }],
+  ['late root after child removal', { batches: [[landed], [], [detach('remove'), request(root, outside)]] }],
+  ['child request enclosing root ID', { before: [{ ...request(), frame: { id: root } }] }],
+  ['root duplicate in a later batch', { batches: [[landed], [landed]] }],
+  ['nested root detach', { batches: [[landed, event('frameDetached', { frameId: root, reason: 'remove' })]] }],
+  ['root disguised as child of itself', { before: [attach(root, child)] }],
+  ['unknown parentless document', { before: [commit({ ...flow, id: 'other' })] }],
+  ['history before commit', { batches: [[event('navigatedWithinDocument', { frameId: root, url: flow.url }), landed]] }],
   ['conflicting root and child IDs', { before: [attach(), { ...request(), frameId: root }] }],
   ['root disguised as background', { batches: [[attach(), commit({ ...image, id: root, parentId: child }), landed]] }],
   ['root requesting the background', { batches: [[attach(), request(root), landed]] }],
@@ -170,71 +168,12 @@ test('R7 replays the observed five batches with no child detach', async t => {
   assert.deepEqual(trace, ['goto', 'status', 'publish', 'finish']);
 });
 
-// All detach cases below are synthetic.
-const detach = (frameId = child, reason = 'remove') => event('frameDetached', { frameId, reason });
-const branch = [attach('middle', child), attach('leaf', 'middle')];
-for (const [name, batches] of [
-  ['before root', [[start, detach(), landed]]],
-  ['after root', [[start, landed, detach()]]],
-  ['next batch', [[start, landed], [detach()]]],
-  ['first pinned verification', [[landed], [], [detach()]]],
-  ['swap', [[landed, detach(child, 'swap')]]],
-  ['parent and subtree before root', [[...branch, detach(), detach('middle'), detach('leaf'), landed]]],
-  ['parent then subtree across root', [[...branch, detach(), landed], [detach('middle'), detach('leaf')]]],
-  ['descendant before parent', [[...branch, detach('leaf'), landed, detach('middle'), detach()]]],
-  ['Flow widget interleaved', [[landed, attach('fresh'), detach(), request('fresh', ogs)]]],
-  ['duplicate across root', [[detach(), landed, detach()]]],
-  ['duplicate after root', [[landed, detach()], [detach()]]],
-]) test('R7 synthetic NTP cleanup ' + name, async t => {
-  const { reply, trace } = await run(t, { treeChild: true, batches });
-  assert.ok(reply.ok && reply.identityMatched && reply.finished, JSON.stringify(reply));
-  assert.deepEqual(trace, ['goto', 'status', 'publish', 'finish']);
-});
-
-for (const [name, batches] of [
-  ['second root commit', [[landed, landed, detach()]]],
-  ['retired attachment', [[landed, attach()]]],
-  ['retired full navigation', [[landed, commit({ ...image, url: ogs })]]],
-  ['consumed before root cannot reattach', [[detach(), attach(), landed]]],
-  ['destroyed parent cannot adopt', [[...branch, detach(), attach('fresh', 'middle'), landed]]],
-  ['expired after empty first verification', [[landed], [], [], [detach()]]],
-  ['forged detach at handoff', [[landed], [], [{ ...detach(), frameId: root }]]],
-  ['mixed handoff', [[landed], [], [detach(), request(child, ogs)]]],
-  ['attachment after bootstrap', [[landed], [], [attach(), request(child, ogs)]]],
-  ['conflicting parent', [[landed, { ...detach(), parentFrameId: 'private-wrong' }]]],
-  ['conflicting reason', [[landed, { ...detach(), reason: 'swap' }]]],
-  ['forged URL before root', [[event('frameDetached', { ...detach().params, url: background }), landed]]],
-  ['forged URL after root', [[landed, event('frameDetached', { ...detach().params, url: outside })]]],
-  ['missing reason', [[landed, event('frameDetached', { frameId: child })]]],
-  ['unknown reason', [[landed, detach(child, 'private-probe')]]],
-]) test('R7 synthetic rejects ' + name, async t => {
-  await reject(t, { treeChild: true, batches });
-});
-
-for (const flowChild of [true, 'once']) test('R7 synthetic retired ID in landing tree ' + flowChild, async t => {
-  await reject(t, { treeChild: true, flowChild });
-});
-
-for (const [name, input, frameState] of [
-  ['unknown early', { before: [detach()] }, 'unseen'],
-  ['request after removal', { treeChild: true, batches: [[landed, detach(), request(child, ogs)]] }, 'consumed'],
-  ['retired', { treeChild: true, batches: [[landed, request(child, ogs)]] }, 'retired'],
-]) test('R7 anonymous frame diagnostics ' + name, async t => {
-  const d = await reject(t, input);
-  assert.equal(d.reason, 'FRAME_UNKNOWN');
-  assert.equal(d.frameState, frameState);
+test('anonymous diagnostics reject arbitrary frame state', () => {
+  const d = { reason: 'FRAME_UNKNOWN' };
   for (const injected of ['private-token', ['retired'], { secret: 'private-token' }]) {
     const taint = { ...d, frameState: injected };
     const projected = publicPageResult({ status: 'PAGE_CHANGED', diagnostic: taint,
       cleanupStatus: 'PAGE_CHANGED', cleanupDiagnostic: taint });
     assert.ok(!Object.hasOwn(projected.diagnostic, 'frameState') && !Object.hasOwn(projected.cleanupDiagnostic, 'frameState'));
   }
-});
-
-for (const split of [false, true]) test('R7 rejects the former attachment before its bad commit, split=' + split, async t => {
-  const old = [start, attach(), request(), landed];
-  const current = [attach(), commit({ ...image, loaderId: 'private-reused' })];
-  const diagnostic = await reject(t, { generate: true, batches: split ? [old, current] : [[...old, ...current]] });
-  assert.equal(diagnostic.event, 'Page.frameAttached');
-  assert.equal(diagnostic.frameState, 'retired');
 });

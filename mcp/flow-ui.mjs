@@ -50,10 +50,14 @@ export async function flowUI(action, state = {}, operation) {
   if (location.origin === 'https://accounts.google.com') {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   }
-  if (location.origin !== 'https://flow.google.com' || location.protocol !== 'https:') {
+  const labsHome = ego && location.href === 'https://labs.google/fx/tools/flow/';
+  if ((!labsHome && location.origin !== 'https://flow.google.com') || location.protocol !== 'https:') {
     return fail(location.href === 'about:blank' ? 'LOADING' : 'UNAVAILABLE');
   }
   if (!document.body) return fail('LOADING');
+  const covered = () => ego && [...document.querySelectorAll('iframe')].some(el =>
+    el.getClientRects().length && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+  if (covered()) return fail('MANUAL_REQUIRED');
   const visible = el => el.getClientRects().length && !el.closest('[inert],[aria-hidden=true],[hidden]') &&
     getComputedStyle(el).visibility === 'visible' && getComputedStyle(el).display !== 'none' &&
     getComputedStyle(el).opacity !== '0' && el.checkVisibility?.({ opacityProperty: true }) !== false;
@@ -62,6 +66,7 @@ export async function flowUI(action, state = {}, operation) {
   const text = el => el?.innerText?.trim().replace(/\s+/g, ' ') || '';
   const usable = el => el && !el.disabled && el.ariaDisabled !== 'true';
   const click = (el, status = 'CONTROL_UNAVAILABLE', locateOnly = false) => {
+    if (covered()) return fail('MANUAL_REQUIRED');
     if (!usable(el)) return fail(status);
     const r = el.getBoundingClientRect();
     const x = r.x + r.width / 2, y = r.y + r.height / 2;
@@ -70,6 +75,19 @@ export async function flowUI(action, state = {}, operation) {
     el.click();
     return { status: 'OK' };
   };
+  if (action === 'confirmSubmit' && ego) {
+    const track = operation?.settings;
+    const button = track?.target;
+    if (document.visibilityState !== 'visible' || !document.hasFocus() ||
+        all('[role=alert],[role=dialog],[role=alertdialog],dialog').length ||
+        !button?.isConnected || !visible(button) || !usable(button) || track.href !== location.href ||
+        operation.changed || !track.avatar?.isConnected || !track.editor?.isConnected || !track.price?.isConnected) {
+      return fail('SUBMIT_CHANGED');
+    }
+    const r = button.getBoundingClientRect();
+    return r.x + r.width / 2 === state.x && r.y + r.height / 2 === state.y &&
+      button.contains(document.elementFromPoint(state.x, state.y)) ? { status: 'OK' } : fail('SUBMIT_CHANGED');
+  }
   const buttons = all('button,[role=button],a');
   const label = name => one(buttons.filter(b => b.ariaLabel === name));
   const dialogs = all('[role=dialog],[role=alertdialog]').filter(d => {
@@ -203,7 +221,7 @@ export async function flowUI(action, state = {}, operation) {
   }
   if (panel) return fail('MANUAL_REQUIRED');
   if (action === 'new') {
-    if (location.pathname !== '/') return fail('PROJECT_CHANGED');
+    if (!labsHome && location.pathname !== '/') return fail('PROJECT_CHANGED');
     const existing = all('a[href^="/project/"]').map(a => a.pathname.split('/')[2]);
     return { ...click(newProject), existing };
   }

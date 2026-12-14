@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { navigationFence } from '../mcp/ego-space.mjs';
+import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+import { flowIdle, navigationFence } from '../mcp/ego-space.mjs';
 
 const href = 'https://flow.google.com/project/new';
 const root = { id: 'main', url: href, loaderId: 'first' };
@@ -54,8 +56,8 @@ test('ego refuses a new root or loader, path changes and incomplete navigation b
   reject(() => watch().begin([scheduled, event('frameClearedScheduledNavigation', { frameId: widget.id }), history]));
   reject(() => watch().begin([start, clear, history]));
   reject(() => watch().begin([scheduled, clear, scheduled, history]));
-  watch().begin([commit, scheduled, history, clear]);
-  watch().begin([scheduled, commit, history]);
+  reject(() => watch().begin([commit, scheduled, history, clear]));
+  reject(() => watch().begin([scheduled, commit, history]));
 });
 
 test('ego idle retains the root pending barrier and checks newly attached child origins', () => {
@@ -73,8 +75,9 @@ test('owned startup admits one exact commit, not another root load or mixed hist
   const start = event('frameStartedNavigating', { frameId: root.id, loaderId: root.loaderId, url: href });
   const commit = event('frameNavigated', { frame: root });
   const history = event('navigatedWithinDocument', { frameId: root.id, url: href, navigationType: 'historyApi' });
-  watch().begin([start, commit, history], [href]);
+  watch().begin([start, commit], [href]);
   for (const batch of [
+    [start, commit, history],
     [start, history], [commit, start, history], [commit, start, commit],
     [event('frameNavigated', { frame: { ...root, loaderId: 'old' } }), commit],
     [event('frameStartedNavigating', { ...start.params, loaderId: 'other' }), commit],
@@ -82,4 +85,65 @@ test('owned startup admits one exact commit, not another root load or mixed hist
     [event('navigatedWithinDocument', { ...history.params, url: href + '/other' }), history],
     [event('frameNavigated', { frame: { ...root, url: href + '/other' } })],
   ]) reject(() => watch().begin(batch, [href]));
+});
+
+for (const home of ['https://flow.google.com/', 'https://labs.google/fx/tools/flow/']) {
+  test('operation child policies apply to trees, initial batches and ongoing events on ' + home, () => {
+    const make = url => ({ frame: { ...root, url: home }, childFrames: [{ frame: { ...widget, url } }] });
+    const request = url => event('frameRequestedNavigation', { frameId: widget.id, url });
+    const fence = navigationFence(home);
+    for (const url of [home, 'https://fonts.gstatic.com/resource', 'https://a.b.google.com/',
+      'about:srcdoc', 'about:blank']) {
+      fence.observe(make(url));
+      fence.begin([request(url)], [home]);
+      fence.drain([request(url)]);
+    }
+    for (const url of [undefined, '', 'about:srcdoc#x', 'http://a.google.com/', 'https://google.com/',
+      'https://x..google.com/', 'https://@a.google.com/', 'https://a.google.com.invalid/',
+      'https://a.gstatic.com@www.google.com/', 'https://a.gstatic.com:9443/', 'https://untrusted.invalid/']) {
+      reject(() => fence.observe(make(url)));
+      reject(() => fence.begin([request(url)], [home]));
+      reject(() => fence.drain([request(url)]));
+    }
+    reject(() => fence.drain([{ ...request(widget.url), frameId: root.id }]));
+    reject(() => fence.observe({ frame: { ...root, url: home, parentFrameId: widget.id } }));
+    reject(() => fence.observe({ frame: { ...root, url: home, frameId: widget.id } }));
+    reject(() => fence.drain([event('frameNavigated', { frame: { ...widget, url: 'about:blank', urlFragment: '#x' } })]));
+  });
+}
+
+test('the Flow extension does not expand the One or Gemini child policy', () => {
+  for (const url of ['https://one.google.com/', 'https://gemini.google.com/app']) {
+    const fence = navigationFence(url);
+    fence.observe({ frame: { ...root, url }, childFrames: [{ frame: widget }] });
+    for (const target of ['about:srcdoc', 'https://other.google.com/', 'https://fonts.gstatic.com/']) {
+      reject(() => fence.drain([event('frameRequestedNavigation', { frameId: widget.id, url: target })]));
+    }
+  }
+});
+
+test('idle verifies unique visible identity, a ready control and a clear home', async () => {
+  const account = createHash('sha256').update('offline@example.test').digest('hex');
+  const node = { getClientRects: () => [{}], checkVisibility: () => true, isConnected: true };
+  const header = { ...node, ariaLabel: 'Google Account: offline@example.test' };
+  const active = { 'button,[role=button],a': [header], 'flow-prompt-box': [node] };
+  const document = { readyState: 'complete', body: { innerText: '' }, hasFocus: () => false,
+    querySelectorAll: q => active[q] || q.split(',').flatMap(s => active[s] ?? []) };
+  const checkIdle = () => runInNewContext('(' + flowIdle + ')([account])', {
+    crypto, TextEncoder, document, account, location: new URL('https://labs.google/fx/tools/flow/'),
+  });
+  assert.equal(await checkIdle(), true);
+  for (const [selector, condition] of [['[role=alert]', 'BUSY'], ['[role=dialog]', 'BUSY'],
+    ['iframe', 'VISIBLE_FRAME'], ['input[type=file]', 'FILE_SELECTED'], ['textarea', 'DRAFT']]) {
+    active[selector] = [{ ...node, value: 'test' }];
+    assert.equal(await checkIdle(), condition);
+    delete active[selector];
+  }
+  active['button,[role=button],a'].push(header);
+  assert.equal(await checkIdle(), 'ACCOUNT_HEADER');
+  active['button,[role=button],a'].pop();
+  delete active['flow-prompt-box'];
+  assert.equal(await checkIdle(), 'NEW_PROJECT');
+  active['button,[role=button]'] = [{ ...node, innerText: 'New project' }];
+  assert.equal(await checkIdle(), true);
 });

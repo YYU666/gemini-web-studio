@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { png } from './png.mjs';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
@@ -42,6 +43,15 @@ function makeSpace(name) {
   const spaceId = spaces.size + 1;
   const tabs = [];
   let locations = 0, injected = false;
+  const late = () => injected && scenario.startsWith('late-guard-') && scenario.slice('late-guard-'.length);
+  const button = { isConnected: true, getClientRects: () => [{}], checkVisibility: () => true, closest: () => null,
+    contains: hit => hit === button, getBoundingClientRect: () => ({ x: late() === 'moved' ? 5 : 4, y: 9, width: 2, height: 2 }) };
+  const document = {
+    body: {}, hasFocus: () => late() !== 'blur', visibilityState: 'visible',
+    elementFromPoint: () => late() === 'covered' ? {} : button,
+    querySelectorAll: q => (q === 'iframe' && late() === 'ogs') ||
+      (q.includes('[role=alert]') && late() === 'alert') ? [button] : [],
+  };
   // Inject at the first guard after either locate has returned coordinates
   // and drained its own event queue, but before the mouse gesture.
   function inspectTabs() {
@@ -111,6 +121,7 @@ function makeSpace(name) {
         return { saveAs(path) { log.push('saveAs'); writeFileSync(path, png()); } };
       },
       evaluate(fn, data) {
+        if (fn.name === 'flowIdle' && data[1]) return runInNewContext('(' + fn + ')(data)', { document, data });
         if (fn.name === 'flowIdle') return scenario !== 'login';
         if (fn.name === 'flowUI') {
           const [action] = data;
@@ -139,8 +150,10 @@ function makeSpace(name) {
       },
       cdp(method, params) {
         if (method === 'Page.getFrameTree') {
-          const frameTree = { frame: { id: rootId(tab), loaderId: 'loader', url: tab.url } };
-          if (scenario.includes('ogs')) frameTree.childFrames = [{ frame: ogsFrame(tab) }];
+          const frameTree = { frame: { id: rootId(tab), loaderId: late() === 'reload' ? 'new' : 'loader', url: tab.url } };
+          if (scenario.includes('ogs') && (!scenario.startsWith('late-guard-') || (late() && label === 'p1'))) {
+            frameTree.childFrames = [{ frame: ogsFrame(tab) }];
+          }
           return { frameTree };
         }
         if (method === 'DOM.setFileInputFiles') {
@@ -177,6 +190,14 @@ function makeSpace(name) {
         if (label === 'p2') return { result: { value: scenario === 'badplan' ||
           (injected && scenario === 'plan-change') ? 'ULTRA_UNCONFIRMED' : 'OK' } };
         const [action, state] = params.arguments.map(a => a.value);
+        if (action === 'confirmSubmit') {
+          const object = { settings: { href: tab.url, target: button, price: button, avatar: button, editor: button } };
+          const value = runInNewContext('(' + params.functionDeclaration + ').call(object,action,state)', {
+            object, document, action, state, location: new URL(tab.url),
+            getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+          });
+          return Promise.resolve(value).then(value => ({ result: { value } }));
+        }
         if (action === 'account' && scenario === 'account-ogs') {
           navigateWidget(tab);
           log.push('account-widget');
@@ -293,6 +314,23 @@ if (process.platform === 'win32') {
     assert.equal(sample.submitted, false, sample.key);
     assert.equal(sample.submission, 'not_sent', sample.key);
     assert.equal(sample.lock, false, sample.key);
+  }
+  const guards = [];
+  for (const guard of ['ogs', 'alert', 'reload', 'covered', 'moved', 'blur']) {
+    spaces.delete('GWS-flow');
+    scenario = 'late-guard-' + guard;
+    log.length = 0;
+    const result = await generate(scenario);
+    const sample = { guard, locations: log.slice(0, log.indexOf('injected')).filter(x => x === 'located').length,
+      gestures: log.filter(x => ['click', 'move'].includes(x)).length, status: result.status,
+      submitted: result.submitted, submission: result.submission, lock: existsSync(lock) };
+    guards.push(sample);
+    console.log(JSON.stringify(sample));
+  }
+  for (const sample of guards) {
+    assert.deepEqual([sample.locations, sample.gestures, sample.submitted, sample.submission, sample.lock],
+      [2, 0, false, 'not_sent', false], sample.guard);
+    assert.equal(sample.status, ['ogs', 'alert', 'reload'].includes(sample.guard) ? 'PAGE_CHANGED' : 'SUBMIT_CHANGED');
   }
   for (const key of ['ogs', 'late-ogs']) {
     spaces.delete('GWS-flow');

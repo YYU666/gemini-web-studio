@@ -135,270 +135,32 @@ function withBackground(t, initial = background, nested = []) {
   return f;
 }
 
-const bar = 'chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=';
-for (const [name, initial, target] of [
-  ['uncommitted child', '', wallpaper],
-  ['blank document', 'about:blank', bar],
-  ['native background', 'chrome-untrusted://new-tab-page/background_image?ts=123', wallpaper],
-  ['One Google Bar', bar, bar],
-]) test('R6 verifies the NTP tree and the subsequent child destination for ' + name, async t => {
-  const f = withBackground(t, { ...background, url: initial, loaderId: initial ? 'paint' : '' });
-  f.queue.push(event('frameRequestedNavigation', { frameId: background.id, url: target }));
+// Only about:blank reflects the R8 sample. Other hidden frame states are
+// synthetic and confer no permission once the home document is pinned.
+for (const [name, change] of [
+  ['observed blank', { url: 'about:blank' }], ['empty', { url: '', loaderId: '' }],
+  ['placeholder with loader', { url: '' }], ['missing URL', { url: undefined }],
+  ['unreachable widget', { unreachableUrl: external }], ['foreign subtree', { url: external }],
+]) test('fresh hidden startup subtree allows ' + name, async t => {
+  const f = withBackground(t, { ...background, ...change },
+    [{ frame: { id: 'nested', parentId: background.id, url: external } }]);
+  f.queue.push(requestBackground);
   f.onGoto = () => {
     Object.assign(f.frame, frame);
-    f.queue.push(event('frameNavigated', { frame: { ...background, url: target } }), commit());
+    f.queue.push(commitBackground, commit(), event('frameDetached', { frameId: 'nested' }));
   };
-  const result = await f.call();
-  assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
+  const reply = await f.call();
+  assert.ok(reply.ok && reply.identityMatched && reply.finished);
   assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
 });
 
-for (const [name, change, frameKind, allowTree] of [
-  ['unreachable background', { unreachableUrl: external }, 'unreachable'],
-  ['unreachable placeholder', { url: '', unreachableUrl: external }, 'unreachable'],
-  ['unreachable error document', { url: 'chrome-error://chromewebdata/' }, 'unreachable'],
-  ['unknown native path', { url: 'chrome-untrusted://new-tab-page/private-probe' }, 'other_internal'],
-  ['path traversal', { url: 'chrome-untrusted://new-tab-page/../background_image' }, 'other_internal'],
-  ['lookalike suffix', { url: 'chrome-untrusted://new-tab-page/background_image.html' }, 'other_internal'],
-  ['fragment', { urlFragment: '#private-probe' }, 'fragment'],
-  ['another WebUI', { url: 'chrome-untrusted://ntp-microsoft-auth/' }, 'other_internal'],
-  ['srcdoc', { url: 'about:srcdoc' }, 'about_srcdoc'],
-  ['third-party', { url: external }, 'other_origin'],
-  ['missing', { url: undefined }, 'missing'],
-  ['empty on loaded child', { url: '' }, 'empty', true],
-  ['empty without loader field', { url: '', loaderId: undefined }, 'empty'],
-]) for (const via of ['tree', 'event']) test('R6 classifies ' + name + ' from the ' + via, async t => {
-  const child = { ...background, ...change };
-  const f = withBackground(t, via === 'tree' ? child : { ...background, url: '', loaderId: '' });
-  // R8 permits the tree shape only. An actual empty commit still fails below.
-  if (via === 'tree' && allowTree) {
-    f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
-    const result = await f.call();
-    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
-    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
-    return;
-  }
-  if (via === 'event') f.queue.push(event('frameNavigated', { frame: child }));
-  const result = await f.call();
-  refused(result, ['PAGE_CHANGED']);
-  assert.deepEqual(result.diagnostic, { reason: 'FRAME_DESTINATION', phase: 'bootstrap', frame: 'child',
-    frameKind, ...(via === 'event' && { event: 'Page.frameNavigated' }) });
-  assert.deepEqual(f.log, ['create']);
-  assert.ok(!fs.existsSync(marker));
-});
-
-// Only the about:blank control matches the five R8 isolated child samples.
-// Empty URLs, event schedules, opaque loader values and landing are simulated.
-const slot = { ...background, url: '' };
-const attached = event('frameAttached', { frameId: slot.id, parentFrameId: frame.id });
-const loading = event('frameStartedLoading', { frameId: slot.id });
-const removed = event('frameDetached', { frameId: slot.id, reason: 'remove' });
-for (const [name, initial, before, ok] of [
-  ['ordinary blank leaf', { ...slot, url: 'about:blank' }, [], true],
-  ['slot resolved by a native commit', slot, [requestBackground, commitBackground], true],
-  ['slot removed without any commit', { ...slot, loaderId: '' }, [removed], false],
-]) test('R8 stable home snapshots without a root event after ' + name, async t => {
-  const f = withBackground(t, initial);
-  f.queue.push(...before);
-  f.onGoto = () => Object.assign(f.frame, frame);
-  const result = await f.call();
-  if (ok) {
-    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
-    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
-  } else {
-    refused(result, ['PAGE_CHANGED']);
-    assert.equal(result.diagnostic.reason, 'INITIAL_UNSTABLE');
-    assert.deepEqual(f.log, ['create', 'goto']);
-  }
-});
-
-for (const [name, initial, batches] of [
-  ['about_blank control', { ...background, url: 'about:blank' }, [[commit()]]],
-  ['opaque loader without child commit', slot, [[commit()]]],
-  ['hex loader in one batch', { ...slot, loaderId: 'FE23'.repeat(8) },
-    [[attached, loading, requestBackground, commitBackground, removed, commit()]]],
-  ['UUID loader in separate batches', { ...slot, loaderId: '8a5e5aaf-3b53-4cb4-bd8f-e98f1c7c1a91' },
-    [[attached, loading], [requestBackground], [commitBackground, commit()], [removed]]],
-]) test('R8 outgoing leaf with ' + name, async t => {
-  const f = withBackground(t, initial);
-  f.onGoto = () => {
-    Object.assign(f.frame, frame);
-    f.queue.push(...batches.shift());
-    f.onDrain = () => f.queue.push(...(batches.shift() ?? []));
-  };
-  const result = await f.call();
-  assert.ok(result.ok && result.finished && result.identityMatched, JSON.stringify(result));
-  assert.equal(batches.length, 0);
-  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
-});
-
-for (const loaderId of [null, false, 1, [], {}, '  ']) test('R8 rejects malformed slot loader ' +
-  JSON.stringify(loaderId), async t => {
-  const f = withBackground(t, { ...slot, loaderId });
-  const result = await f.call();
-  refused(result, ['PAGE_CHANGED']);
-  assert.equal(result.diagnostic.frameKind, 'empty');
-  assert.deepEqual(f.log, ['create']);
-});
-
-for (const [name, events] of [
-  ['empty commit with a loader', [commit(slot)]],
-  ['foreign request', [event('frameRequestedNavigation', { frameId: slot.id, url: external })]],
-  ['subtree before commit', [requestBackground, event('frameAttached', { frameId: 'nested', parentFrameId: slot.id })]],
-  ['revived slot', [removed, attached]],
-  ['revived after landing', [commit(), attached]],
-]) test('R8 slot never authorizes ' + name, async t => {
-  const f = withBackground(t, slot);
-  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(...events); };
-  const result = await f.call();
-  refused(result, ['PAGE_CHANGED']);
-  assert.equal(result.diagnostic.event, events.at(-1).method);
-  assert.deepEqual(f.log, ['create', 'goto']);
-});
-
-for (const [at, location] of ['non-NTP entry', 'first Flow tree', 'later Flow tree', 'pinned Flow tree'].entries()) {
-  test('R8 refuses empty child outside outgoing NTP on ' + location, async t => {
-    const f = at === 0 ? fixture(t) : withBackground(t);
-    const cdp = f.page.cdp;
-    let landing = 0;
-    f.page.cdp = method => {
-      const result = cdp(method);
-      if (result.frameTree && (at === 0 || (f.frame.url === url && ++landing === at))) {
-        result.frameTree.childFrames = [{ frame: { ...slot, id: 'fresh' } }];
-      }
-      return result;
-    };
-    f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
-    const result = await f.call();
-    refused(result, ['PAGE_CHANGED']);
-    assert.equal(result.diagnostic.frameKind, 'empty');
-    assert.deepEqual(f.log, at === 0 ? ['create'] : ['create', 'goto']);
-  });
-}
-
-for (const method of ['frameRequestedNavigation', 'frameNavigated']) {
-  test('R6 an empty snapshot cannot authorize an empty ' + method, async t => {
-    const empty = { ...background, url: '', loaderId: '' };
-    const f = withBackground(t, empty);
-    f.queue.push(event(method, method === 'frameNavigated' ? { frame: empty } : { frameId: empty.id, url: '' }));
-    const result = await f.call();
-    refused(result, ['PAGE_CHANGED']);
-    assert.deepEqual(result.diagnostic, { reason: 'FRAME_DESTINATION', phase: 'bootstrap', frame: 'child',
-      frameKind: 'empty', event: 'Page.' + method });
+for (const change of [{ id: frame.id }, { parentId: 'different' }, { frameId: frame.id }, { parentFrameId: 'other' }]) {
+  test('a malformed tree cannot disguise the root via ' + Object.keys(change)[0], async t => {
+    const f = withBackground(t, { ...background, ...change });
+    refused(await f.call(), ['PAGE_CHANGED']);
     assert.deepEqual(f.log, ['create']);
   });
 }
-
-test('R6 rejects a nested foreign child even under the native One Google Bar', async t => {
-  const f = withBackground(t, { ...background, url: bar }, [
-    { frame: { id: 'private-nested', parentId: background.id, url: external } },
-  ]);
-  const result = await f.call();
-  refused(result, ['PAGE_CHANGED']);
-  assert.equal(result.diagnostic.frameKind, 'other_origin');
-  assert.deepEqual(f.log, ['create']);
-});
-
-test('R6 an uncommitted slot cannot parent another frame before its own commit', async t => {
-  const f = withBackground(t, { ...background, url: '', loaderId: '' });
-  f.queue.push(requestBackground, event('frameAttached', { frameId: 'private-nested', parentFrameId: background.id }));
-  refused(await f.call(), ['PAGE_CHANGED']);
-  assert.deepEqual(f.log, ['create']);
-});
-
-for (const attached of [false, true]) test('R6 a later NTP tree and queued request, attached=' + attached, async t => {
-  const f = withBackground(t);
-  const cdp = f.page.cdp;
-  f.onDrain = () => {
-    f.onDrain = undefined;
-    const late = { ...background, id: 'private-late', url: bar };
-    f.page.cdp = method => {
-      const result = cdp(method);
-      if (result.frameTree && f.frame.url !== url) result.frameTree.childFrames = [{ frame: late }];
-      return result;
-    };
-    if (attached) f.queue.push(event('frameAttached', { frameId: late.id, parentFrameId: frame.id }));
-    f.queue.push(event('frameRequestedNavigation', { frameId: late.id, url: bar }));
-  };
-  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
-  const result = await f.call();
-  if (attached) {
-    assert.ok(result.ok && result.finished);
-    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
-  } else {
-    refused(result, ['PAGE_CHANGED']);
-    assert.equal(result.diagnostic.reason, 'FRAME_UNKNOWN');
-    assert.deepEqual(f.log, ['create']);
-  }
-});
-
-for (const timing of ['entry', 'same batch', 'split batches', 'outgoing snapshot']) {
-  test('R5 preserves the first snapshot child until home commit, ' + timing, async t => {
-    const f = withBackground(t);
-    if (timing === 'entry') f.queue.push(requestBackground, commitBackground);
-    f.onGoto = () => {
-      const outgoing = timing === 'outgoing snapshot';
-      Object.assign(f.frame, outgoing ? { url: 'chrome://newtab/' } : frame);
-      f.queue.push(event('frameStartedNavigating', { frameId: frame.id, url, loaderId: frame.loaderId }));
-      if (timing !== 'entry') f.queue.push(requestBackground);
-      const land = () => {
-        Object.assign(f.frame, frame);
-        if (timing !== 'entry') f.queue.push(commitBackground);
-        f.queue.push(commit(), event('frameAttached', { frameId: 'widget', parentFrameId: frame.id }),
-          event('frameRequestedNavigation', { frameId: 'widget', url: 'https://ogs.google.com/widget' }));
-      };
-      if (outgoing || timing === 'split batches') f.onDrain = () => { f.onDrain = undefined; land(); };
-      else land();
-    };
-    const result = await f.call();
-    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
-    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
-  });
-}
-
-for (const [name, events] of [
-  ['same child after home', [commit(), requestBackground]],
-  ['reused identifier after home', [commit(), event('frameAttached',
-    { frameId: background.id, parentFrameId: frame.id }), requestBackground]],
-  ['foreign root trip hidden by a valid background', [requestBackground, ...trip()]],
-  ['scheduled root behind a completed background', [commit(), ...pending(), commitBackground]],
-  ['conflicting parent', [event('frameRequestedNavigation', { ...requestBackground.params, parentFrameId: 'wrong' }), commit()]],
-  ['detached background', [event('frameDetached', { frameId: background.id }), requestBackground, commit()]],
-  ['lookalike new-tab destination', [event('frameRequestedNavigation',
-    { frameId: background.id, url: 'chrome-untrusted://new-tab-page.private-host/' }), commit()]],
-]) test('R5 rejects ' + name, async t => {
-  const f = withBackground(t);
-  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(...events); };
-  const result = await f.call();
-  refused(result, ['PAGE_CHANGED']);
-  assert.deepEqual(f.log, ['create', 'goto']);
-  assert.ok(!fs.existsSync(marker));
-});
-
-for (const [name, afterCommit] of [
-  ['a later Flow tree cannot authorize an earlier request', [event('frameRequestedNavigation',
-    { frameId: background.id, url: 'https://ogs.google.com/widget' })]],
-  ['a stale frame cannot reattach itself by navigating', [event('frameNavigated',
-    { frame: { ...background, url: 'https://ogs.google.com/widget' } })]],
-  ['a second home commit also retires the child', [event('frameAttached',
-    { frameId: background.id, parentFrameId: frame.id }), commit(), event('frameRequestedNavigation',
-    { frameId: background.id, url: 'https://ogs.google.com/widget' })]],
-]) test('R5 ' + name, async t => {
-  const f = withBackground(t);
-  const cdp = f.page.cdp;
-  f.onGoto = () => {
-    Object.assign(f.frame, frame);
-    f.queue.push(commit(), ...afterCommit);
-    f.page.cdp = method => {
-      const result = cdp(method);
-      if (result.frameTree) result.frameTree.childFrames = [{ frame: { ...background, url: 'https://ogs.google.com/widget' } }];
-      return result;
-    };
-  };
-  refused(await f.call(), ['PAGE_CHANGED']);
-  assert.deepEqual(f.log, ['create', 'goto']);
-  assert.ok(!fs.existsSync(marker));
-});
 
 for (const [rootURL, pageURL] of [
   ['chrome://newtab/', 'chrome://new-tab-page/'], ['chrome://new-tab-page/', 'chrome://newtab/'],
@@ -423,9 +185,6 @@ for (const [name, inject] of [
     for (const loaderId of ['other', f.frame.loaderId]) f.queue.push(event('frameStartedNavigating',
       { frameId: f.frame.id, loaderId, url: f.frame.url }));
     f.queue.push(commit(f.frame));
-  }],
-  ['foreign document on a claimed child', f => {
-    f.queue.push(event('frameStartedNavigating', { frameId: 'unknown', url: external }));
   }],
 ]) test('R4 refuses ' + name + ' before the initial goto', async t => {
   const f = fixture(t);
@@ -535,7 +294,7 @@ for (const action of ['open', 'generate_image']) {
 }
 
 for (const [name, frameId, reason] of [
-  ['unknown', 'unknown', 'FRAME_UNKNOWN'], ['missing', undefined, 'FRAME_INVALID'],
+  ['missing', undefined, 'FRAME_INVALID'],
   ['conflicting', 'unknown', 'FRAME_CONFLICT'],
 ]) test('reject ' + name + ' frame before the matching home commit', async t => {
   const f = fixture(t);
@@ -720,4 +479,21 @@ for (const [name, change, submission] of [
     assert.deepEqual(reply.cleanupDiagnostic, { reason: 'NAVIGATION_PENDING', frame: 'root' });
     assert.deepEqual(reply.finishDiagnostic, { reason: 'LOADER_CHANGED', frame: 'root', phase: 'finish' });
   }
+});
+
+for (const [name, inject] of [
+  ['explicit foreign child', f => f.queue.push(
+    event('frameAttached', { frameId: 'child', parentFrameId: frame.id }),
+    event('frameRequestedNavigation', { frameId: 'child', url: external }), commit())],
+  ['replacement root', f => { f.frame.id = 'replacement'; }],
+  ['second commit', f => f.queue.push(commit(), commit())],
+  ['same-URL history', f => f.queue.push(commit(),
+    event('navigatedWithinDocument', { frameId: frame.id, url, navigationType: 'historyApi' }))],
+]) test('a resumed home has no fresh startup exception for ' + name, async t => {
+  const f = fixture(t);
+  await f.seed();
+  f.onGoto = () => inject(f);
+  refused(await f.call(), ['PAGE_CHANGED']);
+  assert.deepEqual(f.log, ['use', 'goto']);
+  assert.ok(!fs.existsSync(marker));
 });

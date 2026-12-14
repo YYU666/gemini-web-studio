@@ -72,11 +72,7 @@ test('offline JSON responses carry bootstrap, marker, idle and finish diagnostic
     function make(name) {
       let url = call >= 7 ? 'chrome://newtab/' : call === 6 ? 'https://private.invalid/?token=' + secret : 'about:blank';
       const queue = [];
-      const child = { id: secret + '-child', parentId: secret, url: '', loaderId: '' };
-      if (call === 7) Object.assign(child, { url: 'chrome-untrusted://new-tab-page/background_image',
-        loaderId: secret, unreachableUrl: secret });
-      if (call === 8) queue.push({ method: 'Page.frameRequestedNavigation',
-        params: { frameId: child.id, url: 'https://private.invalid/?token=' + secret } });
+      const child = { id: secret + '-child', parentId: secret, url: 'about:blank', loaderId: secret };
       const p = { label: 'p1', targetId: secret, spaceId: 2,
         url: () => url, events: () => queue.splice(0), snapshot() {},
         goto(s) {
@@ -91,6 +87,10 @@ test('offline JSON responses carry bootstrap, marker, idle and finish diagnostic
         },
         evaluate(fn) {
           if (fn.name === 'flowIdle') return call === 3 ? 'DRAFT' : true;
+          if (call === 7) Object.assign(child, { url: 'chrome-untrusted://new-tab-page/background_image',
+            loaderId: secret, unreachableUrl: secret });
+          if (call === 8) queue.push({ method: 'Page.frameRequestedNavigation',
+            params: { frameId: child.id, url: 'https://private.invalid/?token=' + secret } });
           if (call === 5) throw Object.assign(Error(secret), { status: 'PAGE_CHANGED', diagnostic: {
             reason: secret, phase: secret, event: secret, idle: secret, frame: secret, detail: secret } });
           return { status: 'SIGNED_IN', bound: true, identityMatched: true };
@@ -133,8 +133,8 @@ test('offline JSON responses carry bootstrap, marker, idle and finish diagnostic
   assert.deepEqual(results[3].finishDiagnostic, { reason: 'LOADER_CHANGED', frame: 'root' });
   assert.deepEqual(results[4].diagnostic, { reason: 'OPERATION_INVALID' });
   assert.deepEqual(results[5].diagnostic, { reason: 'INITIAL_PAGE', entryKind: 'other_origin', phase: 'bootstrap', frame: 'root' });
-  assert.deepEqual(results[6].diagnostic, { reason: 'FRAME_DESTINATION', frameKind: 'unreachable', phase: 'bootstrap', frame: 'child' });
-  assert.deepEqual(results[7].diagnostic, { reason: 'FRAME_DESTINATION', frameKind: 'other_origin', phase: 'bootstrap',
+  assert.deepEqual(results[6].diagnostic, { reason: 'FRAME_DESTINATION', frameKind: 'unreachable', phase: 'operation', frame: 'child' });
+  assert.deepEqual(results[7].diagnostic, { reason: 'FRAME_DESTINATION', frameKind: 'other_origin', phase: 'operation',
     frame: 'child', event: 'Page.frameRequestedNavigation' });
   assert.ok(!existsSync(join(dir, 'generation.lock')));
   t.diagnostic(JSON.stringify(results.map(r => [r.status, r.finishStatus, r.diagnostic ?? r.finishDiagnostic])));
