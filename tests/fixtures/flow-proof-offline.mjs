@@ -61,7 +61,7 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    let href = 'about:blank', loader, enabled = false, navigatedIn;
+    let href = 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: href, loaderId: loader });
     const context = () => ({ ...env, document: proof ? one : flow, location: new URL(href) });
@@ -72,12 +72,34 @@ async function scenario(key) {
         { method: 'Page.frameNavigated', params: { frame: frame() } });
     }
     return {
-      ...tab, spaceId: 42, url: () => href, snapshot() {}, events: () => queue.splice(0),
+      ...tab, spaceId: 42, url: () => href, snapshot() {},
+      events() {
+        const events = queue.splice(0);
+        if (deferred) { deferred(); deferred = undefined; }
+        return events;
+      },
       goto(url) {
         navigatedIn = current;
+        const initial = !proof && visits === 0;
+        if (initial && key === 'redirect') commit(); // Delayed blank initialization.
         href = new URL(url).href;
         loader = 'loader-' + ++visits;
         if (enabled && key === 'startup') commit();
+        if (initial && ['redirect', 'split', 'blank'].includes(key)) {
+          const home = href;
+          if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
+          else commit();
+          queue.push({ method: 'Page.frameStartedNavigating', params: {
+            frameId: frame().id, url: home, loaderId: 'landing' } });
+          const land = () => {
+            href = home;
+            loader = 'landing';
+            commit();
+            log.push('land');
+          };
+          if (key === 'redirect') land();
+          else deferred = land;
+        }
       },
       close() {
         assert.ok(proof && tabs.at(-1) === tab);
@@ -85,7 +107,13 @@ async function scenario(key) {
         tabs.pop();
       },
       evaluate(fn, data) {
-        if (fn.name === 'flowIdle') return runInNewContext('(' + fn + ')()', context());
+        if (fn.name === 'flowIdle') {
+          if (key === 'split' && current === 'open') {
+            flow.readyState = count('idle') ? 'complete' : 'interactive';
+            log.push('idle');
+          }
+          return runInNewContext('(' + fn + ')()', context());
+        }
         const [action] = data;
         if (action === 'status') return runInNewContext('(' + fn + ')(data)', { ...context(), data });
         if (action === 'new') {
@@ -158,8 +186,15 @@ async function scenario(key) {
   };
   for (const action of ['open', 'status']) {
     const reply = await call(action);
+    if (!reply.ok) {
+      const retry = await call(action);
+      console.log(JSON.stringify({ key, action, first: reply.status, stage: reply.stage, retry: retry.status,
+        marker: existsSync(marker), lock: existsSync(lock), clicks: count('click'), diagnostic: reply.diagnostic }));
+      return { key, result: reply };
+    }
     assert.ok(reply.ok && reply.identityMatched && !reply.planVerified && !reply.finished, JSON.stringify(reply));
     assert.match(readFileSync(marker, 'utf8'), /^[a-f0-9]{64}:[a-f0-9]{64}$/);
+    if (action === 'open') log.push('checkpoint');
     assert.equal(count('open'), 0);
   }
   const result = await call('generate_image');
@@ -172,10 +207,14 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
+  if (['redirect', 'split', 'blank'].includes(key)) {
+    assert.equal(count('land'), 1);
+    assert.ok(log.indexOf('land') < log.indexOf('checkpoint') && log.indexOf('checkpoint') < log.indexOf('open'));
+  }
   assert.equal(result.submitted, !bad);
   assert.equal(next.status, bad ? 'SIGNED_IN' : 'COMPLETED');
   assert.ok(follow.finished && follow.identityMatched && follow.status === 'SIGNED_IN');

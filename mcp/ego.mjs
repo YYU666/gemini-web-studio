@@ -7,7 +7,7 @@ import { join, resolve, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { buildPromptWithContext, chatOptions } from './chrome-cdp.mjs';
 import { flowLease, flowName } from './ego-space.mjs';
-import { check } from './flow-browser.mjs';
+import { check, pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 
 const version = '0.6.5.30';
 const digest = '1e516a4efbe3af0b627e7d6964942ed44800a88dda52e6f8c05501ffd09b6d76';
@@ -124,10 +124,14 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
       }
     }
     const seconds = Math.min(600, Math.max(15, Number(args.timeoutSeconds) || 180));
-    const { result, spaceId, idle } = await invoke(file, request, (seconds + 100) * 1000);
+    const { result, spaceId, idle, idleDiagnostic } = await invoke(file, request, (seconds + 100) * 1000);
     base.connected = Number.isSafeInteger(spaceId);
     const { lockReceipt, ...payload } = result;
-    reply = { ...base, ...payload };
+    reply = publicPageResult({ ...base, ...payload });
+    if (pageDiagnostic(reply)) return reply;
+    if (reply.cleanupStatus) reply.cleanupDiagnostic = pageDiagnostic({
+      status: reply.cleanupStatus, diagnostic: reply.cleanupDiagnostic,
+    });
     if (site === 'flow' && action === 'generate_image' && result.ok) {
       try {
         const { settleGeneration } = await import('./flow.mjs');
@@ -141,24 +145,32 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     }
     if (result.ok && !['PARTIAL', 'PENDING'].includes(result.status) && base.connected) {
       if (!flow || idle === true) finish = { site, name, action: 'finish', spaceId };
-      else Object.assign(reply, { finished: false, finishStatus: 'EGO_SPACE_UNVERIFIED' });
+      else Object.assign(reply, { finished: false, finishStatus: 'EGO_SPACE_UNVERIFIED',
+        finishDiagnostic: pageDiagnostic({ diagnostic: idleDiagnostic }, 'EGO_SPACE_UNVERIFIED') });
     }
     return reply;
   } catch (err) {
     const unknown = writing && !!err.delivered;
-    return { ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', submitted: unknown,
-      submission: unknown ? 'unknown' : 'not_sent' };
+    return publicPageResult({ ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', diagnostic: pageDiagnostic(err),
+      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' });
   } finally {
     try {
       if (finish) {
         const end = await invoke(await cli(), finish, 20000);
         reply.finished = end.finished === true;
-        if (!reply.finished) reply.finishStatus = end.result?.status || 'EGO_FINISH_FAILED';
+        if (!reply.finished) {
+          reply.finishStatus = end.result?.status || 'EGO_FINISH_FAILED';
+          reply.finishDiagnostic = pageDiagnostic(end.result);
+        }
       }
-    } catch {
+    } catch (error) {
       reply.finished = false;
-      reply.finishStatus = 'EGO_FINISH_FAILED';
-    } finally { release?.(); }
+      reply.finishDiagnostic = pageDiagnostic(error);
+      reply.finishStatus = reply.finishDiagnostic ? error.status : 'EGO_FINISH_FAILED';
+    } finally {
+      if (flow && (reply?.finishDiagnostic || reply?.cleanupDiagnostic)) delete reply.url;
+      release?.();
+    }
     if (bundle) try { unlinkSync(bundle); } catch (e) {
       if (e.code !== 'ENOENT') process.stderr.write('[gemini-web-studio] ego bundle cleanup failed\n');
     }

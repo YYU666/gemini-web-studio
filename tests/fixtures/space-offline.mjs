@@ -25,7 +25,7 @@ const api = {
     assert.equal(n, name);
     assert.ok(!spaces.size);
     const id = ++creates;
-    let url;
+    let url = 'about:blank';
     loader = 'doc' + id;
     tabs = [{ label: 'p1', targetId: 'p1-test', openedBy: 'agent' }];
     const page = {

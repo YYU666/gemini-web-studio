@@ -2,7 +2,8 @@ import { createServer } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { check, FLOW_HOME, localText, plainDirectory } from './flow-browser.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { check, FLOW, FLOW_HOME, localText, plainDirectory } from './flow-browser.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 export const flowName = 'GWS-flow';
@@ -33,6 +34,7 @@ export function forgetSpace() {
 
 const pending = /^Page\.(frameScheduledNavigation|frameRequestedNavigation|frameStartedNavigating|frameStartedLoading)$/;
 const committed = /^Page\.(frameNavigated|navigatedWithinDocument|frameDetached|documentOpened)$/;
+const id = value => typeof value === 'string' && value.trim().length > 0;
 
 // Frame IDs are scoped to one Page, not to a TaskSpace. Never infer a child
 // from the destination alone: the main frame could navigate to that same URL.
@@ -40,7 +42,11 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
   const origin = new URL(href).origin;
   const children = new Map();
   let root, loader;
-  const id = value => typeof value === 'string' && value.trim().length > 0;
+  const phase = status === 'EGO_SPACE_UNVERIFIED' ? 'idle' : 'operation';
+  const rootDetails = { phase, frame: 'root' };
+  function details(e, key) {
+    return { phase, event: e?.method, frame: key === root ? 'root' : children.has(key) ? 'child' : 'unknown' };
+  }
   const trusted = url => {
     if (url === 'about:blank') return true;
     if (typeof url !== 'string' || !URL.canParse(url)) return false;
@@ -55,17 +61,18 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
   }
   function observe(tree) {
     const frame = tree?.frame;
-    check(id(frame?.id) && !frame.parentId && id(frame.loaderId) &&
-      frame.url + (frame.urlFragment || '') === href &&
-      (!root || (root === frame.id && loader === frame.loaderId)), status);
+    check(id(frame?.id) && !frame.parentId && id(frame.loaderId), status, 'ROOT_MISSING', rootDetails);
+    check(!root || root === frame.id, status, 'ROOT_CHANGED', rootDetails);
+    check(!root || loader === frame.loaderId, status, 'LOADER_CHANGED', rootDetails);
+    check(frame.url + (frame.urlFragment || '') === href, status, 'URL_CHANGED', rootDetails);
     root = frame.id;
     loader = frame.loaderId;
     function visit(node) {
       for (const child of node.childFrames || []) {
         const f = child.frame;
-        check(id(f?.id) && f.id !== root && f.parentId === node.frame.id, status);
+        check(id(f?.id) && f.id !== root && f.parentId === node.frame.id, status, 'FRAME_INVALID', { phase, frame: 'child' });
         if (trusted(f.url)) {
-          check(!children.has(f.id) || children.get(f.id) === f.parentId, status);
+          check(!children.has(f.id) || children.get(f.id) === f.parentId, status, 'FRAME_CONFLICT', { phase, frame: 'child' });
           children.set(f.id, f.parentId);
           visit(child);
         } else detach(f.id);
@@ -74,14 +81,15 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
     visit(tree);
   }
   function drain(events, pendingOnly = false) {
-    check(root && Array.isArray(events), status);
+    check(root && Array.isArray(events), status, 'EVENT_BATCH', { phase });
     for (const event of events) {
-      check(typeof event?.method === 'string', status);
+      check(typeof event?.method === 'string', status, 'EVENT_INVALID', { phase });
       const { method, params = event } = event;
       if (method === 'Page.frameAttached') {
         if (id(params?.frameId) && params.frameId !== root && parentKnown(params.parentFrameId)) {
           check(params.frameId !== params.parentFrameId &&
-            (!children.has(params.frameId) || children.get(params.frameId) === params.parentFrameId), status);
+            (!children.has(params.frameId) || children.get(params.frameId) === params.parentFrameId),
+          status, 'FRAME_CONFLICT', details(event, params.frameId));
           children.set(params.frameId, params.parentFrameId);
         }
         continue;
@@ -90,20 +98,24 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
       const full = method === 'Page.frameNavigated' || method === 'Page.documentOpened';
       const frame = full ? params?.frame : null;
       const key = full ? frame?.id : params?.frameId;
-      check(id(key) && key !== root, status);
+      const context = details(event, key);
+      check(id(key), status, 'FRAME_INVALID', context);
+      check(key !== root, status, pending.test(method) ? 'NAVIGATION_PENDING' : 'NAVIGATION_COMMITTED', context);
       check([params.frameId, params.frame?.id, event.frameId, event.frame?.id]
-        .every(value => value === undefined || value === key), status);
+        .every(value => value === undefined || value === key), status, 'FRAME_CONFLICT', context);
       if (full) {
-        check(parentKnown(frame.parentId) && frame.parentId !== key && trusted(frame.url) &&
-          (!children.has(key) || children.get(key) === frame.parentId), status);
+        check(parentKnown(frame.parentId) && frame.parentId !== key &&
+          (!children.has(key) || children.get(key) === frame.parentId), status, 'FRAME_CONFLICT', context);
+        check(trusted(frame.url), status, 'FRAME_DESTINATION', context);
         children.set(key, frame.parentId);
       }
-      check(children.has(key) && (params.url === undefined || trusted(params.url)), status);
+      check(children.has(key), status, 'FRAME_UNKNOWN', context);
+      check(params.url === undefined || trusted(params.url), status, 'FRAME_DESTINATION', context);
       if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
     }
   }
   function begin(events, destinations) {
-    check(Array.isArray(events), status);
+    check(Array.isArray(events), status, 'EVENT_BATCH', { phase });
     const committedAt = events.findLastIndex(e => {
       const params = e?.params ?? e;
       return e?.method === 'Page.frameNavigated' && params.frame?.id === root &&
@@ -114,21 +126,23 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
     if (destinations) {
       for (const [index, e] of events.entries()) {
         const params = e?.params ?? e;
-        check(typeof e?.method === 'string', status);
+        check(typeof e?.method === 'string' && params, status, 'EVENT_INVALID', { phase });
         const frame = params.frame;
         if (e.method === 'Page.frameNavigated' && !frame?.parentId) {
-          check(index === committedAt && frame.url + (frame.urlFragment || '') === href, status);
+          check(index === committedAt && frame.url + (frame.urlFragment || '') === href,
+            status, 'INITIAL_COMMIT', details(e, frame?.id));
         }
         if (params.frameId === root || frame?.id === root) {
           check((params.frameId === undefined || params.frameId === root) &&
             (frame === undefined || frame.id === root) && (e.frameId === undefined || e.frameId === root) &&
-            (e.frame === undefined || e.frame.id === root), status);
+            (e.frame === undefined || e.frame?.id === root), status, 'FRAME_CONFLICT', details(e, root));
           if (pending.test(e.method) && index < committedAt) {
             check((params.url === undefined || destinations.includes(params.url)) &&
-              (params.loaderId === undefined || params.loaderId === loader), status);
+              (params.loaderId === undefined || params.loaderId === loader), status, 'INITIAL_DESTINATION', details(e, root));
           }
           if (committed.test(e.method) && index !== committedAt) {
-            check(e.method === 'Page.navigatedWithinDocument' && params.url === href, status);
+            check(e.method === 'Page.navigatedWithinDocument' && params.url === href,
+              status, 'NAVIGATION_COMMITTED', details(e, root));
           }
         }
       }
@@ -142,9 +156,129 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
       else if (params?.frameId === root && e.method === 'Page.frameClearedScheduledNavigation') scheduled = false;
       else drain([e], true);
     }
-    check(!scheduled, status);
+    check(!scheduled, status, 'NAVIGATION_PENDING', { ...rootDetails, event: 'Page.frameScheduledNavigation' });
   }
   return { observe, drain, begin };
+}
+
+// Serialized for Page.evaluate. Return no DOM text or account identifiers.
+function flowIdle() {
+  const visible = el => el.getClientRects().length && el.checkVisibility({ opacityProperty: true });
+  const active = selector => [...document.querySelectorAll(selector)].filter(visible);
+  if (document.readyState !== 'complete' || !document.body) return 'LOADING';
+  if (document.hasFocus() && document.activeElement?.isContentEditable) return 'FOCUSED_EDITOR';
+  if (active('[role=dialog],[role=alertdialog],[role=progressbar],[aria-busy=true],progress,iframe,flow-reference-image,[data-reference-image]').length) return 'BUSY';
+  if (document.querySelector('input[type=file]')?.files?.length) return 'FILE_SELECTED';
+  if (active('textarea,input,[contenteditable=true]').some(el => (el.value || el.textContent || '').trim())) return 'DRAFT';
+  if (/sign in|log in|captcha|verify (you|your)|登录|登入|驗證您|验证您/i.test(document.body.innerText)) return 'AUTH_SCREEN';
+  const headers = active('button,[role=button],a').filter(el => /^Google (Account|帐号|帳戶|账号)/i.test(el.ariaLabel || ''));
+  if (headers.length !== 1) return 'ACCOUNT_HEADER';
+  if (location.pathname !== '/') return active('flow-prompt-box').length === 1 || 'PROMPT_BOX';
+  return active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) || 'NEW_PROJECT';
+}
+
+function requireIdle(idle, phase) {
+  check(idle === true, 'EGO_SPACE_UNVERIFIED', 'IDLE_CONDITION', { idle: idle || 'UNKNOWN', phase });
+}
+
+// Only the caller that just created p1 may enter this one-shot bootstrap.
+// No page action runs here. Consume each event in order, including events
+// preceding the last home commit. History cannot discharge a pending load.
+export async function bootstrapHome(scope) {
+  const p = scope.page;
+  const step = fn => scope.step(p, fn);
+  const home = FLOW + '/';
+  const blank = 'about:blank';
+  const status = 'PAGE_CHANGED';
+  const rootContext = { phase: 'bootstrap', frame: 'root' };
+  check(scope.fresh && !scope.document, status, 'INITIAL_PAGE', rootContext);
+  scope.fresh = false;
+  await step(() => p.cdp('Page.enable', {}));
+  const tree = async () => (await step(() => p.cdp('Page.getFrameTree', {})))?.frameTree;
+  const initial = (await tree())?.frame;
+  const root = initial?.id;
+  check(id(root) && !initial.parentId, status, 'ROOT_MISSING', rootContext);
+  const entry = await step(() => p.url());
+  check([blank, home].includes(entry) && initial.url === entry && !initial.urlFragment,
+    status, 'INITIAL_PAGE', rootContext);
+  const childEvents = [];
+  let started, scheduled, committedLoader, homeCommit = false;
+  function consume(events, beforeGoto = false) {
+    check(Array.isArray(events), status, 'EVENT_BATCH', rootContext);
+    let changed = false;
+    for (const event of events) {
+      const method = event?.method;
+      const params = event?.params ?? event;
+      check(typeof method === 'string', status, 'EVENT_INVALID', rootContext);
+      if (!pending.test(method) && !committed.test(method) &&
+          method !== 'Page.frameClearedScheduledNavigation' && method !== 'Page.frameAttached') continue;
+      const full = method === 'Page.frameNavigated' || method === 'Page.documentOpened';
+      const frame = params.frame;
+      const key = full ? frame?.id : params.frameId;
+      const context = { phase: 'bootstrap', frame: key === root ? 'root' : 'unknown', event: method };
+      check(id(key), status, 'FRAME_INVALID', context);
+      check([params.frameId, frame?.id, event.frameId, event.frame?.id].every(v => v === undefined || v === key),
+        status, 'FRAME_CONFLICT', context);
+      if (key !== root) {
+        check(!full || frame.parentId, status, 'ROOT_CHANGED', context);
+        childEvents.push(event);
+        continue;
+      }
+      changed = true;
+      const url = full ? frame.url : params.url;
+      const allowed = beforeGoto ? url === entry : url === home || url === FLOW ||
+        (url === blank && entry === blank && !homeCommit);
+      check(!frame?.parentId && !frame?.urlFragment &&
+        (allowed || (url === undefined && ['Page.frameStartedLoading', 'Page.frameClearedScheduledNavigation'].includes(method))),
+      status, 'INITIAL_DESTINATION', context);
+      if (method === 'Page.frameNavigated') {
+        check(id(frame.loaderId), status, 'INITIAL_COMMIT', context);
+        if (url !== blank) {
+          homeCommit = true;
+          committedLoader = frame.loaderId;
+        }
+        scheduled = started = undefined;
+      } else if (method === 'Page.frameClearedScheduledNavigation') scheduled = undefined;
+      else if (method === 'Page.frameScheduledNavigation') scheduled = method;
+      else if (pending.test(method)) started = method;
+      else check(method === 'Page.navigatedWithinDocument', status, 'NAVIGATION_COMMITTED', context);
+    }
+    return changed;
+  }
+  consume(await step(() => p.events()), true);
+  check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
+  await step(() => p.goto(FLOW));
+  await step(() => p.snapshot());
+  const deadline = Date.now() + 8000;
+  let candidate, observed, landed = false, idle;
+  for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt++) {
+    if (attempt) await sleep(150);
+    const snapshot = await tree();
+    const frame = snapshot?.frame;
+    check(frame?.id === root && !frame.parentId, status, 'ROOT_CHANGED', rootContext);
+    const href = await step(() => p.url());
+    check(!frame.urlFragment && [frame.url, href].every(url => url === home || (!landed && url === blank)),
+      status, 'INITIAL_DESTINATION', rootContext);
+    const changed = consume(await step(() => p.events()));
+    if (changed || started || scheduled) candidate = undefined;
+    if (href !== home || frame.url !== home || !id(frame.loaderId) || started || scheduled) continue;
+    landed = true;
+    // Snapshot and events can arrive in either order. A subsequent loader
+    // needs an explicit matching home commit, not merely the same URL.
+    observed ??= frame.loaderId;
+    if ((committedLoader ?? observed) !== frame.loaderId) { candidate = undefined; continue; }
+    idle = await step(() => p.evaluate(flowIdle));
+    if (candidate === frame.loaderId && (idle === true ||
+        !['LOADING', 'BUSY', 'ACCOUNT_HEADER', 'NEW_PROJECT'].includes(idle) || attempt === 24)) {
+      const fence = navigationFence(home);
+      fence.observe(snapshot);
+      fence.drain(childEvents);
+      return { fence, idle };
+    }
+    candidate = frame.loaderId;
+  }
+  check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
+  check(false, status, 'INITIAL_UNSTABLE', rootContext);
 }
 
 // Only a digest of the document and Space identity crosses rounds. Never
@@ -154,29 +288,18 @@ export async function idleDocument(scope) {
   let fence;
   const inspect = async () => {
     const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
-    const { id, loaderId, url } = frameTree.frame;
-    check(loaderId && /^https:\/\/flow\.google\.com\/(?:project\/[\w-]+\/?)?$/.test(url) &&
-      url === await scope.step(p, () => p.url()), 'EGO_SPACE_UNVERIFIED');
+    const { id, loaderId, url } = frameTree?.frame ?? {};
+    check(id && loaderId, 'EGO_SPACE_UNVERIFIED', 'ROOT_MISSING', { phase: 'idle', frame: 'root' });
+    check(/^https:\/\/flow\.google\.com\/(?:project\/[\w-]+\/?)?$/.test(url) &&
+      url === await scope.step(p, () => p.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED', { phase: 'idle', frame: 'root' });
     fence ??= navigationFence(url, 'EGO_SPACE_UNVERIFIED');
     fence.observe(frameTree);
     return digest([flowName, scope.id, id, loaderId, url]);
   };
   const before = await inspect();
-  const idle = await scope.step(p, () => p.evaluate(function flowIdle() {
-    const visible = el => el.getClientRects().length && el.checkVisibility({ opacityProperty: true });
-    const active = selector => [...document.querySelectorAll(selector)].filter(visible);
-    if (document.readyState !== 'complete' || !document.body ||
-        (document.hasFocus() && document.activeElement?.isContentEditable) ||
-        active('[role=dialog],[role=alertdialog],[role=progressbar],[aria-busy=true],progress,iframe,flow-reference-image,[data-reference-image]').length ||
-        document.querySelector('input[type=file]')?.files?.length ||
-        active('textarea,input,[contenteditable=true]').some(el => (el.value || el.textContent || '').trim()) ||
-        /sign in|log in|captcha|verify (you|your)|登录|登入|驗證您|验证您/i.test(document.body.innerText)) return false;
-    const headers = active('button,[role=button],a').filter(el => /^Google (Account|帐号|帳戶|账号)/i.test(el.ariaLabel || ''));
-    return headers.length === 1 && (location.pathname === '/' ?
-      active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) :
-      active('flow-prompt-box').length === 1);
-  }));
-  check(idle === true && before === await inspect(), 'EGO_SPACE_UNVERIFIED');
+  const idle = await scope.step(p, () => p.evaluate(flowIdle));
+  requireIdle(idle, 'idle');
+  check(before === await inspect(), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
   if (scope.document) await scope.document.verify();
   else fence.drain(await scope.step(p, () => p.events()));
   return before;
@@ -185,9 +308,9 @@ export async function idleDocument(scope) {
 export async function rememberIdle(scope) {
   const href = await scope.step(scope.page, () => scope.page.url());
   const expected = 'https://flow.google.com/' + (scope.project ? 'project/' + scope.project : '');
-  check(href === expected || (scope.project && href === expected + '/'), 'EGO_SPACE_UNVERIFIED');
+  check(href === expected || (scope.project && href === expected + '/'), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
   const hash = await idleDocument(scope);
-  check(href === await scope.step(scope.page, () => scope.page.url()), 'EGO_SPACE_UNVERIFIED');
+  check(href === await scope.step(scope.page, () => scope.page.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');
   plainDirectory(FLOW_HOME, true);
   mkdirSync(FLOW_HOME, { recursive: true });
   plainDirectory(FLOW_HOME);
@@ -198,13 +321,16 @@ export async function rememberIdle(scope) {
 
 export function knownSpace(id) {
   checkUnresolved();
-  const [identity, hash] = localText(marker).split(':');
-  check(identity === digest([flowName, id]), 'EGO_SPACE_UNVERIFIED');
+  const text = localText(marker);
+  check(text, 'EGO_SPACE_UNVERIFIED', 'MARKER_MISSING', { phase: 'resume' });
+  check(/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(text), 'EGO_SPACE_UNVERIFIED', 'MARKER_INVALID', { phase: 'resume' });
+  const [identity, hash] = text.split(':');
+  check(identity === digest([flowName, id]), 'EGO_SPACE_UNVERIFIED', 'SPACE_IDENTITY', { phase: 'resume' });
   return hash;
 }
 
 export async function verifyIdle(scope) {
   const hash = knownSpace(scope.id);
-  check(/^[a-f0-9]{64}$/.test(hash) && hash === await idleDocument(scope), 'EGO_SPACE_UNVERIFIED');
+  check(hash === await idleDocument(scope), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'resume' });
   checkUnresolved();
 }

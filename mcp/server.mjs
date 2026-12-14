@@ -10,6 +10,7 @@ import {
 } from './chrome-cdp.mjs';
 import { routeGemini } from './desktop.mjs';
 import { flowTools, prepareGeneration, runFlow } from './flow.mjs';
+import { pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -248,6 +249,7 @@ async function handleToolCall(name, args = {}, started) {
 }
 
 function toolResult(payload) {
+  payload = publicPageResult(payload);
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     isError: payload?.ok === false && !['AUTH_REQUIRED', 'VERIFICATION_REQUIRED', 'BREAK_REMINDER'].includes(payload?.status),
@@ -305,6 +307,7 @@ async function handleMessage(msg, serverVersion, started, generation) {
       error: { code: -32601, message: `Method not found: ${method}` },
     };
   } catch (err) {
+    if (pageDiagnostic(err)) return { jsonrpc: '2.0', id, result: toolResult(err) };
     return {
       jsonrpc: '2.0',
       id,

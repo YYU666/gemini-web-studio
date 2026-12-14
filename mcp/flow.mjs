@@ -2,7 +2,7 @@ import { appendFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { FLOW, FLOW_HOME, check, disconnectFlow, flowPage, localText, plainDirectory, pageOperation, openPlanProof } from './flow-browser.mjs';
+import { FLOW, FLOW_HOME, check, disconnectFlow, flowPage, localText, plainDirectory, pageOperation, openPlanProof, pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 import { DEFAULT_DIR, downloadOriginal, outputDirectory } from './flow-download.mjs';
 import { referenceInputs, stageReferences, uploadPaths } from './flow-references.mjs';
 import { flowUI } from './flow-ui.mjs';
@@ -205,7 +205,8 @@ export async function runOnce(action, args, {
       }
     }
     const status = await ui('status', ['LOADING', 'REACHABLE'], action === 'status' ? 1500 : 12000);
-    if (!generate) return { ...base, ...status, ...(ego && { planVerified: false }), ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false };
+    if (!generate) return publicPageResult({ ...base, ...status, ...(ego && { planVerified: false }),
+      ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false });
     check(status.status === 'SIGNED_IN', status.status);
     async function perform(step, wait, limit) {
       const result = await ui(step, wait, limit);
@@ -352,10 +353,11 @@ export async function runOnce(action, args, {
         }
       } catch (cleanup) {
         base.cleanupStatus = cleanup.status || 'EGO_CLEANUP_FAILED';
+        base.cleanupDiagnostic = pageDiagnostic(cleanup);
       }
     }
-    return { ...base, ok: false, status: err.status || 'FLOW_ERROR', stage, submission,
-      submitted: submission !== 'not_sent', retryAutomatically: false };
+    return publicPageResult({ ...base, ok: false, status: err.status || 'FLOW_ERROR', diagnostic: pageDiagnostic(err),
+      stage, submission, submitted: submission !== 'not_sent', retryAutomatically: false });
   } finally {
     await operation?.dispose().catch(() => {});
     if (!ego) await proof?.close().catch(() => {});

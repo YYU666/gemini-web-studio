@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
 import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
 import { resolveNotesDir, todayStr } from './archive.mjs';
-import { check, FLOW, pageOperation, plainDirectory } from './flow-browser.mjs';
+import { check, FLOW, pageDiagnostic, pageOperation, plainDirectory } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
-import { checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
+import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
@@ -53,7 +53,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       check(task.ownership === 'agent' && list[0].ownership === 'agent', 'EGO_USER_CONTROL');
       const tabs = await task.tabs();
       check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
-        tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED');
+        tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED', 'TAB_SET');
       if (flow) {
         const tab = tabs.find(t => t.label === page.label);
         check(new Set(tabs.map(t => t.label)).size === labels.size &&
@@ -73,7 +73,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   }
   await guard(page);
   const scope = {
-    id, page, guard,
+    id, page, guard, fresh: flow && !resume,
     async step(p, fn) {
       await guard(p);
       try { return await fn(); }
@@ -85,13 +85,13 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
     async proofPage() {
       const p = await scope.step(page, () => task.newPage());
       check(p && p !== page && typeof p.label === 'string' && p.label.trim() &&
-        !labels.has(p.label) && labels.size === 1, 'EGO_PAGE_CHANGED');
+        !labels.has(p.label) && labels.size === 1, 'EGO_PAGE_CHANGED', 'PROOF_HANDLE');
       labels.set(p.label, p);
       await guard(p);
       return p;
     },
     async closeProof(p) {
-      check(p !== page && labels.get(p.label) === p, 'EGO_PAGE_CHANGED');
+      check(p !== page && labels.get(p.label) === p, 'EGO_PAGE_CHANGED', 'PROOF_HANDLE');
       await scope.step(p, () => p.close());
       targets.delete(p);
       labels.delete(p.label);
@@ -117,8 +117,8 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
 async function siteCheck(scope, p, origin, exact = false) {
   const url = new URL(await scope.step(p, () => p.url()));
   if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
-  check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED');
-  if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED');
+  check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED', 'SITE_CHANGED');
+  if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
   return exact ? url.href : url.origin + url.pathname;
 }
 
@@ -127,18 +127,19 @@ async function watchDocument(scope, p, initial, destinations) {
   // Begin after the expected goto / new-project commit. Pending main-frame
   // loads in the initial batch must not disappear with that transition.
   const prior = await scope.step(p, () => p.events());
-  const snapshot = async () => {
-    await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
-  };
-  await snapshot();
+  await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
   fence.begin(prior, destinations);
+  return pinnedDocument(scope, p, initial, fence);
+}
+
+function pinnedDocument(scope, p, initial, fence) {
   // A failed drain is terminal, even when a CDP object disposal catches it.
   const drain = () => scope.step(p, async () => fence.drain(await p.events()));
   return {
     drain, initial,
     async verify() {
-      await snapshot();
-      await scope.step(p, async () => check(await p.url() === initial, 'PAGE_CHANGED'));
+      await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
+      await scope.step(p, async () => check(await p.url() === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
       await drain();
     },
   };
@@ -151,13 +152,13 @@ async function operation(scope, p, origin, fn, watched) {
   const step = f => scope.step(p, f);
   const initial = await siteCheck(scope, p, origin, true);
   const navigation = watched ?? await watchDocument(scope, p, initial);
-  check(initial === navigation.initial, 'PAGE_CHANGED');
+  check(initial === navigation.initial, 'PAGE_CHANGED', 'URL_CHANGED');
   if (watched) await navigation.verify();
   adapter.send = async (method, data, timeout = 8000) => {
     const upload = method === 'DOM.setFileInputFiles' && origin === FLOW && p === scope.page && fn === flowUI;
     check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
     if (method === 'Page.enable' && watched) return {}; // Enabled before the owned goto.
-    check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED');
+    check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED', 'URL_CHANGED');
     if (origin === FLOW && data.arguments?.[0]?.value === 'verify' && scope.proofNavigation) {
       // The verify callback may click the panel's Close button.
       await Promise.all([navigation.verify(), scope.proofNavigation.verify()]);
@@ -182,7 +183,7 @@ async function openProof(scope, account, flowDocument) {
   await flowDocument?.verify();
   const p = await scope.proofPage();
   if (flowDocument) {
-    check(await scope.step(p, () => p.url()) === 'about:blank', 'EGO_PAGE_CHANGED');
+    check(await scope.step(p, () => p.url()) === 'about:blank', 'EGO_PAGE_CHANGED', 'INITIAL_PAGE');
     await scope.step(p, () => p.cdp('Page.enable', {}));
   }
   await scope.step(p, () => p.goto(one + '/'));
@@ -275,7 +276,7 @@ export function flowRuntime(scope) {
       scope.document = await watchDocument(scope, p, href, [href]);
       creating = false;
     }
-    check(scope.document, 'PAGE_CHANGED');
+    check(scope.document, 'PAGE_CHANGED', 'UNEXPECTED_DOCUMENT');
     return scope.document;
   }
   const step = async fn => {
@@ -295,10 +296,14 @@ export function flowRuntime(scope) {
       },
     },
     async ui(action, state) {
+      if (scope.idleError && action !== 'status') throw scope.idleError;
       if (action === 'new') await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
       const result = await step(() => p.evaluate(flowUI, [action, state]));
       if (action === 'new' && result.status === 'OK') creating = true;
-      if (action === 'status') await scope.document.verify();
+      if (action === 'status') {
+        await (scope.document ?? scope.readOnly).verify();
+        if (scope.idleError && state.preparing && result.status === 'SIGNED_IN') throw scope.idleError;
+      }
       if (action === 'project' && result.status === 'OK') {
         const { initial: href } = await currentDocument();
         const expected = FLOW + '/project/' + result.project;
@@ -328,6 +333,26 @@ export function flowRuntime(scope) {
   return {
     ego: true,
     async connect(action) {
+      if (scope.fresh) {
+        const { fence, idle } = await bootstrapHome(scope);
+        const document = pinnedDocument(scope, p, FLOW + '/', fence);
+        await document.verify();
+        if (idle !== true) {
+          // Report a login or quota screen without allowing any page action,
+          // creating a checkpoint or authorizing a later round.
+          scope.readOnly = document;
+          scope.idleError = Object.assign(Error('EGO_SPACE_UNVERIFIED'), { status: 'EGO_SPACE_UNVERIFIED',
+            diagnostic: pageDiagnostic({ status: 'EGO_SPACE_UNVERIFIED',
+              diagnostic: { phase: 'bootstrap', reason: 'IDLE_CONDITION', idle: idle || 'UNKNOWN' } }) });
+          return session;
+        }
+        scope.document = document;
+        await rememberIdle(scope);
+        // Generation already holds its own reservation. Never bypass a lock
+        // when reusing a Space, even when the previous call was read-only.
+        if (action !== 'generate_image') await verifyIdle(scope);
+        return session;
+      }
       // Subscribe before navigating. A startup batch is evaluated against
       // the committed home once, never drained as if it followed status.
       if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
@@ -336,7 +361,7 @@ export function flowRuntime(scope) {
       scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
       // A crashed read-only round can resume only on this same empty home.
       // Active generation remains fenced by generation.lock.
-      try { await rememberIdle(scope); } catch { /* manual or still loading */ }
+      await rememberIdle(scope);
       return session;
     },
     download: (_, dir, ratio, click, deadline) => capture(scope, dir, click, deadline - Date.now(),
@@ -412,7 +437,7 @@ async function web(scope, request, receipt) {
   let chat;
   const step = async fn => {
     const current = await siteCheck(scope, p, gemini, true);
-    if (chat && !receipt.submitted) check(current === chat.initial, 'PAGE_CHANGED');
+    if (chat && !receipt.submitted) check(current === chat.initial, 'PAGE_CHANGED', 'URL_CHANGED');
     return scope.step(p, fn);
   };
   const evaluate = (fn, value) => step(() => p.evaluate(fn, value));
@@ -470,7 +495,7 @@ async function web(scope, request, receipt) {
     await scope.step(p, () => p.cdp('Page.enable', {}));
     const initial = await siteCheck(scope, p, gemini, true);
     const current = new URL(initial);
-    check(current.origin + current.pathname === href, 'PAGE_CHANGED');
+    check(current.origin + current.pathname === href, 'PAGE_CHANGED', 'URL_CHANGED');
     chat = await watchDocument(scope, p, initial);
   }
   const status = await identity();
@@ -513,18 +538,27 @@ export async function execute(api, request) {
         !result.submitted && result.submission === 'not_sent' && scope.document.initial === FLOW + '/') {
       // Preserve only the original checkpoint, after the lock is released.
       try { await verifyIdle(scope); recovered = true; }
-      catch (error) { result.cleanupStatus = error.status || 'EGO_SPACE_UNVERIFIED'; }
+      catch (error) {
+        result.cleanupStatus = error.status || 'EGO_SPACE_UNVERIFIED';
+        result.cleanupDiagnostic = pageDiagnostic(error, result.cleanupStatus);
+      }
     }
     if (request.site === 'flow' && !result.ok && !readOnlyQuota && !recovered && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
       try { forgetSpace(); } catch { /* preserve the business response */ }
     }
     if (request.site === 'flow' && result.ok) {
-      try { await rememberIdle(scope); reply.idle = true; }
-      catch { reply.idle = false; } // Never obscure a successful submission.
+      try {
+        if (scope.idleError) throw scope.idleError;
+        await rememberIdle(scope);
+        reply.idle = true;
+      } catch (error) {
+        reply.idle = false; // Never obscure a successful submission.
+        reply.idleDiagnostic = pageDiagnostic(error, 'EGO_SPACE_UNVERIFIED');
+      }
     }
     return reply;
   } catch (err) {
-    return { spaceId: scope?.id, result: { ok: false, status: err.status || 'EGO_STOPPED',
+    return { spaceId: scope?.id, result: { ok: false, status: err.status || 'EGO_STOPPED', diagnostic: pageDiagnostic(err),
       submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' } };
   } finally { release?.(); }
 }

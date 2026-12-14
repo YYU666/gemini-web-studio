@@ -16,8 +16,63 @@ const shared = Object.freeze({
 });
 const same = (a, b) => relative(a, b) === '';
 
-export function check(value, status = 'ISOLATION_UNVERIFIED') {
-  if (!value) throw Object.assign(new Error(status), { status });
+// These are the only values allowed in a public navigation diagnostic.
+// Rebuild it at each transport boundary, never spread a Page/CDP exception.
+const reasons = new Set([
+  'INITIAL_PAGE', 'INITIAL_DESTINATION', 'INITIAL_COMMIT', 'INITIAL_UNSTABLE',
+  'ROOT_MISSING', 'ROOT_CHANGED', 'LOADER_CHANGED', 'URL_CHANGED', 'SITE_CHANGED',
+  'FRAME_INVALID', 'FRAME_CONFLICT', 'FRAME_UNKNOWN', 'FRAME_DESTINATION',
+  'EVENT_INVALID', 'EVENT_BATCH', 'NAVIGATION_PENDING', 'NAVIGATION_COMMITTED',
+  'MARKER_MISSING', 'MARKER_INVALID', 'SPACE_IDENTITY', 'DOCUMENT_IDENTITY',
+  'IDLE_CONDITION', 'IDLE_UNVERIFIED', 'OPERATION_INVALID', 'TARGET_CHANGED',
+  'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT',
+]);
+const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'FILE_SELECTED', 'DRAFT',
+  'AUTH_SCREEN', 'ACCOUNT_HEADER', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
+const pageEvents = new Set(['frameScheduledNavigation', 'frameRequestedNavigation', 'frameStartedNavigating',
+  'frameStartedLoading', 'frameNavigated', 'navigatedWithinDocument', 'frameDetached', 'documentOpened',
+  'frameAttached', 'frameClearedScheduledNavigation'].map(name => 'Page.' + name));
+export function pageDiagnostic(error, status = error?.status) {
+  if (!['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED', 'EGO_PAGE_CHANGED'].includes(status)) return undefined;
+  const d = error?.diagnostic;
+  const reason = reasons.has(d?.reason) ? d.reason : status === 'EGO_SPACE_UNVERIFIED' ? 'IDLE_UNVERIFIED' :
+    status === 'EGO_PAGE_CHANGED' ? 'TARGET_CHANGED' : 'OPERATION_INVALID';
+  return { reason,
+    ...(pageEvents.has(d?.event) && { event: d.event }),
+    ...(['root', 'child', 'unknown'].includes(d?.frame) && { frame: d.frame }),
+    ...(idleConditions.has(d?.idle) && { idle: d.idle }),
+    ...(['bootstrap', 'operation', 'idle', 'resume', 'finish'].includes(d?.phase) && { phase: d.phase }),
+  };
+}
+
+// Error payloads can originate in an evaluated page or a serialized ego
+// round. Restrict their public shape as well as the nested diagnostic.
+const stages = new Set(['validate', 'connect', 'status', 'account', 'verify', 'new', 'project', 'sidebar',
+  'standard', 'settings', 'image', 'resolution', 'count', 'ratio', 'choose', 'check', 'references',
+  'referenceInput', 'insert', 'submit', 'result', 'info', 'details', 'more', 'download', 'original']);
+export function publicPageResult(result) {
+  const diagnostic = pageDiagnostic(result);
+  if (!diagnostic) return result;
+  const safe = { ok: false, status: result.status, diagnostic, retryAutomatically: false };
+  if (stages.has(result.stage)) safe.stage = result.stage;
+  if (['ego-flow', 'ego-gemini', 'flow-chrome'].includes(result.backend)) safe.backend = result.backend;
+  if (['ego', 'chrome'].includes(result.target)) safe.target = result.target;
+  if (['not_sent', 'unknown', 'confirmed'].includes(result.submission)) safe.submission = result.submission;
+  for (const key of ['submitted', 'connected', 'running', 'launched']) {
+    if (typeof result[key] === 'boolean') safe[key] = result[key];
+  }
+  if (result.cleanupStatus) {
+    const cleanup = pageDiagnostic({ status: result.cleanupStatus, diagnostic: result.cleanupDiagnostic });
+    safe.cleanupStatus = cleanup ? result.cleanupStatus : 'EGO_CLEANUP_FAILED';
+    if (cleanup) safe.cleanupDiagnostic = cleanup;
+  }
+  return safe;
+}
+
+export function check(value, status = 'ISOLATION_UNVERIFIED', reason, fields) {
+  if (value) return;
+  const diagnostic = pageDiagnostic({ status, diagnostic: { reason, ...fields } });
+  throw Object.assign(new Error(status), { status, ...(diagnostic && { diagnostic }) });
 }
 
 export function plainDirectory(path, missing = false) {
@@ -147,12 +202,14 @@ export async function disconnectFlow(session) {
 // Keep element references in a CDP object handle, never in DOM attributes,
 // page globals, cookies or local storage. Navigation destroys the handle.
 export async function pageOperation(page, fn) {
-  let invalid = false, objectId;
-  const invalidate = () => { invalid = true; };
+  let invalid = false, objectId, event;
+  const invalidate = method => { invalid = true; event ??= method; };
   const events = ['frameNavigated', 'navigatedWithinDocument', 'frameStartedNavigating', 'frameScheduledNavigation',
     'frameRequestedNavigation', 'frameStartedLoading', 'frameDetached', 'documentOpened'];
-  for (const name of events) page.on('Page.' + name, invalidate);
-  const detach = () => { for (const name of events) page.off('Page.' + name, invalidate); };
+  const listeners = events.map(name => ['Page.' + name, () => invalidate('Page.' + name)]);
+  for (const [name, listener] of listeners) page.on(name, listener);
+  const detach = () => { for (const [name, listener] of listeners) page.off(name, listener); };
+  const valid = value => check(value, 'PAGE_CHANGED', 'OPERATION_INVALID', { phase: 'operation', event });
   try {
     await page.send('Page.enable', {});
     ({ result: { objectId } } = await page.send('Runtime.evaluate', { expression: '({})' }));
@@ -162,12 +219,12 @@ export async function pageOperation(page, fn) {
     throw error;
   }
   const invoke = async (args, timeout = 8000) => {
-    check(!invalid, 'PAGE_CHANGED');
+    valid(!invalid);
     const reply = await page.send('Runtime.callFunctionOn', {
       objectId, functionDeclaration: 'function(...args){return (' + fn.toString() + ')(...args,this)}',
       arguments: args.map(value => ({ value })), returnByValue: true, awaitPromise: true,
     }, timeout);
-    check(!invalid, 'PAGE_CHANGED');
+    valid(!invalid);
     check(!reply.exceptionDetails, 'CONTROL_UNAVAILABLE');
     return reply.result.value;
   };
@@ -175,7 +232,7 @@ export async function pageOperation(page, fn) {
   // Return a handle to the pinned input itself. Never query a document-wide
   // selector in CDP or interpolate filenames into page JavaScript.
   invoke.upload = async (files, remaining, validate) => {
-    check(invoke.valid(), 'PAGE_CHANGED');
+    valid(invoke.valid());
     const reply = await page.send('Runtime.callFunctionOn', {
       objectId, functionDeclaration: 'function(){return this.reference?.ready() ? this.reference.input : null}',
       returnByValue: false,
@@ -183,10 +240,10 @@ export async function pageOperation(page, fn) {
     const input = reply.result?.objectId;
     check(!reply.exceptionDetails && input && reply.result.subtype === 'node', 'REFERENCE_UNVERIFIED');
     try {
-      check(invoke.valid(), 'PAGE_CHANGED');
+      valid(invoke.valid());
       validate();
       await page.send('DOM.setFileInputFiles', { objectId: input, files }, remaining());
-      check(invoke.valid(), 'PAGE_CHANGED');
+      valid(invoke.valid());
     } finally {
       await page.send('Runtime.releaseObject', { objectId: input }, 1500).catch(() => {});
     }
