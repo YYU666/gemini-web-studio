@@ -61,7 +61,7 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    const background = !proof && ['ntp-child', 'ntp-empty'].includes(key);
+    const background = !proof && ['ntp-child', 'ntp-empty', 'ntp-detach'].includes(key);
     const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
@@ -93,7 +93,13 @@ async function scenario(key) {
           log.push('goto');
           queue.push({ method: 'Page.frameStartedNavigating', params: { frameId: frame().id, url: href, loaderId: loader } },
             { method: 'Page.frameNavigated', params: { frame: { ...child, url: childURL } } });
-          deferred = () => { commit(); log.push('land'); };
+          deferred = () => {
+            commit();
+            log.push('land');
+            // Synthetic late teardown. The isolated SDK control saw no detach.
+            if (key === 'ntp-detach') queue.push({ method: 'Page.frameDetached',
+              params: { frameId: child.id, reason: 'remove' } });
+          };
         } else if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
           const home = href;
           if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
@@ -233,12 +239,12 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
-  if (['ntp-child', 'ntp-empty'].includes(key)) assert.deepEqual(log.slice(0, 4), ['background', 'goto', 'land', 'checkpoint']);
-  if (['redirect', 'split', 'blank', 'newtab', 'ntp-child', 'ntp-empty'].includes(key)) {
+  if (key.startsWith('ntp-')) assert.deepEqual(log.slice(0, 4), ['background', 'goto', 'land', 'checkpoint']);
+  if (['redirect', 'split', 'blank', 'newtab'].includes(key) || key.startsWith('ntp-')) {
     assert.equal(count('land'), 1);
     assert.ok(log.indexOf('land') < log.indexOf('checkpoint') && log.indexOf('checkpoint') < log.indexOf('open'));
   }

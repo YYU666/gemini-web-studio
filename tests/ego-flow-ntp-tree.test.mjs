@@ -137,14 +137,23 @@ test('a loaded background cannot request an external URL under its trusted ID', 
 });
 
 for (const url of [background, bar]) test('Flow rejects the old ' + (url === bar ? 'bar' : 'background') +
-  ' URL after root commit and explicit reattachment', async t => {
-  const attach = event('frameAttached', { frameId: id, parentFrameId: root });
+  ' URL after root commit on a freshly attached child', async t => {
+  const attach = event('frameAttached', { frameId: 'fresh', parentFrameId: root });
   // Distinct methods ensure that rejecting the earlier legal commit cannot pass.
   const old = url === bar ? { ...one, id } : image;
   const d = await run(t, [node({ ...empty, name: old.name })], {
-    during: [commit(old), commit(flow), attach, request(url)],
+    during: [commit(old), commit(flow), attach, event('frameRequestedNavigation', { frameId: 'fresh', url })],
   });
   assert.deepEqual([d.reason, d.frame, d.event], ['FRAME_DESTINATION', 'child', 'Page.frameRequestedNavigation']);
+});
+
+for (const url of [background, bar]) test('R7 denies reattachment before the old ' +
+  (url === bar ? 'bar' : 'background') + ' can navigate', async t => {
+  const old = url === bar ? { ...one, id } : image;
+  const d = await run(t, [node({ ...empty, name: old.name })], {
+    during: [commit(old), commit(flow), event('frameAttached', { frameId: id, parentFrameId: root }), request(url)],
+  });
+  assert.deepEqual([d.reason, d.frameState, d.event], ['FRAME_UNKNOWN', 'retired', 'Page.frameAttached']);
 });
 
 test('frameKind cannot relay arbitrary strings, URLs, identifiers or nested fields', async () => {

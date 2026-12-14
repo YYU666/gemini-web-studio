@@ -57,9 +57,29 @@ function frameKind(url) {
   return 'other_internal';
 }
 
+function validateDetach(event, key, parent, details) {
+  const params = event.params ?? event;
+  check(['remove', 'swap'].includes(params.reason) && [params, event].every(source =>
+    (source.reason === undefined || source.reason === params.reason) &&
+    [source.frameId, source.id].every(value => value === undefined || value === key) &&
+    [source.parentFrameId, source.parentId].every(value => value === undefined || value === parent) &&
+    source.frame === undefined && source.url === undefined && source.urlFragment === undefined &&
+    source.loaderId === undefined && source.unreachableUrl === undefined),
+  'PAGE_CHANGED', 'FRAME_CONFLICT', details);
+}
+
+function checkRetired(tree, retired, phase) {
+  if (!retired?.size) return;
+  for (const node of tree.childFrames || []) {
+    check(!retired.has(node.frame?.id) && !retired.has(node.frame?.parentId), 'PAGE_CHANGED', 'FRAME_UNKNOWN',
+      { phase, frame: 'unknown', frameState: 'retired' });
+    checkRetired(node, retired, phase);
+  }
+}
+
 // Frame IDs are scoped to one Page, not to a TaskSpace. Never infer a child
 // from the destination alone: the main frame could navigate to that same URL.
-export function navigationFence(href, status = 'PAGE_CHANGED') {
+export function navigationFence(href, status = 'PAGE_CHANGED', retired) {
   const origin = new URL(href).origin;
   const children = new Map();
   let root, loader;
@@ -88,6 +108,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
     check(frame.url + (frame.urlFragment || '') === href, status, 'URL_CHANGED', rootDetails);
     root = frame.id;
     loader = frame.loaderId;
+    checkRetired(tree, retired, phase);
     function visit(node) {
       for (const child of node.childFrames || []) {
         const f = child.frame;
@@ -106,6 +127,12 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
     for (const event of events) {
       check(typeof event?.method === 'string', status, 'EVENT_INVALID', { phase });
       const { method, params = event } = event;
+      if (retired && (pending.test(method) || committed.test(method) || method === 'Page.frameAttached')) {
+        const reused = [params, event].some(source =>
+          [source?.frameId, source?.frame?.id, source?.parentFrameId, source?.parentId, source?.frame?.parentId]
+            .some(key => retired.has(key)));
+        check(!reused, status, 'FRAME_UNKNOWN', { phase, frame: 'unknown', event: method, frameState: 'retired' });
+      }
       if (method === 'Page.frameAttached') {
         if (id(params?.frameId) && params.frameId !== root && parentKnown(params.parentFrameId)) {
           check(params.frameId !== params.parentFrameId &&
@@ -217,12 +244,16 @@ function idleFailure(idle, phase) {
 
 // Native new-tab frames can still be navigating when goto starts.
 // Only the outgoing document can use the Chrome destinations.
-// Retain retired IDs solely to require explicit reattachment after a commit.
+// A revoked NTP frame may still owe one detach. Its ID can never be
+// registered as a live child again, even with an explicit attachment.
 function bootstrapChildren(root, loader) {
   const parents = new Map();
   const seen = new Set();
   const slots = new Set();
   const late = new Set();
+  const teardown = new Map();
+  const consumed = new Set();
+  let retired;
   let sampled = false;
   const valid = kind => ['about_blank', 'ntp_background', 'ntp_one_google_bar'].includes(kind);
   const context = { phase: 'bootstrap', frame: 'child' };
@@ -240,6 +271,9 @@ function bootstrapChildren(root, loader) {
     seen.add(key);
   }
   function detach(key) {
+    // Descendants lose all navigation rights with their parent, but
+    // Chromium can report their individual removals later.
+    if (!retired && !late.has(key)) teardown.set(key, parents.get(key));
     parents.delete(key);
     slots.delete(key);
     for (const [child, parent] of parents) if (parent === key) detach(child);
@@ -268,11 +302,23 @@ function bootstrapChildren(root, loader) {
     const { method, params = event } = event;
     const details = { ...context, event: method };
     const frame = params.frame;
-    if (method !== 'Page.frameAttached' && seen.has(key)) {
-      check(parents.has(key) && (!late.has(key) || full), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+    const unknown = { ...details, frame: 'unknown', frameState: consumed.has(key) ? 'consumed' :
+      late.has(key) ? 'unconfirmed' : seen.has(key) ? 'retired' : 'unseen' };
+    if (method === 'Page.frameDetached' && (!onFlow || teardown.has(key))) {
+      const parent = teardown.get(key) ?? parents.get(key);
+      check(parent && !late.has(key) && !late.has(parent), 'PAGE_CHANGED', 'FRAME_UNKNOWN', unknown);
+      validateDetach(event, key, parent, details);
+      if (parents.has(key)) detach(key);
+      teardown.delete(key);
+      consumed.add(key);
+      return true;
+    }
+    if (seen.has(key) && (method !== 'Page.frameAttached' || !onFlow || retired.has(key))) {
+      check(parents.has(key) && (!late.has(key) || full || method === 'Page.frameAttached'),
+        'PAGE_CHANGED', 'FRAME_UNKNOWN', unknown);
     }
     const parent = full ? frame.parentId : method === 'Page.frameAttached' ? params.parentFrameId : parents.get(key);
-    check(parent && !late.has(parent), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+    check(parent && !late.has(parent), 'PAGE_CHANGED', 'FRAME_UNKNOWN', unknown);
     check([params.parentFrameId, params.parentId, frame?.parentId, event.parentFrameId, event.parentId, event.frame?.parentId]
       .every(value => value === undefined || value === parent), 'PAGE_CHANGED', 'FRAME_CONFLICT', details);
     attach(key, parent, details);
@@ -292,11 +338,39 @@ function bootstrapChildren(root, loader) {
     if (full) slots.delete(key);
     if (method === 'Page.frameDetached') detach(key);
   }
-  return { loader, observe, consume, drained: () => late.clear(), retire() {
+  function retire() {
+    // Only the first home commit can carry over NTP teardown. A second
+    // commit ends that window. Never retire Flow children as NTP children.
+    if (retired) teardown.clear();
+    else {
+      for (const [key, parent] of parents) if (!late.has(key)) teardown.set(key, parent);
+      retired = new Set(seen);
+    }
     parents.clear();
     slots.clear();
     late.clear();
-  } };
+    return retired;
+  }
+  function handoff(fence) {
+    // The final bootstrap snapshot and the first pinned verification
+    // straddle one queue boundary. Expire even on an empty first drain.
+    if (!teardown.size) return fence;
+    let remaining = teardown;
+    return { ...fence, drain(events) {
+      const once = remaining;
+      remaining = undefined;
+      if (!once || !Array.isArray(events)) return fence.drain(events);
+      for (const event of events) {
+        const key = (event?.params ?? event)?.frameId;
+        if (event?.method === 'Page.frameDetached' && once.has(key)) {
+          validateDetach(event, key, once.get(key), { event: event.method, frame: 'child', phase: 'operation' });
+          once.delete(key);
+        } else fence.drain([event]);
+      }
+    } };
+  }
+  return { loader, observe, consume, drained: () => late.clear(), retire, handoff,
+    checkLanding: tree => checkRetired(tree, retired ?? seen, 'bootstrap') };
 }
 
 // Only the caller that just created p1 may enter this one-shot bootstrap.
@@ -342,12 +416,12 @@ export async function bootstrapHome(scope) {
         status, 'FRAME_CONFLICT', context);
       if (key !== root) {
         check(!full || frame.parentId, status, 'ROOT_CHANGED', context);
-        lineage?.consume(event, key, full, homeCommit);
+        const cleaned = lineage?.consume(event, key, full, homeCommit);
         if (lineage && !homeCommit) {
           // A Flow snapshot may precede delivery of the commit event.
           // Never grant trust on a guessed boundary between documents.
           if (!beforeGoto) needHomeCommit = true;
-        } else {
+        } else if (!cleaned) {
           childEvents.push(event);
           if (flowFence) verifyChildren(flowFence);
         }
@@ -377,8 +451,7 @@ export async function bootstrapHome(scope) {
           if (lineage) {
             // Process the next child against this commit, even in the same
             // batch. A later frame tree cannot vouch for an earlier event.
-            lineage.retire();
-            flowFence = navigationFence(home);
+            flowFence = navigationFence(home, status, lineage.retire());
             flowFence.observe({ frame: { ...frame, url: home } });
           }
           homeCommit = true;
@@ -477,6 +550,7 @@ export async function bootstrapHome(scope) {
       status, 'INITIAL_DESTINATION', rootContext);
     if (outgoing) lineage.observe(snapshot);
     const changed = consume(await step(() => p.events()));
+    if (frame.url === home) lineage?.checkLanding(snapshot);
     if (changed || started || scheduled) candidate = undefined;
     if (href !== home || frame.url !== home || !id(frame.loaderId) || started || scheduled) continue;
     landed = true;
@@ -489,10 +563,11 @@ export async function bootstrapHome(scope) {
     check(idle !== 'ACCOUNT_MISMATCH', 'ACCOUNT_MISMATCH');
     if (candidate === frame.loaderId && (idle === true ||
         !['LOADING', 'BUSY', 'ACCOUNT_HEADER', 'NEW_PROJECT'].includes(idle) || attempt === 24)) {
-      const fence = flowFence ?? navigationFence(home);
+      const fence = flowFence ?? navigationFence(home, status, lineage?.retire());
       fence.observe(snapshot);
       verifyChildren(fence);
-      return { fence, idleError: idleFailure(scope.account ? idle : 'BINDING_REQUIRED', 'bootstrap') };
+      return { fence: flowFence ? lineage.handoff(fence) : fence,
+        idleError: idleFailure(scope.account ? idle : 'BINDING_REQUIRED', 'bootstrap') };
     }
     candidate = frame.loaderId;
   }

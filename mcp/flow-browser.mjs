@@ -55,6 +55,8 @@ export function pageDiagnostic(error, status = error?.status) {
   return { reason,
     ...(reason === 'INITIAL_PAGE' && { entryKind: entryKinds.has(d?.entryKind) ? d.entryKind : 'unknown' }),
     ...(reason === 'FRAME_DESTINATION' && { frameKind: frameKinds.has(d?.frameKind) ? d.frameKind : 'unknown' }),
+    ...(reason === 'FRAME_UNKNOWN' && ['unseen', 'unconfirmed', 'retired', 'consumed'].includes(d?.frameState) &&
+      { frameState: d.frameState }),
     ...(pageEvents.has(d?.event) && { event: d.event }),
     ...(['root', 'child', 'unknown'].includes(d?.frame) && { frame: d.frame }),
     ...(idleConditions.has(d?.idle) && { idle: d.idle }),
