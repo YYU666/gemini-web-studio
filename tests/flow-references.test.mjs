@@ -21,6 +21,7 @@ function fixture(t) {
 }
 
 test('schema, malformed input, network/device/stream paths and credit overrides stop before routing', async () => {
+  assert.ok(!Object.hasOwn(flowTools[2].inputSchema.properties, 'maxPlanCredits'));
   const schema = flowTools[2].inputSchema.properties.referenceImages;
   assert.deepEqual([schema.type, schema.minItems, schema.maxItems, schema.items.type], ['array',1,3,'string']);
   for (const value of [null, undefined, {}, 'file', [], [1], ['a','b','c','d'], ['relative.png'], ['https://example.org/a.png'],
@@ -33,7 +34,7 @@ test('schema, malformed input, network/device/stream paths and credit overrides 
   }
   for (const target of [undefined, 'chrome']) {
     const result = await runFlow('generate_image', { prompt, target, maxPlanCredits: 1, referenceImages: ['X:\\a.png'] });
-    assert.equal(result.status, 'CREDIT_LIMIT_EXCEEDED');
+    assert.equal(result.status, 'INVALID_ARGUMENT');
   }
 });
 
@@ -98,9 +99,9 @@ function chrome(fault) {
       assert.ok(!state.references?.some(r => 'path' in r));
       log.push(action);
       let value = { status: 'OK' };
-      if (action === 'check') value = { ...value, credits: 0, quote: 'zero' };
+      if (action === 'check' && fault) value.credits = 5;
       if (action === 'references' && fault === 'partial') value.status = 'REFERENCE_PENDING';
-      if (action === 'verify' && log.includes('references') && fault === 'plan') value.status = 'ULTRA_UNCONFIRMED';
+      if (action === 'verify' && log.includes('references') && fault === 'identity') value.status = 'ACCOUNT_MISMATCH';
       if (action === 'submit') {
         const second = log.filter(s => s === action).length === 2;
         if (second && fault === 'late') page.emit('Page.frameStartedNavigating', {});
@@ -116,9 +117,9 @@ function chrome(fault) {
   return { backend, log, paths };
 }
 
-test('Chrome page-bound CDP upload, completion, post-upload entitlement and late checks gate one gesture', windows, async t => {
+test('Chrome page-bound CDP upload, completion, post-upload identity and late checks gate one gesture', windows, async t => {
   const { files } = fixture(t);
-  for (const fault of ['wrong-input','navigation','upload','partial','plan','late','moved',null]) {
+  for (const fault of ['wrong-input','navigation','upload','partial','identity','late','moved',null]) {
     const { backend, log, paths } = chrome(fault);
     const args = { prompt, target: 'chrome', opId: 'id', referenceImages: files.slice(0,1) };
     const result = await runFlow('generate_image',args,backend);

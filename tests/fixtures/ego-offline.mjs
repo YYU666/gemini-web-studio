@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { createHash } from 'node:crypto';
+import { submitDom } from './flow-submit-dom.mjs';
 import { png } from './png.mjs';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
@@ -14,7 +16,7 @@ const home = process.argv[2];
 assert.equal(FLOW_HOME, join(home, '.gemini-web-studio', 'flow'));
 const lock = join(FLOW_HOME, 'generation.lock');
 mkdirSync(FLOW_HOME, { recursive: true });
-writeFileSync(join(FLOW_HOME, 'mu-ultra.sha256'), 'a'.repeat(64), { flag: 'wx' });
+writeFileSync(join(FLOW_HOME, 'mu-ultra.sha256'), createHash('sha256').update('mu@example.test').digest('hex'), { flag: 'wx' });
 globalThis.fetch = globalThis.WebSocket = () => assert.fail('network forbidden');
 timers.setTimeout = async () => {};
 syncBuiltinESMExports();
@@ -44,7 +46,7 @@ function makeSpace(name) {
   const tabs = [];
   let locations = 0, injected = false;
   const late = () => injected && scenario.startsWith('late-guard-') && scenario.slice('late-guard-'.length);
-  const button = { isConnected: true, getClientRects: () => [{}], checkVisibility: () => true, closest: () => null,
+  const button = { ariaLabel: 'Start generation', isConnected: true, getClientRects: () => [{}], checkVisibility: () => true, closest: () => null,
     contains: hit => hit === button, getBoundingClientRect: () => ({ x: late() === 'moved' ? 5 : 4, y: 9, width: 2, height: 2 }) };
   const document = {
     body: {}, hasFocus: () => late() !== 'blur', visibilityState: 'visible',
@@ -52,6 +54,8 @@ function makeSpace(name) {
     querySelectorAll: q => (q === 'iframe' && late() === 'ogs') ||
       (q.includes('[role=alert]') && late() === 'alert') ? [button] : [],
   };
+  const dom = submitDom({ button, header: { ...button, ariaLabel: 'Google Account: mu (mu@example.test)' },
+    prompt, href: 'https://flow.google.com/project/new', document });
   // Inject at the first guard after either locate has returned coordinates
   // and drained its own event queue, but before the mouse gesture.
   function inspectTabs() {
@@ -59,22 +63,23 @@ function makeSpace(name) {
       injected = true;
       log.push('injected');
       if (scenario === 'project-switch' || scenario === 'late-project-switch') tabs[0].url = 'https://flow.google.com/project/other';
-      if (scenario === 'one-challenge' || scenario === 'late-one-challenge') tabs[1].url = 'https://accounts.google.com/challenge';
+      if (scenario === 'flow-challenge' || scenario === 'late-flow-challenge') tabs[0].url = 'https://accounts.google.com/challenge';
       if (scenario === 'flow-pending' || scenario === 'late-flow-pending') tabs[0].events.push({ method: 'Page.frameStartedNavigating' });
-      if (scenario === 'one-pending' || scenario === 'late-one-pending') tabs[1].events.push({ method: 'Page.frameScheduledNavigation' });
+      if (scenario === 'root-pending' || scenario === 'late-root-pending') tabs[0].events.push({ method: 'Page.frameScheduledNavigation', params: { frameId: rootId(tabs[0]), url: tabs[0].url } });
       const event = scenario.replace(/^late-/, '');
       if (event.startsWith('ogs')) tabs.forEach(navigateWidget);
       // A root event in the same batch must still block, even with an OGS URL.
       if (event === 'ogs-flow-root') tabs[0].events.push({
         method: 'Page.frameStartedNavigating', params: { frameId: rootId(tabs[0]), url: ogsFrame(tabs[0]).url },
       });
-      if (event === 'ogs-one-root') tabs[1].events.push({
-        method: 'Page.frameNavigated', params: { frame: { id: rootId(tabs[1]), url: tabs[1].url } },
+      if (event === 'ogs-root-commit') tabs[0].events.push({
+        method: 'Page.frameNavigated', params: { frame: { id: rootId(tabs[0]), url: tabs[0].url } },
       });
-      if (event === 'ogs-missing-id') tabs[1].events.push({
-        method: 'Page.frameScheduledNavigation', params: { url: ogsFrame(tabs[1]).url },
+      if (event === 'ogs-missing-id') tabs[0].events.push({
+        method: 'Page.frameScheduledNavigation', params: { url: ogsFrame(tabs[0]).url },
       });
-      if (scenario === 'tab-replaced') tabs[1].targetId = 'other';
+      if (scenario === 'extra-page') tabs.push({ label: 'p2', openedBy: 'agent', targetId: 'unknown' });
+      if (scenario === 'tab-replaced') tabs[0].targetId = 'other';
     }
     return tabs;
   }
@@ -187,13 +192,11 @@ function makeSpace(name) {
             method: 'Page.frameStartedNavigating', params: { frameId: rootId(tabs[0]), url: other },
           });
         }
-        if (label === 'p2') return { result: { value: scenario === 'badplan' ||
-          (injected && scenario === 'plan-change') ? 'ULTRA_UNCONFIRMED' : 'OK' } };
+        if (label === 'p2') return { result: { value: scenario === 'badplan' ? 'ULTRA_UNCONFIRMED' : 'OK' } };
         const [action, state] = params.arguments.map(a => a.value);
-        if (action === 'confirmSubmit') {
-          const object = { settings: { href: tab.url, target: button, price: button, avatar: button, editor: button } };
+        if (action === 'confirmSubmit' && !state.references) {
           const value = runInNewContext('(' + params.functionDeclaration + ').call(object,action,state)', {
-            object, document, action, state, location: new URL(tab.url),
+            ...dom, action, state, crypto, TextEncoder, location: new URL(tab.url),
             getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
           });
           return Promise.resolve(value).then(value => ({ result: { value } }));
@@ -205,15 +208,13 @@ function makeSpace(name) {
         if (state.references) assert.ok(!JSON.stringify(state).includes(home) && !JSON.stringify(state).includes('private-name'));
         log.push(action);
         let value = { status: 'OK' };
-        if (action === 'verify') value = state.oneCheckedAt ? { ...value, oneVerified: true } : { status: 'ONE_REQUIRED' };
-        if (action === 'check') value = { ...value, credits: 0, quote: '0 credits' };
+        if (action === 'verify' && scenario === 'mismatch') value.status = 'ACCOUNT_MISMATCH';
         if (action === 'submit') {
-          const changed = { 'account-replaced': 'ACCOUNT_UNCONFIRMED', 'price-replaced': 'SETTINGS_UNVERIFIED',
-            'quote-change': 'COST_CHANGED' }[scenario];
+          const changed = { 'account-replaced': 'ACCOUNT_UNCONFIRMED', 'settings-replaced': 'SETTINGS_UNVERIFIED',
+            'prompt-change': 'INPUT_INCOMPLETE' }[scenario];
           if (injected && changed) return { result: { value: { status: changed } } };
-          assert.equal(state.expectedQuote, '0 credits');
           assert.equal(state.prompt, prompt);
-          value = scenario === 'changed' ? { status: 'COST_CHANGED' } : { ...value, x: 5, y: 10 };
+          value = scenario === 'changed' ? { status: 'INPUT_INCOMPLETE' } : { ...value, x: 5, y: 10 };
         }
         if (action === 'submit' && injected && scenario === 'moved') value.x++;
         if (action === 'result') value = { ...value, asset: 'image', needsDetails: true, x: 2, y: 3 };
@@ -223,7 +224,7 @@ function makeSpace(name) {
   }
   const p = page('p1');
   const task = {
-    name, spaceId, ownership: 'agent', tabs: inspectTabs, page: () => p, newPage: () => page('p2'),
+    name, spaceId, ownership: 'agent', tabs: inspectTabs, page: () => p, newPage: () => { assert.notEqual(name, 'GWS-flow'); return page('p2'); },
     finish({ keep }) { assert.deepEqual(keep, []); log.push('finish'); spaces.delete(name); },
   };
   spaces.set(name, task);
@@ -270,7 +271,7 @@ if (process.platform === 'win32') {
     spaces.delete('GWS-flow');
     log.length = 0;
     sent = false;
-    const result = key === 'history-chat' ? await ask() : await generate(key);
+    const result = key === 'history-project' ? await generate(key) : await ask();
     historyCases.push([key, log.includes('history'), result.status, result.submitted,
       result.submission, log.filter(x => x === 'send' || x === 'click').length, existsSync(lock)]);
   }
@@ -278,7 +279,7 @@ if (process.platform === 'win32') {
   for (const [key, ...actual] of historyCases)
     assert.deepEqual(actual, [true, 'PAGE_CHANGED', false, 'not_sent', 0, false], key);
   spaces.delete('GWS-flow');
-  for (const [key, status] of [['login', 'AUTH_REQUIRED'], ['badplan', 'ULTRA_UNCONFIRMED'], ['changed', 'COST_CHANGED']]) {
+  for (const [key, status] of [['login', 'AUTH_REQUIRED'], ['mismatch', 'ACCOUNT_MISMATCH'], ['changed', 'INPUT_INCOMPLETE']]) {
     spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;
     log.length = 0;
@@ -289,11 +290,11 @@ if (process.platform === 'win32') {
     if (key === 'changed') assert.equal(log.filter(x => x === 'check').length, 2);
   }
   const cases = [];
-  for (const key of ['project-switch', 'one-challenge', 'flow-pending', 'one-pending',
-    'tab-replaced', 'plan-change', 'account-replaced', 'price-replaced', 'quote-change', 'moved',
-    'late-project-switch', 'late-one-challenge', 'late-flow-pending', 'late-one-pending',
-    'ogs-flow-root', 'ogs-one-root', 'ogs-missing-id',
-    'late-ogs-flow-root', 'late-ogs-one-root', 'late-ogs-missing-id']) {
+  for (const key of ['project-switch', 'flow-challenge', 'flow-pending', 'root-pending',
+    'tab-replaced', 'extra-page', 'account-replaced', 'settings-replaced', 'prompt-change', 'moved',
+    'late-project-switch', 'late-flow-challenge', 'late-flow-pending', 'late-root-pending',
+    'ogs-flow-root', 'ogs-root-commit', 'ogs-missing-id',
+    'late-ogs-flow-root', 'late-ogs-root-commit', 'late-ogs-missing-id']) {
     spaces.delete('GWS-flow'); // Independent simulated desktop after a guarded refusal.
     scenario = key;
     log.length = 0;
@@ -372,7 +373,7 @@ if (process.platform === 'win32') {
     return path;
   });
   const withImages = opId => runFlow('generate_image', { prompt, opId, outputDir: home, referenceImages }, backend);
-  for (const key of ['late-one-pending', 'late-flow-pending', 'price-replaced', 'account-replaced', 'success']) {
+  for (const key of ['late-root-pending', 'late-flow-pending', 'settings-replaced', 'account-replaced', 'success']) {
     spaces.delete('GWS-flow');
     scenario = key;
     log.length = 0;

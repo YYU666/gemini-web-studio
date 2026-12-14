@@ -24,8 +24,8 @@
 在已运行的 ego lite 中使用现有登录。对 `gemini_web_status`、`gemini_web_open`、`gemini_web_ask`、`gemini_flow_status`、`gemini_flow_open`、`gemini_flow_generate_image` 省略目标即使用 ego，也可传 `"target": "ego"`。Gemini 显式配置的 desktop 例外。仅逐次指定 `"target": "chrome"` 才会走专用 Chrome，旧的 chrome 配置不会自动启动 9333。ego 不可用时停止，不自动降级。桌面技能、`read_active`、Chrome 标签清理和关闭均不支持 ego。
 
 1. 先分别调用两个 status，参数为 `{"target":"ego"}`。检查 `backend` 为 `ego-gemini` 或 `ego-flow`、`identityMatched` 为 true。只读状态显示 `planVerified: false`，不能授权提交。
-2. Gemini 使用独立随机空间，Flow 使用固定的 `GWS-flow`，均在自己的 p1 操作。确认任务完成且页面可回收时另轮 finish，open 也不保留窗口。续聊要带已返回的 Gemini `chatUrl` 对应链接（回执字段 `url`）。出现接管、登录、验证、套餐不明、部分回复或故障即停止，交由用户判断。不得自动重试、切换后端、跨空间接续或清锁。
-3. 明确获准后才使用 ask 或生成。两者要求现有 mu 指纹与当前 Ultra 证明。需要独立套餐证明时，只读同一空间的 Google One 首页。Flow 仅接受零点、单张，重放保留原 `opId`。沿用下文的身份、报价、详情和文件校验及共享锁。ego 下载通过当前轮 Page 下载事件和 `saveAs` 完成。
+2. Gemini 使用独立随机空间，Flow 使用固定的 `GWS-flow`。确认任务完成且页面可回收时另轮 finish，open 也不保留窗口。续聊要带已返回的 Gemini `chatUrl` 对应链接（回执字段 `url`）。出现接管、登录、验证、部分回复或故障即停止，交由用户判断。不得自动重试、切换后端、跨空间接续或清锁。
+3. 明确获准后才使用 ask 或生成。Gemini ask 仍要求现有 mu 指纹与当前 Ultra 证明。Flow 只在 p1 核对绑定账号并生成单张，不另开 Google One。报价非零或缺失时也会提交，可能消耗点数。重放保留原 `opId`。ego 下载通过当前轮 Page 下载事件和 `saveAs` 完成。
 4. 适配器只接受用户安装目录内已核验的 Windows ego-browser 0.6.5.30（指南 v2.3.1），路径、摘要、版本或运行状态不符即停止。升级需重新审查兼容性和本地摘要。切回其他路由须对新任务明确选择目标，未决任务请先人工核查。
 
 ### Flow 空间与故障恢复
@@ -42,12 +42,12 @@
 
 ### 首次使用
 
-1. 调用 `gemini_flow_open({})`。若未登录，只在新开的 Flow 页面由主人手动登录指定的 **mu Ultra**，自行处理验证、地区限制或首次使用提示。不要把密码、验证码、Cookie 或账户截图发给助手。
-2. 主人亲自查看 Flow 账号菜单，确认完整账号和 Ultra 套餐。以下命令由主人在本机 PowerShell 执行一次，用确认过的邮箱在本地写入 SHA-256 指纹。命令不覆盖已有绑定。插件不自动绑定首个登录账号，也不需要把邮箱交给 MCP。
+1. 调用 `gemini_flow_open({})`。若未登录，只在新开的 Flow 页面由主人手动登录指定账号，自行处理验证、地区限制或首次使用提示。不要把密码、验证码、Cookie 或账户截图发给助手。
+2. 主人亲自查看 Flow 账号菜单，确认完整账号。以下命令由主人在本机 PowerShell 执行一次，用确认过的邮箱在本地写入 SHA-256 指纹。沿用现有绑定文件名，不覆盖已有绑定。插件不自动绑定首个登录账号，也不需要把邮箱交给 MCP。
 
    ```powershell
    $flowHome = Join-Path $HOME '.gemini-web-studio\flow'
-   $address = (Read-Host 'Confirmed mu Ultra email').Trim().ToLowerInvariant()
+   $address = (Read-Host 'Confirmed Flow email').Trim().ToLowerInvariant()
    if ($address -notmatch '^[\w.+-]+@[\w.-]+\.[a-z]{2,}$') { throw 'Invalid email' }
    $digest = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($address))
    $fingerprint = [BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant()
@@ -55,7 +55,7 @@
    Remove-Variable address,digest,fingerprint
    ```
 
-3. `gemini_flow_status({})` 在已运行的 ego 内检查登录。显式 Chrome 模式只检查现有窗口，未启动或无对应页时返回 `NOT_RUNNING` 或 `NOT_OPEN`。`REACHABLE` 表示可达但尚未识别登录态，`SIGNED_IN` 表示有登录迹象。只有 `identityMatched: true` 才表示可见账号与指纹一致，套餐仍需在生成前核验。`AUTH_REQUIRED`、`VERIFICATION_REQUIRED`、`MANUAL_REQUIRED`、`UNAVAILABLE` 和 `QUOTA_EXCEEDED` 均需人工处理。遇到 `ACCOUNT_MISMATCH`、`ACCOUNT_UNCONFIRMED` 或 `ULTRA_UNCONFIRMED` 时禁止提交或自动切换账号。
+3. `gemini_flow_status({})` 在已运行的 ego 内检查登录。显式 Chrome 模式只检查现有窗口，未启动或无对应页时返回 `NOT_RUNNING` 或 `NOT_OPEN`。`REACHABLE` 表示可达但尚未识别登录态，`SIGNED_IN` 表示有登录迹象。只有 `identityMatched: true` 才表示可见账号与指纹一致。遇到登录、身份不符、配额不足、人工验证或支付提示时停止。禁止自动切换账号。
 
 ### 单张原图
 
@@ -78,19 +78,19 @@
 
 ### 可选参考图
 
-仅在用户授权上传这些图时，向同一工具加入 `"referenceImages": ["D:\\Art\\lake.png", "D:\\Art\\sky.jpg"]`。省略该字段可纯文本生成。两种浏览器路由的参考图生成均要求零点。更改顺序、路径或内容须使用新的授权和操作标识。
+仅在用户授权上传这些图时，向同一工具加入 `"referenceImages": ["D:\\Art\\lake.png", "D:\\Art\\sky.jpg"]`。省略该字段可纯文本生成。两种路由均可能消耗点数。更改顺序、路径或内容须使用新的授权和操作标识。
 
 - 传入 1 到 3 个不同的本地固定盘绝对路径，限单帧 PNG、JPEG，每张最多 24 MiB、每边不超过 8192 像素且总计不超过 1600 万像素。拒绝 URL、网络盘、重定向、硬链接、格式错配和解码失败。CPU 解码后以随机名称暂存仅含像素的 PNG，原文件保持不变。不会向页面传递源路径或原始元数据。
-- 仅向原项目当前编辑器下唯一明确的参考图控件设置文件。挂载须有完成标志，名称、文件摘要、数量与预览像素须吻合。若页面只提供压缩、缩放、跨域不可读预览或未知布局，工具会停止。完成后重验账号、报价、设置、页面导航及按钮位置。
+- 仅向原项目当前编辑器下唯一明确的参考图控件设置文件。挂载须有完成标志，名称、文件摘要、数量与预览像素须吻合。若页面只提供压缩、缩放、跨域不可读预览或未知布局，工具会停止。完成后重验账号、设置、页面导航和按钮位置。
 - `submitted: false` 指没有触发生成。若已进入上传阶段，图片可能已送到 Flow。不得为绕过检查自动重试或换后端。
 
-按 [官方图片流程](https://support.google.com/flow/answer/16729550?hl=en) 使用新标签和空白项目、Nano Banana 3 标准图片模式和单张输出。默认单次套餐积分上限 `maxPlanCredits` 为 0。仅在主人明确指定额度时才传非负整数。要求绑定账号下明确显示当前订阅为 Ultra，升级提示和促销卡无效。获取提交按钮位置前再核对当前输入框对应的可见报价、账号、权益与单张设置。报价须与两次预检一致，非零时还须明确标注 Google Flow 积分并显示足额的 Google Flow 余额。页面不同时展示这些证据时会停止。普通 AI 点数、模糊正数报价、加购和付费均不允许，详见 [官方积分说明](https://support.google.com/flow/answer/16526234?hl=en)。
+使用新建空白项目、Nano Banana 3 标准图片模式和单张输出。只接受 `https://flow.google.com/project/<id>` 或 `https://labs.google/fx/tools/flow/project/<id>`。确定项目后，换域、换项目或重载会停止本次操作。
 
 操作期间请勿切换账号、编辑项目或同时下载。项目会保留。界面变化、仅有缩略图、产物提示词不符、多张结果或无法确认原图选项时会停止。下载仅使用对应卡片的 Original 选项，不做放大、截图或转码。9333 模式沿用浏览器默认下载路径，保留原文件。9435 模式临时将下载定向到独立子目录，按页面帧和下载 GUID 校验后恢复默认下载行为。仅接收可完整解码的 PNG 或 JPEG，成功返回 `path`、`width`、`height`、`bytes` 和 `sha256`，使用唯一文件名且禁止覆盖。
 
-在 9333 专用模式下，若 Flow 账号面板只有徽章，插件先核对绑定身份和同账号官方订阅管理入口，再用同一浏览器的临时后台标签只读检查 https://one.google.com/ 首页。只接受同一账号明确的「目前方案 Google AI Ultra」或对应英文、简体中文字段。不会跟随升级链接、自动登录或读取账单。该路径只允许零点，证明仅限当前操作、最多 60 秒，提交前 2.5 秒内须复核。切号、导航或证明失效时停止。
+Flow 生成不要求 Ultra 或可见报价。即使页面报价非零、变化或没有标价，已授权生成也可能消耗点数。能读取明确报价时返回 `quotedCredits`，无法确认时省略。报价不代表实际扣点。已移除 `maxPlanCredits` 参数，旧调用携带该参数会返回 `INVALID_ARGUMENT`。不自动购买点数、充值、订阅或确认支付。
 
-对独立 CDK 设置浮层，要求唯一编辑器内的设置按钮从无浮层状态打开面板，图片、1K、画幅、单张和报价同属该面板。收起后必须消失，重开时使用相同项目与编辑器，提交前复核新面板及报价。旧面板、歧义或无关联报价会阻止提交。
+对独立 CDK 设置浮层，要求唯一编辑器内的设置按钮从无浮层状态打开面板，图片、1K、画幅和单张控件同属该面板。收起后必须消失，重开时使用相同项目与编辑器，提交前复核账号、提示词、参考图、模型、画幅、数量、焦点、遮挡和按钮命中。
 
 `submitted: true` 或 `submission` 为 `unknown`、`confirmed` 时禁止重发。断线或超时不代表未提交。生成过程中使用专属目录上一级的 `generation.lock` 跨进程互斥。若中断或提交后失败，保留锁和可能的下载临时文件。由主人在原 Flow 项目核对产物和消费后，才能人工处理残留锁并授权新的请求。不要自动清锁或补单。
 

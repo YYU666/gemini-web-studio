@@ -140,7 +140,7 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
       }
     }
     if (['ACCOUNT_MISMATCH', 'ACCOUNT_UNCONFIRMED', 'ULTRA_UNCONFIRMED', 'AUTH_REQUIRED', 'VERIFICATION_REQUIRED'].includes(result.status)) {
-      reply.message = 'ego 内无法核实已绑定的 mu 与当前 Ultra 套餐，请人工检查登录、验证及订阅。禁止自动重发。';
+      reply.message = flow ? '请人工检查 Flow 登录、绑定账号及验证状态。禁止自动重发。' : 'ego 内无法核实已绑定的 mu 与当前 Ultra 套餐，请人工检查登录、验证及订阅。禁止自动重发。';
     }
     if (reply.ok && !['PARTIAL', 'PENDING'].includes(reply.status) && base.connected) {
       if (!flow || (idle === true && (action === 'generate_image' ||

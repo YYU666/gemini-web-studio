@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { check, entryKind, FLOW, FLOW_HOME, guardError, localText, plainDirectory } from './flow-browser.mjs';
+import { check, entryKind, FLOW, FLOW_HOME, flowProject, guardError, localText, plainDirectory } from './flow-browser.mjs';
 import { binding } from './flow.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -50,7 +50,7 @@ const labsHome = 'https://labs.google/fx/tools/flow';
 // normalize a project, another origin, a query or a fragment.
 export const flowHref = href => href === FLOW || href === labsHome ? href + '/' : href;
 export const isFlowHome = href => [FLOW + '/', labsHome + '/'].includes(flowHref(href));
-export const isFlowDocument = href => isFlowHome(href) || /^https:\/\/flow\.google\.com\/project\/[\w-]+\/?$/.test(href);
+export const isFlowDocument = href => isFlowHome(href) || !!flowProject(href);
 export const oneHome = Object.freeze(['https://one.google.com/', 'https://one.google.com/?g1_landing_page=1']);
 
 function frameKind(url) {
@@ -511,8 +511,7 @@ export async function idleDocument(scope) {
 export async function rememberIdle(scope, expectedHash) {
   requireBinding(scope.account, 'idle');
   const href = flowHref(await scope.step(scope.page, () => scope.page.url()));
-  const expected = 'https://flow.google.com/' + (scope.project ? 'project/' + scope.project : '');
-  check(scope.project ? href === expected || href === expected + '/' : isFlowHome(href), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
+  check(scope.project ? flowProject(href) === scope.project : isFlowHome(href), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
   const hash = await idleDocument(scope);
   check(!expectedHash || expectedHash === hash, 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
   check(href === flowHref(await scope.step(scope.page, () => scope.page.url())), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');

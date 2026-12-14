@@ -5,12 +5,12 @@ description: Use Gemini Web Studio when the user explicitly asks for Google Flow
 
 # Gemini Web Studio
 
-明确指定 Google Flow 时仅使用 `gemini_flow_status`、`gemini_flow_open` 和 `gemini_flow_generate_image`。入口固定为 https://flow.google.com，默认使用已运行的 ego 固定独立空间 `GWS-flow`。仅主人明确指定时才可使用已配置的 Gemini Web Studio 9333 专用目录。禁止连接日常 Chrome。首次使用由主人核对并绑定 mu Ultra。已登录或头像相似都不足以授权。仅在明确授权下用 Nano Banana 3 生成一张图片，`maxPlanCredits` 默认 0，只有主人明确指定单次套餐积分上限才可提高。账号、套餐、费用不明、需要人工处理、超时或提交结果不明均停止。禁止自动补单、清锁、切换账号、购买额度或改用其他后端。视频尚未支持。
+明确指定 Google Flow 时仅使用 `gemini_flow_status`、`gemini_flow_open` 和 `gemini_flow_generate_image`。入口固定为 https://flow.google.com，默认使用已运行的 ego 固定独立空间 `GWS-flow`。仅主人明确指定时才可使用已配置的 Gemini Web Studio 9333 专用目录。禁止连接日常 Chrome。首次使用由主人核对并绑定账号。仅在明确授权下用 Nano Banana 3 生成一张图片。Flow 不另开 Google One 或核验套餐，报价非零或缺失也会提交，可能消耗点数。不要传 `maxPlanCredits`。如有 `quotedCredits`，仅作为页面报价，不可视为实际扣点。身份不明、出现支付或人工确认、超时或提交结果不明均停止。禁止自动补单、清锁、切换账号、充值、购买额度、订阅或确认支付。视频尚未支持。
 
 通过 Gemini Web Studio 提供的 `gemini_web_*` MCP 工具，默认在 ego 独立空间中使用 Gemini 网页版。Codex 中使用 `$gemini-web-studio:gemini-web`，Antigravity 中使用 `/gemini-web`。其他本地 MCP 客户端可直接调用同名工具。
 
-- Gemini 网页的 status、open、ask 与 Flow 的三个工具默认使用 ego。仅在用户明确要求时逐次传 `target: "chrome"`。ego 不可用时停止，禁止自动启动 9333 或回退。只用已运行的 ego，先检查对应 status 的 `identityMatched`。当前套餐仍须在提交前由工具核实，Flow 固定零点单张。成功会另轮结束自己的任务空间，续聊用回执 URL。未登录、接管、核验失败、超时或回执不明均停止，禁止自动重复提交、换空间、改绑定或改用其他后端。
-- Flow 的 `referenceImages` 仅传用户授权上传的 1 至 3 个不同本地 PNG/JPEG 绝对路径，纯文本任务省略。参考图仅允许零点，缩略图或身份不明时停止。`submitted: false` 仍可能已上传文件。空间占用或归属不明时不得另建或接管，收尾失败不得补单。历史空间不得按名称批量关闭。
+- Gemini 网页的 status、open、ask 与 Flow 的三个工具默认使用 ego。仅在用户明确要求时逐次传 `target: "chrome"`。ego 不可用时停止，禁止自动启动 9333 或回退。只用已运行的 ego，先检查对应 status 的 `identityMatched`。Gemini ask 仍须验证 Ultra。Flow 仅在受控页创建新项目，锁定后禁止换域或换项目。成功会另轮结束自己的任务空间，续聊用回执 URL。未登录、接管、核验失败、超时或回执不明均停止，禁止自动重复提交、换空间、改绑定或改用其他后端。
+- Flow 的 `referenceImages` 仅传用户授权上传的 1 至 3 个不同本地 PNG/JPEG 绝对路径，纯文本任务省略。缩略图或身份不明时停止。`submitted: false` 仍可能已上传文件。空间占用或归属不明时不得另建或接管，收尾失败不得补单。历史空间不得按名称批量关闭。
 - 指定 Windows Gemini.exe 时，状态、打开和发送均传 `target: "desktop"`。先检查 `backend: "windows-uia"` 和连接状态。桌面发送只支持独立新对话，可传 `model: "Gemini 4 Carbon High"` 和已有技能的完整名称 `skill: "refmuse-智囊"`。附件仅限明确授权的文件。不要替用户选择应用或开启屏幕分享。原生复制会把回复写入剪贴板。
 - 桌面长任务用 `gemini_web_ask` 加 `waitForCompletion: false` 和 `timeoutSeconds: 90`。收到 PENDING 后只调用 `gemini_web_read_active`，传原 `turnId` 和 `timeoutSeconds: 60` 分段等待。单次上限 135 秒。断线丢失标识且用户授权读取当前最新轮时，可直接传 `{"target":"desktop","timeoutSeconds":30}`。勿切换对话或绕过失配。完成会自动归档并返回完整正文。`submitted: true` 或 `submission` 为 unknown、confirmed 时禁止重发或改用网页补发。
 

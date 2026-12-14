@@ -5,7 +5,6 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { CdpSession, resolveChromeExecutable } from './chrome-cdp.mjs';
-import { onePlan } from './flow-ui.mjs';
 
 export const FLOW = 'https://flow.google.com';
 export const FLOW_HOME = join(homedir(), '.gemini-web-studio', 'flow');
@@ -73,7 +72,7 @@ const flowStatuses = new Set([
   'EGO_CLEANUP_FAILED', 'EGO_CLI_MISSING', 'EGO_CLI_UNTRUSTED', 'EGO_DISCONNECTED', 'EGO_FINISH_FAILED',
   'EGO_FINISH_UNCONFIRMED', 'EGO_NOT_RUNNING', 'EGO_PAGE_CHANGED', 'EGO_SPACE_BUSY', 'EGO_SPACE_MISMATCH',
   'EGO_SPACE_UNVERIFIED', 'EGO_STOPPED', 'EGO_UNAVAILABLE', 'EGO_USER_CONTROL', 'EGO_WINDOWS_REQUIRED',
-  'FLOW_ERROR', 'GENERATION_FAILED', 'IMAGE_CHANGED', 'INVALID_ARGUMENT', 'INVALID_DIRECTORY', 'INVALID_IMAGE',
+  'FLOW_ERROR', 'GENERATION_FAILED', 'IMAGE_CHANGED', 'INPUT_INCOMPLETE', 'INVALID_ARGUMENT', 'INVALID_DIRECTORY', 'INVALID_IMAGE',
   'INVALID_REFERENCE_IMAGE', 'ISOLATION_UNVERIFIED', 'LOAD_TIMEOUT', 'MANUAL_REQUIRED', 'NOT_OPEN', 'NOT_RUNNING',
   'OPERATION_CACHE_FULL', 'OPERATION_CONFLICT', 'OPERATION_IN_PROGRESS', 'ORIGINAL_UNAVAILABLE', 'PAGE_CHANGED',
   'PENDING', 'PLAN_CREDITS_UNVERIFIED', 'PRIOR_ATTEMPT_UNRESOLVED', 'PROJECT_CHANGED', 'PROJECT_NOT_EMPTY',
@@ -84,19 +83,20 @@ const flowStatuses = new Set([
 ]);
 export const flowStatus = (status, fallback = 'FLOW_ERROR') => flowStatuses.has(status) ? status : fallback;
 
-// The only successful ego image receipt is the zero-credit original
+// Validate the downloaded original and any observed (optional) quote
 // produced by saveOriginal in the requested directory.
 function imageReceipt(result, args) {
   const { path, model, outputs, quotedCredits, aspectRatio, width, height, bytes, sha256 } = result;
   if (result.submitted !== true || result.submission !== 'confirmed' ||
-      model !== 'Nano Banana 3' || outputs !== 1 || quotedCredits !== 0 ||
+      model !== 'Nano Banana 3' || outputs !== 1 ||
+      (quotedCredits !== undefined && (!Number.isSafeInteger(quotedCredits) || quotedCredits < 0)) ||
       !['1:1', '9:16', '16:9'].includes(aspectRatio) || aspectRatio !== args?.aspectRatio ||
       ![width, height, bytes].every(n => Number.isSafeInteger(n) && n > 0) ||
       typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
       typeof path !== 'string' || typeof args.outputDir !== 'string' ||
       !/^flow-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(png|jpg)$/.test(basename(path)) ||
       path !== join(resolve(args.outputDir), basename(path))) return;
-  return { path, model, outputs, quotedCredits, aspectRatio, width, height, bytes, sha256 };
+  return { path, model, outputs, ...(quotedCredits !== undefined && { quotedCredits }), aspectRatio, width, height, bytes, sha256 };
 }
 
 export function publicPageResult(result, flow = false, action = 'status', args) {
@@ -123,7 +123,8 @@ export function publicPageResult(result, flow = false, action = 'status', args) 
   if (['ego', 'chrome'].includes(result.target)) safe.target = result.target;
   if (['not_sent', 'unknown', 'confirmed'].includes(result.submission)) safe.submission = result.submission;
   const flags = ['submitted', 'connected', 'running', 'launched'];
-  if (!image) flags.push('planVerified', 'identityMatched', 'loggedIn', 'bound');
+  if (!image) flags.push('identityMatched', 'loggedIn', 'bound');
+  if (read) safe.planVerified = false;
   for (const key of flags) {
     if (typeof result[key] === 'boolean') safe[key] = result[key];
   }
@@ -259,11 +260,13 @@ export async function verifiedEndpoint(pid, currentOwner, port = 9435) {
   return ws;
 }
 
+export function flowProject(value) {
+  return typeof value === 'string' && /^https:\/\/(?:flow\.google\.com|labs\.google\/fx\/tools\/flow)\/project\/([\w-]+)\/?$/.exec(value)?.[1] || undefined;
+}
+
 export function flowUrl(value) {
-  try {
-    const { origin, username, password, protocol } = new URL(value);
-    return protocol === 'https:' && !username && !password && origin === FLOW;
-  } catch { return false; }
+  return [FLOW, FLOW + '/', 'https://labs.google/fx/tools/flow', 'https://labs.google/fx/tools/flow/'].includes(value) ||
+    !!flowProject(value);
 }
 
 // On Windows Node may still be closing the libuv socket when a one-shot
@@ -338,53 +341,6 @@ export async function pageOperation(page, fn) {
     await page.send('Runtime.releaseObject', { objectId }, 1500).catch(() => {});
   };
   return invoke;
-}
-
-// Create only a new background tab on the already verified 9333 browser.
-// Never follow account chooser, upgrade, billing or sign-in links.
-export async function openPlanProof(session, account, remaining) {
-  check(session.shared && flowProfile() === shared, 'ISOLATION_UNVERIFIED');
-  const { browser } = session;
-  const url = 'https://one.google.com/';
-  const home = [url, url + '?g1_landing_page=1'];
-  const { targetId } = await browser.send('Target.createTarget', { url, background: true }, remaining());
-  check(/^[a-f0-9]+$/i.test(targetId));
-  const page = new CdpSession();
-  let inspect;
-  const close = async () => {
-    const changed = inspect && !inspect.valid();
-    await inspect?.dispose();
-    await disconnectFlow({ page });
-    const info = await browser.send('Target.getTargetInfo', { targetId }).catch(() => null);
-    if (home.includes(info?.targetInfo.url) && !changed) await browser.send('Target.closeTarget', { targetId }).catch(() => {});
-  };
-  try {
-    await page.connect('ws://127.0.0.1:9333/devtools/page/' + targetId, remaining());
-    const until = Date.now() + 15000;
-    while (true) {
-      const ready = await page.evalJs(`location.href === 'about:blank' ? 'wait' :
-        !${JSON.stringify(home)}.includes(location.href) ? 'stop' : document.readyState`, { timeoutMs: remaining() });
-      check(ready !== 'stop', 'ULTRA_UNCONFIRMED');
-      if (ready === 'complete') break;
-      check(Date.now() < until, 'ULTRA_UNCONFIRMED');
-      await sleep(300);
-    }
-    inspect = await pageOperation(page, onePlan);
-    const started = Date.now();
-    return {
-      close,
-      valid: () => inspect.valid() && page.ws?.readyState === WebSocket.OPEN && Date.now() - started <= 60000,
-      async verify() {
-        check(this.valid(), 'ULTRA_UNCONFIRMED');
-        const status = await inspect([account], remaining());
-        check(status === 'OK' && this.valid(), status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
-        return Date.now();
-      },
-    };
-  } catch (err) {
-    await close();
-    throw err;
-  }
 }
 
 export async function flowPage(action) {

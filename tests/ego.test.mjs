@@ -100,17 +100,20 @@ test('Flow serializes callers while Gemini retains independent identities and st
   assert.ok(seen.has('GWS-flow'));
   assert.equal(out.filter(r => r.status === 'EGO_SPACE_BUSY').length, 3);
   for (const r of out.filter(r => r.status !== 'EGO_SPACE_BUSY')) {
-    assert.match(r.message, /mu.*Ultra/);
+    if (r.status === 'AUTH_REQUIRED') {
+      assert.match(r.message, /Flow.*绑定账号/);
+      assert.doesNotMatch(r.message, /Ultra|订阅/);
+    } else assert.match(r.message, /mu.*Ultra/);
     assert.equal(r.retryAutomatically, false);
     assert.equal(r.submitted, false);
   }
 });
 
-test('ego rejects unexpected targets, positive quote limit, caller spaces and video', async () => {
+test('ego rejects unexpected targets, obsolete quote limit, caller spaces and video', async () => {
   const args = { target: 'ego', prompt: 'test' };
   for (const change of [{ target: 'default' }, { spaceId: 42 }, { maxPlanCredits: 1 }, { mode: 'video' }]) {
     const r = await runFlow('generate_image', { ...args, ...change }, { ego: { cli: () => assert.fail() } });
-    assert.ok(['INVALID_ARGUMENT', 'CREDIT_LIMIT_EXCEEDED', 'VIDEO_UNSUPPORTED'].includes(r.status));
+    assert.equal(r.status, change.mode ? 'VIDEO_UNSUPPORTED' : 'INVALID_ARGUMENT');
   }
   assert.equal((await routeGemini('ask', { target: 'ego', skill: 'x' }, {})).status, 'DESKTOP_SKILL_ONLY');
 });
@@ -181,7 +184,7 @@ test('ego and Chrome share operation admission across replay, conflict, pending 
 
 // Launch with a private home before importing production modules. The fixture
 // asserts the lock location before any generation, even if the OS ignores HOME.
-test('ego offline end-to-end Gemini and Flow dispatch, locks, downloads and quote changes', t => {
+test('ego offline end-to-end Gemini and Flow dispatch, locks, downloads and final guards', t => {
   const dir = temporary(t);
   const r = spawnSync(process.execPath, ['tests/fixtures/ego-offline.mjs', dir], {
     encoding: 'utf8', timeout: 90000, env: { ...process.env, USERPROFILE: dir, HOME: dir },
@@ -201,7 +204,7 @@ test('fixed Flow space lifecycle, ownership, recovery and cross-process exclusio
   t.diagnostic(r.stdout.trim());
 });
 
-test('Flow resumes one checked home, reads One, restores Flow and releases only its own proof', {
+test('Flow resumes one checked home, generates directly and replays without a second page', {
   skip: process.platform !== 'win32',
 }, t => {
   const dir = temporary(t);

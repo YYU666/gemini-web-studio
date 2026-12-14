@@ -91,7 +91,7 @@ function studio() {
     if (s.panes.length) s.panes.pop().isConnected = false;
     else s.panes.push({ ...node(), querySelectorAll: q => q === '.settings-content' ? [content] : [] });
   };
-  const document = { body: { innerText: '開始建立或將媒體拖曳到這裡' }, elementFromPoint: () => ({}),
+  const document = { hasFocus: () => true, visibilityState: 'visible', body: { innerText: '開始建立或將媒體拖曳到這裡' }, elementFromPoint: () => ({}),
     querySelectorAll: q => ({
       'button,[role=button],a': [s.header, trigger, s.submit, ratio, node('spark_off', 'Flow 代理')],
       '[role=dialog],[role=alertdialog]': s.panel ? [dialog] : [],
@@ -107,9 +107,7 @@ function studio() {
     assert.equal(first.status, 'OK');
     assert.equal(s.panes.length, 0);
     s.panel = true;
-    assert.equal((await s.run('verify')).status, 'ONE_REQUIRED');
-    Object.assign(params, { oneCheckedAt: Date.now(), cost: first.credits, expectedQuote: first.quote });
-    assert.ok((await s.run('verify')).oneVerified);
+    assert.equal((await s.run('verify')).status, 'OK');
     s.panel = false;
     params.prompt = editor.innerText;
   };
@@ -207,7 +205,7 @@ test('one or three verified references survive settings reopen, changes after lo
   for (const count of [1,3]) for (const change of [
     null, s => { s.images[0] = { ...s.images[0] }; }, s => { s.images[0].currentSrc += '-changed'; },
     s => { s.items[0].dataset.uploadState = 'pending'; }, s => { s.inputs[0] = { ...s.input }; },
-    s => { s.price = { ...s.price }; }, s => s.operation.reference.observer.notify(),
+    s => { s.items.reverse(); s.images.reverse(); s.items[0].dataset.fileName = 'changed'; }, s => s.operation.reference.observer.notify(),
   ]) {
     const s = await referenceStudio(count);
     assert.equal((await s.run('referenceInput')).status, 'OK');
@@ -219,20 +217,17 @@ test('one or three verified references survive settings reopen, changes after lo
   }
 });
 
-test('Flow badge only requests an independent current-plan proof, rejects promo, stale and wrong links', async () => {
+test('Flow panel verifies identity without following links or trusting a plan badge', async () => {
   for (const change of [
-    s => { s.badge.closest = q => q.includes('[data-promo]') ? node() : null; },
-    s => { s.link.href = s.link.href.replace(user, 'other@example.test'); },
-    s => { s.link.href = s.link.href.replace('one.google.com', 'example.test'); },
-    s => { s.params.oneCheckedAt = Date.now() - 3000; },
+    s => { s.badge.innerText = 'Free'; }, s => { s.link.href = 'https://other.invalid/'; },
     s => { s.params.shared = false; },
   ]) {
     const s = studio();
     s.panel = true;
-    assert.equal((await s.run('verify')).status, 'ONE_REQUIRED');
-    s.params.oneCheckedAt = Date.now();
     change(s);
-    assert.notEqual((await s.run('verify')).status, 'OK');
+    const result = await s.run('verify');
+    assert.equal(result.status, 'OK');
+    assert.equal(result.oneVerified, undefined);
   }
 });
 
@@ -252,13 +247,12 @@ test('CDK rejects preexisting, stale, mismatched and ambiguous panes before rech
   }
 });
 
-test('CDK fresh pane reopens, binds price and parameters, stops on last-step change without coordinates', async () => {
+test('CDK fresh pane reopens, binds parameters, stops on last-step change without coordinates', async () => {
   for (const change of [
-    null, s => { s.price.innerText = '生成內容會使用 2 點'; },
-    s => { s.content.contains = e => e !== s.price; }, s => { s.content.contains = e => e !== s.radio[1]; },
+    null, s => { s.content.contains = e => e !== s.radio[1]; },
     s => s.panes.push(node()), s => { s.panes[0] = { ...s.panes[0] }; },
     s => { s.editors[0] = { ...s.editor }; }, s => { s.radio[2].ariaChecked = 'false'; },
-    s => { s.params.oneCheckedAt -= 5000; }, s => { s.header.ariaLabel = 'Google Account: other@example.test'; },
+    s => { s.header.ariaLabel = 'Google Account: other@example.test'; },
     s => s.operation.observer.notify(), s => { s.location.pathname = '/project/other'; },
   ]) {
     const s = studio();
@@ -274,8 +268,7 @@ test('CDK fresh pane reopens, binds price and parameters, stops on last-step cha
 
 test('ego re-locates the same live submit target and rejects post-location DOM changes', async () => {
   for (const change of [
-    null, s => { s.header = { ...s.header }; }, s => { s.price = { ...s.price }; },
-    s => { s.price.innerText = '生成內容會使用 1 點'; }, s => { s.submit = { ...s.submit }; },
+    null, s => { s.header = { ...s.header }; }, s => { s.submit = { ...s.submit }; },
     s => { s.submit.disabled = true; }, s => { s.editors[0] = { ...s.editor }; },
     s => { s.radio[2].ariaChecked = 'false'; }, s => { s.submit.contains = () => false; },
   ]) {
@@ -293,7 +286,30 @@ test('ego re-locates the same live submit target and rejects post-location DOM c
   }
 });
 
-function gallery() {
+test('final DOM confirmation rechecks the pinned prompt, references, settings and target', async () => {
+  for (const change of ['quote','prompt','account','reference','count','ratio','button','lost-focus','subscription']) {
+    const s = await referenceStudio(3);
+    s.params.ego = true;
+    assert.equal((await s.run('referenceInput')).status, 'OK');
+    s.mount();
+    for (const action of ['references','settings','check','submit','submit']) assert.equal((await s.run(action)).status, 'OK');
+    Object.assign(s.params, { x: 0.5, y: 0.5 });
+    if (change === 'quote') s.price.innerText = '生成內容會使用 3 點';
+    if (change === 'prompt') s.editor.innerText = 'different';
+    if (change === 'account') s.header.ariaLabel = 'Google Account: other@example.test';
+    if (change === 'reference') s.images.reverse();
+    if (change === 'count') s.radio[2].ariaChecked = 'false';
+    if (change === 'ratio') s.params.aspectRatio = '9:16';
+    if (change === 'button') s.submit = { ...s.submit };
+    if (change === 'lost-focus') s.document.hasFocus = () => false;
+    if (change === 'subscription') s.submit.innerText = 'Subscribe';
+    const hit = await s.run('confirmSubmit');
+    assert.equal(hit.status === 'OK', change === 'quote', change);
+    if (change === 'quote') assert.equal(hit.credits, 3);
+  }
+});
+
+function gallery(base = 'https://flow.google.com/') {
   const prompt = 'An original mountain lake';
   const header = node('', 'Google Account: mu (' + user + ')');
   const info = { ...node(), ariaExpanded: 'false' };
@@ -315,14 +331,14 @@ function gallery() {
       'flow-info-panel': s.panels, '[role=menuitem],[role=menuitemradio],[role=menu] button': options,
     })[q] || [] };
   s.run = action => runInNewContext('(' + flowUI + ')(action,params,operation)', {
-    ...env, ...s, action, document, location: new URL('https://flow.google.com/project/fresh'),
+    ...env, ...s, action, document, location: new URL(base + 'project/fresh'),
   });
   return s;
 }
 
 test('grid tile requires exact newly opened prompt proof and stable media ID before original-only download', async () => {
-  for (const change of ['valid', 'missing-id', 'multiple', 'stale', 'different', 'changed', 'upscale', 'duplicate']) {
-    const s = gallery();
+  for (const base of ['https://flow.google.com/', 'https://labs.google/fx/tools/flow/']) for (const change of ['valid', 'missing-id', 'multiple', 'stale', 'different', 'changed', 'upscale', 'duplicate']) {
+    const s = gallery(base);
     if (change === 'missing-id') s.image.dataset.mediaId = '';
     if (change === 'multiple') s.tiles.push(node());
     if (change === 'stale') s.panels.push(node());

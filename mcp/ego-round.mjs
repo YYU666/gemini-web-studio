@@ -1,13 +1,12 @@
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
 import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
 import { resolveNotesDir, todayStr } from './archive.mjs';
-import { check, entryKind, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
+import { check, FLOW, flowProject, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
 import { bootstrapHome, checkUnresolved, flowHref, flowIdle, flowLease, flowName, forgetSpace, idleDocument, isFlowDocument,
@@ -168,7 +167,7 @@ async function checkOverlay(scope, page = scope.page) {
 }
 
 // A retained object is needed for strict DOM node identity across the two
-// quote checks. Only Page-bound Runtime methods are used for this purpose.
+// submit checks. Only Page-bound Runtime methods are used for this purpose.
 async function operation(scope, p, origin, fn, watched) {
   const adapter = new EventEmitter();
   const step = f => scope.step(p, f);
@@ -181,10 +180,6 @@ async function operation(scope, p, origin, fn, watched) {
     check(upload || ['Page.enable', 'Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObject'].includes(method));
     if (method === 'Page.enable' && watched) return {}; // Enabled before the owned goto.
     check(await siteCheck(scope, p, origin, true) === initial, 'PAGE_CHANGED', 'URL_CHANGED');
-    if (origin === FLOW && data.arguments?.[0]?.value === 'verify' && scope.proofNavigation) {
-      // The verify callback may click the panel's Close button.
-      await Promise.all([navigation.verify(), scope.proofNavigation.verify()]);
-    }
     if (origin === FLOW && (upload || data.arguments?.length)) {
       await checkOverlay(scope);
       await navigation.verify();
@@ -195,75 +190,34 @@ async function operation(scope, p, origin, fn, watched) {
   };
   const invoke = await pageOperation(adapter, fn);
   invoke.finalCheck = async project => {
-    const allowed = origin === FLOW ? [FLOW + '/project/' + project, FLOW + '/project/' + project + '/'] :
-      oneHome;
-    check(invoke.valid() && allowed.includes(initial),
+    check(invoke.valid() && (origin === FLOW ? !!project && flowProject(initial) === project : oneHome.includes(initial)),
       origin === FLOW ? 'PROJECT_CHANGED' : 'ULTRA_UNCONFIRMED');
     await navigation.verify();
   };
   return invoke;
 }
 
-async function openProof(scope, account, flowDocument) {
-  await flowDocument?.verify();
+// Only Gemini ask uses a separate One proof. Flow owns p1 throughout.
+async function openProof(scope, account) {
   const p = await scope.proofPage();
-  if (flowDocument) {
-    const kind = entryKind(await scope.step(p, () => p.url()));
-    check(kind === 'about_blank', 'EGO_PAGE_CHANGED', 'INITIAL_PAGE', { entryKind: kind });
-    await scope.step(p, () => p.cdp('Page.enable', {}));
-  }
   await scope.step(p, () => p.goto(one + '/'));
-  const href = await siteCheck(scope, p, one, true);
-  check(oneHome.includes(href), 'ULTRA_UNCONFIRMED');
-  const navigation = flowDocument && await watchDocument(scope, p, href, oneHome);
-  const inspect = await operation(scope, p, one, onePlan, navigation);
-  if (navigation) scope.proofNavigation = navigation;
+  check(oneHome.includes(await siteCheck(scope, p, one, true)), 'ULTRA_UNCONFIRMED');
+  const inspect = await operation(scope, p, one, onePlan);
   const started = Date.now();
   const valid = () => inspect.valid() && Date.now() - started <= 60000;
-  let restore = !!flowDocument, identified = false;
-  async function activateFlow(document) {
-    await document.verify();
-    await scope.step(scope.page, () => scope.page.cdp('Page.bringToFront', {}));
-    await document.verify();
-  }
   return {
     valid,
     finalCheck: inspect.finalCheck,
     async verify() {
       check(valid(), 'ULTRA_UNCONFIRMED');
-      identified = false;
-      let status = await inspect([account]);
-      // A newly opened One tab can still be loading. Wait only for its
-      // first document, never retry a negative account or plan decision.
-      for (let i = 0; navigation && restore && status === 'LOADING' && i < 15; i++) {
-        await sleep(250);
-        await navigation.verify();
-        status = await inspect([account]);
-      }
-      identified = status === 'OK' || status === 'PLAN_UNCONFIRMED';
+      const status = await inspect([account]);
       const checkedAt = Date.now();
-      if (restore && identified) {
-        await navigation.verify();
-        await activateFlow(flowDocument);
-        restore = false;
-      }
-      if (navigation) await Promise.all([navigation.verify(), scope.document.verify()]);
       check(valid() && status === 'OK', status === 'ACCOUNT_MISMATCH' ? status : 'ULTRA_UNCONFIRMED');
       return checkedAt;
     },
     async close() {
-      if (navigation) {
-        check(identified, 'ACCOUNT_UNCONFIRMED');
-        await scope.document.verify();
-        await navigation.verify();
-      }
       await inspect.dispose();
-      await navigation?.verify();
       await scope.closeProof(p);
-      if (navigation) {
-        scope.proofNavigation = undefined;
-        await activateFlow(scope.document);
-      }
     },
   };
 }
@@ -309,7 +263,7 @@ export function flowRuntime(scope) {
   async function currentDocument() {
     if (creating) {
       const href = await siteCheck(scope, p, FLOW, true);
-      check(/^https:\/\/flow\.google\.com\/project\/[\w-]+\/?$/.test(href), 'PROJECT_CHANGED');
+      check(flowProject(href), 'PROJECT_CHANGED');
       scope.document = await watchDocument(scope, p, href, [href]);
       creating = false;
     }
@@ -340,7 +294,7 @@ export function flowRuntime(scope) {
       if (action === 'status') await statusDocument.verify();
       if (action === 'new') {
         await checkOverlay(scope);
-        await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
+        await scope.document.verify();
       }
       const result = await step(async () => {
         try { return await p.evaluate(flowUI, [action, state]); }
@@ -374,29 +328,20 @@ export function flowRuntime(scope) {
       }
       if (action === 'project' && result.status === 'OK') {
         const { initial: href } = await currentDocument();
-        const expected = FLOW + '/project/' + result.project;
-        check(href === expected || href === expected + '/', 'PROJECT_CHANGED');
+        check(result.project && flowProject(href) === result.project &&
+          (result.href === undefined || result.href === href), 'PROJECT_CHANGED');
       }
       return result;
     },
     operation: async fn => operation(scope, p, FLOW, fn, await currentDocument()),
-    openProof: async (_, account) => openProof(scope, account, await currentDocument()),
-    async dismissAccount(operation, state) {
-      await scope.document.verify();
-      const result = await operation(['dismissAccount', state]);
-      check(result.status === 'OK', result.status);
-      await scope.document.verify();
-      scope.dismissed = true;
-    },
-    async submit(x, y, operation, proof, project, validate) {
-      // Drain both Page queues after the last DOM reads. No more asynchronous
-      // work between this barrier and dispatching the single gesture.
-      const hit = await operation(['confirmSubmit', { ego: true, x, y }]);
+    async submit(x, y, operation, state, validate) {
+      const hit = await operation(['confirmSubmit', { ...state, x, y }]);
       check(hit?.status === 'OK', 'SUBMIT_CHANGED');
-      await Promise.all([operation.finalCheck(project), proof.finalCheck()]);
+      const project = state.project;
+      await operation.finalCheck(project);
       check(typeof p.mouse?.click === 'function', 'SUBMIT_DISABLED');
       scope.project = project;
-      validate();
+      validate(hit);
       return p.mouse.click(x, y, { label: 'Submit one verified image' });
     },
   };
@@ -597,17 +542,6 @@ export async function execute(api, request) {
     const result = request.site === 'flow' ?
       await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
     const reply = { spaceId: scope.id, result };
-    if (request.site === 'flow' && scope.dismissed && result.status === 'ULTRA_UNCONFIRMED' &&
-        !result.submitted && result.submission === 'not_sent' && isFlowHome(scope.document.initial)) {
-      // Recheck the original in-memory home after the lock is released.
-      try {
-        check(scope.matched, 'ACCOUNT_UNCONFIRMED');
-        await checkpointHome(scope);
-      } catch (error) {
-        result.cleanupStatus = flowStatus(error.status, 'EGO_SPACE_UNVERIFIED');
-        result.cleanupDiagnostic = pageDiagnostic(error, result.cleanupStatus);
-      }
-    }
     if (request.site === 'flow' && result.ok) {
       try {
         if (scope.idleError) throw scope.idleError;
