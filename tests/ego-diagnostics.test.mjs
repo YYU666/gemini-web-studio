@@ -71,7 +71,7 @@ test('offline JSON responses carry bootstrap, marker, idle and finish diagnostic
           if (fn.name === 'flowIdle') return call === 3 ? 'DRAFT' : true;
           if (call === 5) throw Object.assign(Error(secret), { status: 'PAGE_CHANGED', diagnostic: {
             reason: secret, phase: secret, event: secret, idle: secret, frame: secret, detail: secret } });
-          return { status: 'SIGNED_IN', identityMatched: true };
+          return { status: 'SIGNED_IN', bound: true, identityMatched: true };
         },
       };
       return task = { name, spaceId: 2, ownership: 'agent', page: () => p,

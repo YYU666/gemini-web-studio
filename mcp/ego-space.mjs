@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { check, FLOW, FLOW_HOME, guardError, localText, plainDirectory } from './flow-browser.mjs';
+import { binding } from './flow.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 export const flowName = 'GWS-flow';
@@ -173,15 +174,14 @@ async function flowIdle([account] = []) {
   if (/sign in|log in|captcha|verify (you|your)|登录|登入|驗證您|验证您/i.test(document.body.innerText)) return 'AUTH_SCREEN';
   const headers = active('button,[role=button],a').filter(el => /^Google (Account|帐号|帳戶|账号)/i.test(el.ariaLabel || ''));
   if (headers.length !== 1) return 'ACCOUNT_HEADER';
-  if (account) {
-    const label = headers[0].ariaLabel;
-    const ids = label.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
-    if (ids?.length !== 1) return 'ACCOUNT_HEADER';
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ids[0]));
-    if (headers[0].ariaLabel !== label || !headers[0].isConnected ||
-        Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') !== account) {
-      return 'ACCOUNT_MISMATCH';
-    }
+  if (!account) return 'BINDING_REQUIRED';
+  const label = headers[0].ariaLabel;
+  const ids = label.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
+  if (ids?.length !== 1) return 'ACCOUNT_HEADER';
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ids[0]));
+  if (headers[0].ariaLabel !== label || !headers[0].isConnected || !visible(headers[0]) ||
+      Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') !== account) {
+    return 'ACCOUNT_MISMATCH';
   }
   if (location.pathname !== '/') return active('flow-prompt-box').length === 1 || 'PROMPT_BOX';
   return active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) || 'NEW_PROJECT';
@@ -300,7 +300,7 @@ export async function bootstrapHome(scope) {
         if (error.diagnostic) error.diagnostic.phase = 'bootstrap';
         throw error;
       }
-      return { fence, idleError: idleFailure(idle, 'bootstrap') };
+      return { fence, idleError: idleFailure(scope.account ? idle : 'BINDING_REQUIRED', 'bootstrap') };
     }
     candidate = frame.loaderId;
   }
@@ -308,9 +308,14 @@ export async function bootstrapHome(scope) {
   check(false, status, 'INITIAL_UNSTABLE', rootContext);
 }
 
-// Only a digest of the document and Space identity crosses rounds. Never
+function requireBinding(account, phase) {
+  check(account && binding() === account, 'EGO_SPACE_UNVERIFIED', 'BINDING_CHANGED', { phase });
+}
+
+// Only digests of the bound Space and document cross rounds. Never
 // persist page.targetId, a URL, an account, page text or browser credentials.
 export async function idleDocument(scope) {
+  requireBinding(scope.account, 'idle');
   const p = scope.page;
   let fence;
   const inspect = async () => {
@@ -339,14 +344,17 @@ export async function idleDocument(scope) {
       await scope.guard(p);
     };
   }
+  requireBinding(scope.account, 'idle');
   return before;
 }
 
-export async function rememberIdle(scope) {
+export async function rememberIdle(scope, expectedHash) {
+  requireBinding(scope.account, 'idle');
   const href = await scope.step(scope.page, () => scope.page.url());
   const expected = 'https://flow.google.com/' + (scope.project ? 'project/' + scope.project : '');
   check(href === expected || (scope.project && href === expected + '/'), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
   const hash = await idleDocument(scope);
+  check(!expectedHash || expectedHash === hash, 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
   check(href === await scope.step(scope.page, () => scope.page.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');
   await scope.document?.verify();
   await scope.guard(scope.page);
@@ -354,22 +362,26 @@ export async function rememberIdle(scope) {
   mkdirSync(FLOW_HOME, { recursive: true });
   plainDirectory(FLOW_HOME);
   const file = join(FLOW_HOME, randomUUID() + '.tmp');
-  writeFileSync(file, digest([flowName, scope.id]) + ':' + hash, { flag: 'wx', mode: 0o600 });
-  try { renameSync(file, marker); } catch (e) { unlinkSync(file); throw e; }
+  writeFileSync(file, digest([flowName, scope.id, scope.account]) + ':' + hash, { flag: 'wx', mode: 0o600 });
+  try {
+    requireBinding(scope.account, 'idle');
+    renameSync(file, marker);
+  } catch (e) { unlinkSync(file); throw e; }
 }
 
-export function knownSpace(id) {
+export function knownSpace(id, account) {
   checkUnresolved();
   const text = localText(marker);
   check(text, 'EGO_SPACE_UNVERIFIED', 'MARKER_MISSING', { phase: 'resume' });
   check(/^[a-f0-9]{64}:[a-f0-9]{64}$/.test(text), 'EGO_SPACE_UNVERIFIED', 'MARKER_INVALID', { phase: 'resume' });
   const [identity, hash] = text.split(':');
-  check(identity === digest([flowName, id]), 'EGO_SPACE_UNVERIFIED', 'SPACE_IDENTITY', { phase: 'resume' });
+  requireBinding(account, 'resume');
+  check(identity === digest([flowName, id, account]), 'EGO_SPACE_UNVERIFIED', 'SPACE_IDENTITY', { phase: 'resume' });
   return hash;
 }
 
 export async function verifyIdle(scope) {
-  const hash = knownSpace(scope.id);
+  const hash = knownSpace(scope.id, scope.account);
   check(hash === await idleDocument(scope), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'resume' });
-  checkUnresolved();
+  check(hash === knownSpace(scope.id, scope.account), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'resume' });
 }

@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { CdpSession, resolveChromeExecutable } from './chrome-cdp.mjs';
 import { onePlan } from './flow-ui.mjs';
 
@@ -25,10 +25,10 @@ const reasons = new Set([
   'EVENT_INVALID', 'EVENT_BATCH', 'NAVIGATION_PENDING', 'NAVIGATION_COMMITTED',
   'MARKER_MISSING', 'MARKER_INVALID', 'SPACE_IDENTITY', 'DOCUMENT_IDENTITY',
   'IDLE_CONDITION', 'IDLE_UNVERIFIED', 'OPERATION_INVALID', 'TARGET_CHANGED',
-  'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT', 'INVALID_STATUS',
+  'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT', 'INVALID_STATUS', 'BINDING_CHANGED', 'IDENTITY_UNCONFIRMED',
 ]);
 const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'FILE_SELECTED', 'DRAFT',
-  'AUTH_SCREEN', 'ACCOUNT_HEADER', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
+  'AUTH_SCREEN', 'ACCOUNT_HEADER', 'BINDING_REQUIRED', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
 const pageEvents = new Set(['frameScheduledNavigation', 'frameRequestedNavigation', 'frameStartedNavigating',
   'frameStartedLoading', 'frameNavigated', 'navigatedWithinDocument', 'frameDetached', 'documentOpened',
   'frameAttached', 'frameClearedScheduledNavigation'].map(name => 'Page.' + name));
@@ -68,27 +68,57 @@ const flowStatuses = new Set([
 ]);
 export const flowStatus = (status, fallback = 'FLOW_ERROR') => flowStatuses.has(status) ? status : fallback;
 
-export function publicPageResult(result, flow = false) {
+// The only successful ego image receipt is the zero-credit original
+// produced by saveOriginal in the requested directory.
+function imageReceipt(result, args) {
+  const { path, model, outputs, quotedCredits, aspectRatio, width, height, bytes, sha256 } = result;
+  if (result.submitted !== true || result.submission !== 'confirmed' ||
+      model !== 'Nano Banana 3' || outputs !== 1 || quotedCredits !== 0 ||
+      !['1:1', '9:16', '16:9'].includes(aspectRatio) || aspectRatio !== args?.aspectRatio ||
+      ![width, height, bytes].every(n => Number.isSafeInteger(n) && n > 0) ||
+      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
+      typeof path !== 'string' || typeof args.outputDir !== 'string' ||
+      !/^flow-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(png|jpg)$/.test(basename(path)) ||
+      path !== join(resolve(args.outputDir), basename(path))) return;
+  return { path, model, outputs, quotedCredits, aspectRatio, width, height, bytes, sha256 };
+}
+
+export function publicPageResult(result, flow = false, action = 'status', args) {
   const diagnostic = pageDiagnostic(result);
-  if (!diagnostic && (!flow || (result.ok === true && result.status === 'COMPLETED'))) return result;
-  const read = result.ok === true && ['SIGNED_IN', 'REACHABLE'].includes(result.status);
-  const safe = { ok: read, status: flowStatus(result.status), retryAutomatically: false };
-  if (read) {
+  if (!diagnostic && !flow) return result;
+  const generate = action === 'generate_image';
+  const read = ['open', 'status'].includes(action) && result.ok === true && ['SIGNED_IN', 'REACHABLE'].includes(result.status) &&
+    result.submitted !== true && [undefined, 'not_sent'].includes(result.submission);
+  const image = generate && result.ok === true && result.status === 'COMPLETED' && imageReceipt(result, args);
+  const ok = read || !!image;
+  const invalid = !ok && !diagnostic && (result.ok === true || ['COMPLETED', 'SIGNED_IN', 'REACHABLE'].includes(result.status));
+  const safe = { ok, status: invalid ? 'FLOW_ERROR' : flowStatus(result.status), retryAutomatically: false };
+  if (ok) {
     if (result.url === FLOW) safe.url = FLOW;
     if (['ego-task', 'studio-9333', 'flow-9435'].includes(result.profile)) safe.profile = result.profile;
+    if (image) Object.assign(safe, image);
   }
   if (diagnostic) safe.diagnostic = diagnostic;
-  else if (safe.status !== result.status || (safe.status === 'FLOW_ERROR' && result.diagnostic?.reason === 'INVALID_STATUS')) {
+  else if (invalid || safe.status !== result.status || (safe.status === 'FLOW_ERROR' && result.diagnostic?.reason === 'INVALID_STATUS')) {
     safe.diagnostic = { reason: 'INVALID_STATUS' };
   }
   if (stages.has(result.stage)) safe.stage = result.stage;
   if (['ego-flow', 'ego-gemini', 'flow-chrome'].includes(result.backend)) safe.backend = result.backend;
   if (['ego', 'chrome'].includes(result.target)) safe.target = result.target;
   if (['not_sent', 'unknown', 'confirmed'].includes(result.submission)) safe.submission = result.submission;
-  for (const key of ['submitted', 'connected', 'running', 'launched', 'planVerified', 'identityMatched', 'loggedIn', 'bound']) {
+  const flags = ['submitted', 'connected', 'running', 'launched'];
+  if (!image) flags.push('planVerified', 'identityMatched', 'loggedIn', 'bound');
+  for (const key of flags) {
     if (typeof result[key] === 'boolean') safe[key] = result[key];
   }
-  if (result.lastObservation) {
+  // A malformed delivered round cannot prove that a gesture was never sent.
+  // Keep the operation cached as uncertain unless non-submission is explicit.
+  if (generate && (result.ok !== false || result.submitted !== false ||
+      ![undefined, 'not_sent'].includes(result.submission) || result.status === 'COMPLETED')) {
+    safe.submitted = true;
+    safe.submission = result.submission === 'confirmed' ? 'confirmed' : 'unknown';
+  }
+  if (!ok && result.lastObservation) {
     const { draftStillVisible, emptyGallery } = result.lastObservation;
     if (typeof draftStillVisible === 'boolean' && typeof emptyGallery === 'boolean') {
       safe.lastObservation = { draftStillVisible, emptyGallery };

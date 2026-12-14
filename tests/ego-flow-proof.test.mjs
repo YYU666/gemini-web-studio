@@ -49,7 +49,7 @@ function fixture() {
         log.push(action);
         if (action === 'status') {
           f.onStatus?.();
-          return { status: 'SIGNED_IN', identityMatched: true };
+          return { status: 'SIGNED_IN', bound: true, identityMatched: true };
         }
         if (action === 'new') {
           if (log.includes('create')) throw Object.assign(Error(), { status: 'UNEXPECTED_NEW' });

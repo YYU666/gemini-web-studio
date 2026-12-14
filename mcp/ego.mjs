@@ -93,7 +93,7 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
   const name = flow ? flowName : 'GWS-' + site + '-' + randomUUID();
   const base = { target: 'ego', backend: 'ego-' + site, retryAutomatically: false, running: false, connected: false };
   const writing = action === 'ask' || action === 'generate_image';
-  let bundle, release, finish, reply;
+  let bundle, release, finish, reply, received = false;
   try {
     check(!['spaceId', 'space', 'taskSpace', 'page', 'profileId', 'debugPort', 'executablePath', 'cli']
       .some(k => Object.hasOwn(args, k)), 'INVALID_ARGUMENT');
@@ -124,12 +124,14 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
       }
     }
     const seconds = Math.min(600, Math.max(15, Number(args.timeoutSeconds) || 180));
-    const { result, spaceId, idle, idleDiagnostic } = await invoke(file, request, (seconds + 100) * 1000);
+    const response = await invoke(file, request, (seconds + 100) * 1000);
+    received = true;
+    const { result, spaceId, idle, idleDiagnostic } = response;
     base.connected = Number.isSafeInteger(spaceId);
     const { lockReceipt, ...payload } = result;
-    reply = publicPageResult({ ...base, ...payload }, flow);
+    reply = publicPageResult(flow ? { ...payload, ...base } : { ...base, ...payload }, flow, action, args);
     if (pageDiagnostic(reply) || (flow && reply.status !== result.status)) return reply;
-    if (site === 'flow' && action === 'generate_image' && result.ok) {
+    if (flow && action === 'generate_image' && reply.ok) {
       try {
         const { settleGeneration } = await import('./flow.mjs');
         settleGeneration(lockReceipt);
@@ -140,16 +142,19 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     if (['ACCOUNT_MISMATCH', 'ACCOUNT_UNCONFIRMED', 'ULTRA_UNCONFIRMED', 'AUTH_REQUIRED', 'VERIFICATION_REQUIRED'].includes(result.status)) {
       reply.message = 'ego 内无法核实已绑定的 mu 与当前 Ultra 套餐，请人工检查登录、验证及订阅。禁止自动重发。';
     }
-    if (result.ok && !['PARTIAL', 'PENDING'].includes(result.status) && base.connected) {
-      if (!flow || idle === true) finish = { site, name, action: 'finish', spaceId };
+    if (reply.ok && !['PARTIAL', 'PENDING'].includes(reply.status) && base.connected) {
+      if (!flow || (idle === true && (action === 'generate_image' ||
+          (reply.status === 'SIGNED_IN' && reply.bound === true && reply.identityMatched === true)))) {
+        finish = { site, name, action: 'finish', spaceId };
+      }
       else Object.assign(reply, { finished: false, finishStatus: 'EGO_SPACE_UNVERIFIED',
         finishDiagnostic: pageDiagnostic({ diagnostic: idleDiagnostic }, 'EGO_SPACE_UNVERIFIED') });
     }
     return reply;
   } catch (err) {
-    const unknown = writing && !!err.delivered;
+    const unknown = writing && (received || !!err.delivered);
     return publicPageResult({ ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', diagnostic: pageDiagnostic(err),
-      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' }, flow);
+      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' }, flow, action, args);
   } finally {
     try {
       if (finish) {

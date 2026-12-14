@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { runFlow } from '../../mcp/flow.mjs';
@@ -9,6 +10,8 @@ import { flowLease } from '../../mcp/ego-space.mjs';
 import { FLOW_HOME } from '../../mcp/flow-browser.mjs';
 
 assert.equal(FLOW_HOME, join(process.argv[2], '.gemini-web-studio', 'flow'));
+mkdirSync(FLOW_HOME, { recursive: true });
+writeFileSync(join(FLOW_HOME, 'mu-ultra.sha256'), createHash('sha256').update('mu@example.test').digest('hex'), { flag: 'wx' });
 const lock = join(FLOW_HOME, 'generation.lock');
 const marker = join(FLOW_HOME, 'ego-space.sha256');
 const trace = [];
@@ -38,18 +41,19 @@ const api = {
         trace.push('frame');
         return { frameTree: { frame: { id: 'root', url, loaderId: loader } } };
       },
-      evaluate(fn) {
+      evaluate(fn, data) {
         if (fn.name === 'flowIdle') {
           trace.push('idle');
           const visible = { getClientRects: () => [{}], checkVisibility: () => true };
-          const buttons = [{ ...visible, ariaLabel: 'Google Account', innerText: '' }, { ...visible, innerText: projectButton }];
+          const buttons = [{ ...visible, isConnected: true, ariaLabel: 'Google Account: mu@example.test', innerText: '' },
+            { ...visible, innerText: projectButton }];
           const document = {
             readyState: 'complete', hasFocus: () => false, querySelector: () => null,
             body: { innerText: scenario === 'login-page' ? 'Sign in' : projectButton },
             querySelectorAll: q => q === 'button,[role=button],a' || q === 'button,[role=button]' ? buttons :
               q.startsWith('textarea') && scenario === 'draft' ? [{ ...visible, value: 'draft' }] : [],
           };
-          return idle && runInNewContext('(' + fn + ')()', { document, location: new URL(url) });
+          return idle && runInNewContext('(' + fn + ')(data)', { data, document, crypto, TextEncoder, location: new URL(url) });
         }
         if (scenario === 'quota' || scenario === 'ambiguous') {
           checkpoint = existsSync(marker) && readFileSync(marker, 'utf8');
@@ -58,7 +62,7 @@ const api = {
         if (scenario === 'cancel') throw Object.assign(Error('private'), { status: 'EGO_DISCONNECTED' });
         if (scenario === 'timeout') throw Object.assign(Error('private'), { status: 'TIMEOUT' });
         if (scenario === 'login') return { status: 'AUTH_REQUIRED' };
-        return { status: 'SIGNED_IN' };
+        return { status: 'SIGNED_IN', bound: true, identityMatched: true };
       },
     };
     const task = {
@@ -84,7 +88,8 @@ const backend = { ego: { cli: () => 'offline', invoke: async (_, req) => {
 const call = (s, action = 'status') => { scenario = s; return runFlow(action, {}, backend); };
 const quota = await call('quota');
 const originalId = spaces.get(name).id;
-const retained = !!checkpoint && existsSync(marker) && readFileSync(marker, 'utf8') === checkpoint;
+assert.equal(checkpoint, false);
+const retained = existsSync(marker) && /^[a-f0-9]{64}:[a-f0-9]{64}$/.test(readFileSync(marker, 'utf8'));
 assert.equal(quota.status, 'QUOTA_EXCEEDED');
 assert.equal(quota.submitted, false);
 assert.equal(finishes, 0);
@@ -193,12 +198,11 @@ for (const [action, fault] of [['status', 'no-checkpoint'], ['status', 'ambiguou
   spaces.clear();
   idle = fault !== 'no-checkpoint';
   scenario = fault === 'ambiguous' ? fault : 'quota';
-  if (action === 'generate_image') writeFileSync(join(FLOW_HOME, 'mu-ultra.sha256'), 'a'.repeat(64), { flag: 'wx' });
   const args = action === 'generate_image' ? { prompt: 'fixture' } : {};
   const result = await runFlow(action, args, backend);
   assert.equal(result.status, 'QUOTA_EXCEEDED');
   assert.equal(result.submitted, false);
-  assert.equal(!!checkpoint, idle);
+  assert.equal(checkpoint, false);
   assert.ok(!existsSync(marker) && !existsSync(lock));
   idle = true;
   assert.equal((await call('')).status, 'EGO_SPACE_UNVERIFIED');

@@ -10,7 +10,7 @@ import { resolveNotesDir, todayStr } from './archive.mjs';
 import { check, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
-import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
+import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, idleDocument, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
@@ -24,16 +24,17 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   const finishing = action === 'finish';
   const flow = site === 'flow';
   check(flow ? name === flowName : site === 'gemini' && /^GWS-gemini-[0-9a-f-]{36}$/.test(name), 'EGO_SPACE_MISMATCH');
+  const account = flow ? binding() : undefined;
   if (flow) {
     checkUnresolved();
-    if (action === 'generate_image') check(binding(), 'ACCOUNT_UNCONFIRMED');
+    if (action === 'generate_image') check(account, 'ACCOUNT_UNCONFIRMED');
   }
   const match = async () => (await api.listTaskSpaces()).filter(s => s.name === name);
   const entries = await match();
   const resume = entries.length === 1;
   check(!entries.length ? !finishing : resume && entries[0].ownership === 'agent' &&
     (finishing ? entries[0].id === spaceId : flow), 'EGO_SPACE_MISMATCH');
-  if (flow && resume) knownSpace(entries[0].id);
+  if (flow && resume) knownSpace(entries[0].id, account);
   if (flow && !resume) forgetSpace();
   const task = resume ? await api.useTaskSpace(name) : await api.createTaskSpace(name);
   const id = task.spaceId;
@@ -55,6 +56,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
       check(tabs.length === labels.size && tabs.every(t => t.openedBy === 'agent' && labels.has(t.label)) &&
         tabs.some(t => t.label === page.label), 'EGO_PAGE_CHANGED', 'TAB_SET');
       if (flow) {
+        check(binding() === account, 'EGO_SPACE_UNVERIFIED', 'BINDING_CHANGED');
         const tab = tabs.find(t => t.label === page.label);
         check(new Set(tabs.map(t => t.label)).size === labels.size &&
           new Set(tabs.map(t => t.targetId)).size === labels.size &&
@@ -73,7 +75,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   }
   await guard(page);
   const scope = {
-    id, page, guard, fresh: flow && !resume, account: flow ? binding() : undefined,
+    id, page, guard, fresh: flow && !resume, account,
     async step(p, fn) {
       await guard(p);
       try { return await fn(); }
@@ -102,8 +104,11 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   if (finishing) {
     await siteCheck(scope, page, site === 'flow' ? FLOW : gemini);
     await guard(page);
-    if (flow) await verifyIdle(scope);
-    if (flow) await scope.resumeBarrier();
+    if (flow) {
+      await verifyIdle(scope);
+      await scope.resumeBarrier();
+      knownSpace(id, account);
+    }
     await task.finish({ keep: [] });
     if (flow) {
       check(!(await api.listTaskSpaces()).some(s => s.id === id || s.name === name), 'EGO_FINISH_UNCONFIRMED');
@@ -269,9 +274,20 @@ export async function capture(scope, dir, click, ms, consume) {
   }
 }
 
+// Keep the verified home in memory until the read completes. A negative
+// identity result must never race a published checkpoint, even briefly.
+async function checkpointHome(scope) {
+  check(scope.home && !scope.identityDenied, 'EGO_SPACE_UNVERIFIED', 'IDLE_UNVERIFIED');
+  checkUnresolved();
+  await rememberIdle(scope, scope.home);
+  try { await verifyIdle(scope); }
+  catch (error) { forgetSpace(); throw error; }
+  scope.checkpoint = true;
+}
+
 export function flowRuntime(scope) {
   const p = scope.page;
-  let creating = false;
+  let creating = false, statusOnly = false;
   async function currentDocument() {
     if (creating) {
       const href = await siteCheck(scope, p, FLOW, true);
@@ -308,13 +324,29 @@ export function flowRuntime(scope) {
         catch (error) {
           // Retain a timeout checkpoint only if the same document still
           // has no queued navigation after the failed read.
-          if (action === 'status' && error.status === 'TIMEOUT') await statusDocument.verify();
+          if (action === 'status' && ['TIMEOUT', 'EGO_DISCONNECTED'].includes(error.status)) {
+            await statusDocument.verify();
+            if (scope.home && !state.preparing && !scope.identityDenied &&
+                error.bound !== false && error.identityMatched !== false) await checkpointHome(scope);
+          }
           throw error;
         }
       });
       if (action === 'new' && result.status === 'OK') creating = true;
       if (action === 'status') {
         await statusDocument.verify();
+        if (result.submitted === true || ![undefined, 'not_sent'].includes(result.submission)) scope.identityDenied = true;
+        if (result.bound === false || result.identityMatched === false) scope.identityDenied = true;
+        if (result.status === 'SIGNED_IN') {
+          scope.matched = !scope.identityDenied && !!scope.account && state.account === scope.account &&
+            result.bound === true && result.identityMatched === true;
+          if (state.preparing) check(scope.matched, 'ACCOUNT_UNCONFIRMED');
+          else if (scope.matched && scope.home) await checkpointHome(scope);
+        } else if (statusOnly && scope.home && !scope.identityDenied && result.status === 'QUOTA_EXCEEDED') {
+          // A quota screen may omit identity flags. Independently verify
+          // the same header, binding, idle DOM and document again.
+          await checkpointHome(scope);
+        }
         if (scope.idleError && state.preparing && result.status === 'SIGNED_IN') throw scope.idleError;
       }
       if (action === 'project' && result.status === 'OK') {
@@ -346,6 +378,7 @@ export function flowRuntime(scope) {
   return {
     ego: true,
     async connect(action) {
+      statusOnly = action === 'status';
       if (scope.fresh) {
         const { fence, idleError } = await bootstrapHome(scope);
         const document = pinnedDocument(scope, p, FLOW + '/', fence);
@@ -358,22 +391,17 @@ export function flowRuntime(scope) {
           return session;
         }
         scope.document = document;
-        await rememberIdle(scope);
-        // Generation already holds its own reservation. Never bypass a lock
-        // when reusing a Space, even when the previous call was read-only.
-        if (action !== 'generate_image') await verifyIdle(scope);
-        return session;
+      } else {
+        // Subscribe before navigating. A startup batch is evaluated against
+        // the committed home once, never drained as if it followed status.
+        if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
+        await scope.resumeBarrier();
+        await scope.step(p, () => p.goto(FLOW));
+        await step(() => p.snapshot());
+        scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
       }
-      // Subscribe before navigating. A startup batch is evaluated against
-      // the committed home once, never drained as if it followed status.
-      if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
-      await scope.resumeBarrier();
-      await scope.step(p, () => p.goto(FLOW));
-      await step(() => p.snapshot());
-      scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
-      // A crashed read-only round can resume only on this same empty home.
-      // Active generation remains fenced by generation.lock.
-      await rememberIdle(scope);
+      scope.home = await idleDocument(scope);
+      if (action !== 'generate_image') checkUnresolved();
       return session;
     },
     download: (_, dir, ratio, click, deadline) => capture(scope, dir, click, deadline - Date.now(),
@@ -541,27 +569,23 @@ export async function execute(api, request) {
     const result = request.site === 'flow' ?
       await runOnce(request.action, request.args, flowRuntime(scope)) : await web(scope, request, receipt);
     const reply = { spaceId: scope.id, result };
-    // Preserve only the checkpoint already verified at connect. Resuming
-    // and finishing still require a fresh verifyIdle on the same document.
-    const readOnlyQuota = request.action === 'status' && result.status === 'QUOTA_EXCEEDED' &&
-      result.submitted === false && (result.submission === undefined || result.submission === 'not_sent');
-    let recovered = false;
     if (request.site === 'flow' && scope.dismissed && result.status === 'ULTRA_UNCONFIRMED' &&
         !result.submitted && result.submission === 'not_sent' && scope.document.initial === FLOW + '/') {
-      // Preserve only the original checkpoint, after the lock is released.
-      try { await verifyIdle(scope); recovered = true; }
-      catch (error) {
+      // Recheck the original in-memory home after the lock is released.
+      try {
+        check(scope.matched, 'ACCOUNT_UNCONFIRMED');
+        await checkpointHome(scope);
+      } catch (error) {
         result.cleanupStatus = flowStatus(error.status, 'EGO_SPACE_UNVERIFIED');
         result.cleanupDiagnostic = pageDiagnostic(error, result.cleanupStatus);
       }
     }
-    if (request.site === 'flow' && !result.ok && !readOnlyQuota && !recovered && !['TIMEOUT', 'EGO_DISCONNECTED'].includes(result.status)) {
-      try { forgetSpace(); } catch { /* preserve the business response */ }
-    }
     if (request.site === 'flow' && result.ok) {
       try {
         if (scope.idleError) throw scope.idleError;
-        await rememberIdle(scope);
+        check(scope.matched, 'EGO_SPACE_UNVERIFIED', 'IDENTITY_UNCONFIRMED');
+        if (request.action === 'generate_image') await rememberIdle(scope);
+        else check(scope.checkpoint, 'EGO_SPACE_UNVERIFIED', 'IDLE_UNVERIFIED');
         reply.idle = true;
       } catch (error) {
         reply.idle = false; // Never obscure a successful submission.

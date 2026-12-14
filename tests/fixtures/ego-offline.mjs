@@ -115,7 +115,8 @@ function makeSpace(name) {
         if (fn.name === 'flowUI') {
           const [action] = data;
           log.push(action);
-          if (action === 'status') return { status: scenario === 'login' ? 'AUTH_REQUIRED' : 'SIGNED_IN' };
+          if (action === 'status') return { status: scenario === 'login' ? 'AUTH_REQUIRED' : 'SIGNED_IN',
+            bound: true, identityMatched: true };
           if (action === 'new') {
             tab.url = 'https://flow.google.com/project/new';
             return { status: 'OK', existing: [] };

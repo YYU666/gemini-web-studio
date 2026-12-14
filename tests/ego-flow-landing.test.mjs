@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -76,7 +77,7 @@ function fixture(t) {
       }
       log.push(action);
       f.onStatus?.();
-      return { status: 'SIGNED_IN', identityMatched: true };
+      return { status: 'SIGNED_IN', bound: true, identityMatched: true };
     },
     mouse: { click: () => log.push('click') }, close: () => log.push('close'),
   };
@@ -254,7 +255,7 @@ test('a known widget can load while the new owned home is committing', async t =
     event('frameStartedNavigating', { frameId: 'widget', url: 'https://ogs.google.com/widget' }), commit());
   const reply = await f.call();
   assert.ok(reply.ok && reply.finished);
-  assert.deepEqual(f.log, ['create', 'goto', 'publish', 'status', 'publish', 'use', 'finish']);
+  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
 });
 
 test('pending navigation hidden by a first-read timeout invalidates the checkpoint', async t => {
@@ -270,7 +271,7 @@ test('pending navigation hidden by a first-read timeout invalidates the checkpoi
   refused(await f.call(), ['EGO_SPACE_UNVERIFIED']);
 });
 
-test('recheck the root after publication before allowing the first read', async t => {
+test('recheck the root after publication before allowing finish', async t => {
   const f = fixture(t);
   const tabs = f.task.tabs;
   f.task.tabs = () => {
@@ -278,7 +279,7 @@ test('recheck the root after publication before allowing the first read', async 
     return tabs();
   };
   refused(await f.call(), ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']);
-  assert.deepEqual(f.log, ['create', 'goto', 'publish', 'inject']);
+  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'inject']);
   assert.ok(!fs.existsSync(marker));
 });
 
@@ -307,8 +308,93 @@ test('exceptions with concatenated or nested status and finish details cannot cr
   }
   const backend = { ego: { cli: () => 'offline', invoke: (_, request) => request.action === 'finish'
     ? { result: { status: 'EGO_SPACE_UNVERIFIED private-finish' } }
-    : { spaceId: 42, idle: true, result: { ok: true, status: 'SIGNED_IN', submitted: false } } } };
+    : { spaceId: 42, idle: true, result: { ok: true, status: 'SIGNED_IN', submitted: false, bound: true, identityMatched: true } } } };
   const result = await runFlow('open', {}, backend);
   assert.equal(result.finishStatus, 'EGO_FINISH_FAILED');
   assert.doesNotMatch(JSON.stringify(result), /private-/);
+});
+
+for (const flags of [{ bound: false }, { identityMatched: false }, { bound: undefined }, { identityMatched: 'true' }]) {
+  test('Carbon blocks generation before any operation for ' + Object.keys(flags)[0] + '=' + JSON.stringify(Object.values(flags)[0]), async t => {
+    const f = fixture(t);
+    await f.seed();
+    const evaluate = f.page.evaluate;
+    f.page.evaluate = (fn, args) => fn.name === 'flowIdle' ? evaluate(fn, args) : { ...evaluate(fn, args), ...flags };
+    const result = await f.call('generate_image');
+    refused(result, ['ACCOUNT_UNCONFIRMED']);
+    assert.deepEqual(f.log, ['use', 'goto', 'status']);
+    assert.ok(!fs.existsSync(marker));
+    refused(await f.call(), ['EGO_SPACE_UNVERIFIED']);
+  });
+}
+
+test('Carbon rechecks the binding after staging the checkpoint and before atomic publication', async t => {
+  const f = fixture(t);
+  const path = join(FLOW_HOME, 'mu-ultra.sha256');
+  const write = fs.writeFileSync;
+  const spy = t.mock.method(fs, 'writeFileSync', (file, data, options) => {
+    write(file, data, options);
+    if (String(file).endsWith('.tmp')) {
+      f.log.push('swap');
+      write(path, 'b'.repeat(64));
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+    write(path, 'a'.repeat(64));
+  });
+  const reply = await f.call();
+  assert.ok(f.log.includes('swap') && !f.log.includes('publish') && !f.log.includes('finish'));
+  refused(reply, ['EGO_SPACE_UNVERIFIED']);
+  assert.equal(reply.diagnostic.reason, 'BINDING_CHANGED');
+  assert.deepEqual(fs.readdirSync(FLOW_HOME), ['mu-ultra.sha256']);
+});
+
+test('Carbon rejects a quota checkpoint when identity is explicitly denied', async t => {
+  const f = fixture(t);
+  const evaluate = f.page.evaluate;
+  f.page.evaluate = (fn, args) => fn.name === 'flowIdle' ? evaluate(fn, args) :
+    { status: 'QUOTA_EXCEEDED', identityMatched: false };
+  refused(await f.call('status'), ['QUOTA_EXCEEDED']);
+  assert.deepEqual(f.log, ['create', 'goto']);
+  assert.ok(!fs.existsSync(marker));
+});
+
+for (const [name, change, submission] of [
+  ['no receipt', () => ({}), 'unknown'],
+  ['wrong directory', image => ({ ...image, path: join(home, 'private-path', image.path.split(/[\\/]/).at(-1)) }), 'confirmed'],
+  ['nested image metadata', image => ({ ...image, width: { token: 'private-width' } }), 'confirmed'],
+  ['contradictory completion', image => ({ ...image, submitted: false, submission: 'not_sent' }), 'unknown'],
+  ['confirmed with failed finish', image => image, 'confirmed'],
+]) test('Carbon checks generation receipt and replay for ' + name, async t => {
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  const text = 'offline';
+  fs.writeFileSync(lock, text, { flag: 'wx' });
+  t.after(() => fs.rmSync(lock, { force: true }));
+  const calls = [];
+  const result = change({ ok: true, status: 'COMPLETED', submitted: true, submission: 'confirmed',
+    model: 'Nano Banana 3', outputs: 1, quotedCredits: 0, aspectRatio: '1:1',
+    path: join(home, 'flow-00000000-0000-4000-8000-000000000000.jpg'), width: 512, height: 512,
+    sha256: sha(text), bytes: 1234, stage: 'original', cleanupStatus: 'PAGE_CHANGED',
+    cleanupDiagnostic: { reason: 'NAVIGATION_PENDING', frame: 'root', extra: 'private-token' } });
+  const backend = { ego: { cli: () => 'offline', invoke: (_, request) => {
+    calls.push(request.action);
+    if (request.action === 'finish') throw Object.assign(Error('private-finish'), { status: 'PAGE_CHANGED',
+      diagnostic: { reason: 'LOADER_CHANGED', frame: 'root', phase: 'finish', event: { token: 'private-event' } } });
+    return { spaceId: 42, idle: true, result: { ...result, lockReceipt: sha(JSON.stringify(text)) } };
+  } } };
+  const run = () => runFlow('generate_image', { prompt: 'offline', opId: 'one', outputDir: home }, backend);
+  const reply = await run();
+  assert.deepEqual(await run(), reply);
+  assert.doesNotMatch(JSON.stringify(reply), /private-|lockReceipt/);
+  const valid = name === 'confirmed with failed finish';
+  assert.deepEqual(calls, valid ? ['generate_image', 'finish'] : ['generate_image']);
+  assert.deepEqual([reply.ok, reply.submitted, reply.submission, fs.existsSync(lock)], [valid, true, submission, !valid]);
+  if (valid) {
+    assert.equal(reply.stage, 'original');
+    assert.deepEqual(reply.cleanupDiagnostic, { reason: 'NAVIGATION_PENDING', frame: 'root' });
+    assert.deepEqual(reply.finishDiagnostic, { reason: 'LOADER_CHANGED', frame: 'root', phase: 'finish' });
+  }
 });
