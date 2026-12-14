@@ -25,7 +25,7 @@ const reasons = new Set([
   'EVENT_INVALID', 'EVENT_BATCH', 'NAVIGATION_PENDING', 'NAVIGATION_COMMITTED',
   'MARKER_MISSING', 'MARKER_INVALID', 'SPACE_IDENTITY', 'DOCUMENT_IDENTITY',
   'IDLE_CONDITION', 'IDLE_UNVERIFIED', 'OPERATION_INVALID', 'TARGET_CHANGED',
-  'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT',
+  'TAB_SET', 'PROOF_HANDLE', 'UNEXPECTED_DOCUMENT', 'INVALID_STATUS',
 ]);
 const idleConditions = new Set(['LOADING', 'FOCUSED_EDITOR', 'BUSY', 'FILE_SELECTED', 'DRAFT',
   'AUTH_SCREEN', 'ACCOUNT_HEADER', 'NEW_PROJECT', 'PROMPT_BOX', 'UNKNOWN']);
@@ -50,29 +50,65 @@ export function pageDiagnostic(error, status = error?.status) {
 const stages = new Set(['validate', 'connect', 'status', 'account', 'verify', 'new', 'project', 'sidebar',
   'standard', 'settings', 'image', 'resolution', 'count', 'ratio', 'choose', 'check', 'references',
   'referenceInput', 'insert', 'submit', 'result', 'info', 'details', 'more', 'download', 'original']);
-export function publicPageResult(result) {
+const flowStatuses = new Set([
+  'ACCOUNT_LOADING', 'ACCOUNT_MISMATCH', 'ACCOUNT_UNCONFIRMED', 'AMBIGUOUS_DOWNLOAD', 'AMBIGUOUS_RESULT',
+  'AUTH_REQUIRED', 'COMPLETED', 'CONTROL_UNAVAILABLE', 'COST_CHANGED', 'CREDIT_LIMIT_EXCEEDED',
+  'DOWNLOAD_CANCELED', 'DOWNLOAD_MISMATCH', 'DOWNLOAD_PATH_UNKNOWN', 'DOWNLOAD_TIMEOUT', 'DOWNLOAD_UNAVAILABLE',
+  'EGO_CLEANUP_FAILED', 'EGO_CLI_MISSING', 'EGO_CLI_UNTRUSTED', 'EGO_DISCONNECTED', 'EGO_FINISH_FAILED',
+  'EGO_FINISH_UNCONFIRMED', 'EGO_NOT_RUNNING', 'EGO_PAGE_CHANGED', 'EGO_SPACE_BUSY', 'EGO_SPACE_MISMATCH',
+  'EGO_SPACE_UNVERIFIED', 'EGO_STOPPED', 'EGO_UNAVAILABLE', 'EGO_USER_CONTROL', 'EGO_WINDOWS_REQUIRED',
+  'FLOW_ERROR', 'GENERATION_FAILED', 'IMAGE_CHANGED', 'INVALID_ARGUMENT', 'INVALID_DIRECTORY', 'INVALID_IMAGE',
+  'INVALID_REFERENCE_IMAGE', 'ISOLATION_UNVERIFIED', 'LOAD_TIMEOUT', 'MANUAL_REQUIRED', 'NOT_OPEN', 'NOT_RUNNING',
+  'OPERATION_CACHE_FULL', 'OPERATION_CONFLICT', 'OPERATION_IN_PROGRESS', 'ORIGINAL_UNAVAILABLE', 'PAGE_CHANGED',
+  'PENDING', 'PLAN_CREDITS_UNVERIFIED', 'PRIOR_ATTEMPT_UNRESOLVED', 'PROJECT_CHANGED', 'PROJECT_NOT_EMPTY',
+  'QUOTA_EXCEEDED', 'REACHABLE', 'REFERENCE_CHANGED', 'REFERENCE_UNVERIFIED', 'RESULT_CHANGED', 'RESULT_UNVERIFIED',
+  'SAVE_FAILED', 'SETTINGS_UNVERIFIED', 'SIGNED_IN', 'SUBMIT_CHANGED', 'SUBMIT_DISABLED', 'TIMEOUT',
+  'ULTRA_UNCONFIRMED', 'UNAVAILABLE', 'UNSAFE_DIRECTORY', 'VERIFICATION_REQUIRED', 'VIDEO_UNSUPPORTED',
+  'WINDOWS_REQUIRED', 'WRONG_ASPECT_RATIO',
+]);
+export const flowStatus = (status, fallback = 'FLOW_ERROR') => flowStatuses.has(status) ? status : fallback;
+
+export function publicPageResult(result, flow = false) {
   const diagnostic = pageDiagnostic(result);
-  if (!diagnostic) return result;
-  const safe = { ok: false, status: result.status, diagnostic, retryAutomatically: false };
+  if (!diagnostic && (!flow || (result.ok === true && result.status === 'COMPLETED'))) return result;
+  const read = result.ok === true && ['SIGNED_IN', 'REACHABLE'].includes(result.status);
+  const safe = { ok: read, status: flowStatus(result.status), retryAutomatically: false };
+  if (read) {
+    if (result.url === FLOW) safe.url = FLOW;
+    if (['ego-task', 'studio-9333', 'flow-9435'].includes(result.profile)) safe.profile = result.profile;
+  }
+  if (diagnostic) safe.diagnostic = diagnostic;
+  else if (safe.status !== result.status || (safe.status === 'FLOW_ERROR' && result.diagnostic?.reason === 'INVALID_STATUS')) {
+    safe.diagnostic = { reason: 'INVALID_STATUS' };
+  }
   if (stages.has(result.stage)) safe.stage = result.stage;
   if (['ego-flow', 'ego-gemini', 'flow-chrome'].includes(result.backend)) safe.backend = result.backend;
   if (['ego', 'chrome'].includes(result.target)) safe.target = result.target;
   if (['not_sent', 'unknown', 'confirmed'].includes(result.submission)) safe.submission = result.submission;
-  for (const key of ['submitted', 'connected', 'running', 'launched']) {
+  for (const key of ['submitted', 'connected', 'running', 'launched', 'planVerified', 'identityMatched', 'loggedIn', 'bound']) {
     if (typeof result[key] === 'boolean') safe[key] = result[key];
+  }
+  if (result.lastObservation) {
+    const { draftStillVisible, emptyGallery } = result.lastObservation;
+    if (typeof draftStillVisible === 'boolean' && typeof emptyGallery === 'boolean') {
+      safe.lastObservation = { draftStillVisible, emptyGallery };
+    }
   }
   if (result.cleanupStatus) {
     const cleanup = pageDiagnostic({ status: result.cleanupStatus, diagnostic: result.cleanupDiagnostic });
-    safe.cleanupStatus = cleanup ? result.cleanupStatus : 'EGO_CLEANUP_FAILED';
+    safe.cleanupStatus = flowStatus(result.cleanupStatus, 'EGO_CLEANUP_FAILED');
     if (cleanup) safe.cleanupDiagnostic = cleanup;
   }
   return safe;
 }
 
-export function check(value, status = 'ISOLATION_UNVERIFIED', reason, fields) {
-  if (value) return;
+export function guardError(status, reason, fields) {
   const diagnostic = pageDiagnostic({ status, diagnostic: { reason, ...fields } });
-  throw Object.assign(new Error(status), { status, ...(diagnostic && { diagnostic }) });
+  return Object.assign(new Error(status), { status, ...(diagnostic && { diagnostic }) });
+}
+
+export function check(value, status = 'ISOLATION_UNVERIFIED', reason, fields) {
+  if (!value) throw guardError(status, reason, fields);
 }
 
 export function plainDirectory(path, missing = false) {

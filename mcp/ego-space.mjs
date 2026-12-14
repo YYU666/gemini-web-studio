@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { check, FLOW, FLOW_HOME, localText, plainDirectory } from './flow-browser.mjs';
+import { check, FLOW, FLOW_HOME, guardError, localText, plainDirectory } from './flow-browser.mjs';
 
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 export const flowName = 'GWS-flow';
@@ -162,7 +162,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED') {
 }
 
 // Serialized for Page.evaluate. Return no DOM text or account identifiers.
-function flowIdle() {
+async function flowIdle([account] = []) {
   const visible = el => el.getClientRects().length && el.checkVisibility({ opacityProperty: true });
   const active = selector => [...document.querySelectorAll(selector)].filter(visible);
   if (document.readyState !== 'complete' || !document.body) return 'LOADING';
@@ -173,12 +173,24 @@ function flowIdle() {
   if (/sign in|log in|captcha|verify (you|your)|登录|登入|驗證您|验证您/i.test(document.body.innerText)) return 'AUTH_SCREEN';
   const headers = active('button,[role=button],a').filter(el => /^Google (Account|帐号|帳戶|账号)/i.test(el.ariaLabel || ''));
   if (headers.length !== 1) return 'ACCOUNT_HEADER';
+  if (account) {
+    const label = headers[0].ariaLabel;
+    const ids = label.toLowerCase().match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/g);
+    if (ids?.length !== 1) return 'ACCOUNT_HEADER';
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ids[0]));
+    if (headers[0].ariaLabel !== label || !headers[0].isConnected ||
+        Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') !== account) {
+      return 'ACCOUNT_MISMATCH';
+    }
+  }
   if (location.pathname !== '/') return active('flow-prompt-box').length === 1 || 'PROMPT_BOX';
   return active('button,[role=button]').some(el => /^(add\s+)?(New project|新建项目|新增專案)$/i.test(el.innerText.trim())) || 'NEW_PROJECT';
 }
 
-function requireIdle(idle, phase) {
-  check(idle === true, 'EGO_SPACE_UNVERIFIED', 'IDLE_CONDITION', { idle: idle || 'UNKNOWN', phase });
+function idleFailure(idle, phase) {
+  if (idle === true) return;
+  if (idle === 'ACCOUNT_MISMATCH') return guardError('ACCOUNT_MISMATCH');
+  return guardError('EGO_SPACE_UNVERIFIED', 'IDLE_CONDITION', { idle: idle || 'UNKNOWN', phase });
 }
 
 // Only the caller that just created p1 may enter this one-shot bootstrap.
@@ -202,7 +214,7 @@ export async function bootstrapHome(scope) {
   check([blank, home].includes(entry) && initial.url === entry && !initial.urlFragment,
     status, 'INITIAL_PAGE', rootContext);
   const childEvents = [];
-  let started, scheduled, committedLoader, homeCommit = false;
+  let started, scheduled, committedLoader, homeCommit = false, expectedLoader;
   function consume(events, beforeGoto = false) {
     check(Array.isArray(events), status, 'EVENT_BATCH', rootContext);
     let changed = false;
@@ -228,19 +240,29 @@ export async function bootstrapHome(scope) {
       const url = full ? frame.url : params.url;
       const allowed = beforeGoto ? url === entry : url === home || url === FLOW ||
         (url === blank && entry === blank && !homeCommit);
-      check(!frame?.parentId && !frame?.urlFragment &&
+      check(!frame?.parentId && !frame?.urlFragment && !frame?.unreachableUrl &&
+        [params.url, frame?.url, event.url, event.frame?.url].every(v => v === undefined || v === url) &&
         (allowed || (url === undefined && ['Page.frameStartedLoading', 'Page.frameClearedScheduledNavigation'].includes(method))),
-      status, 'INITIAL_DESTINATION', context);
+        status, 'INITIAL_DESTINATION', context);
+      check(!['reload', 'reloadBypassingCache', 'restore', 'historyDifferentDocument'].includes(params.navigationType),
+        status, 'NAVIGATION_COMMITTED', context);
       if (method === 'Page.frameNavigated') {
-        check(id(frame.loaderId), status, 'INITIAL_COMMIT', context);
+        check(id(frame.loaderId) && (!expectedLoader || frame.loaderId === expectedLoader),
+          status, 'INITIAL_COMMIT', context);
         if (url !== blank) {
           homeCommit = true;
           committedLoader = frame.loaderId;
         }
-        scheduled = started = undefined;
+        scheduled = started = expectedLoader = undefined;
       } else if (method === 'Page.frameClearedScheduledNavigation') scheduled = undefined;
       else if (method === 'Page.frameScheduledNavigation') scheduled = method;
-      else if (pending.test(method)) started = method;
+      else if (pending.test(method)) {
+        if (params.loaderId !== undefined) {
+          check(id(params.loaderId), status, 'INITIAL_COMMIT', context);
+          expectedLoader = params.loaderId;
+        }
+        started = method;
+      }
       else check(method === 'Page.navigatedWithinDocument', status, 'NAVIGATION_COMMITTED', context);
     }
     return changed;
@@ -267,13 +289,18 @@ export async function bootstrapHome(scope) {
     // needs an explicit matching home commit, not merely the same URL.
     observed ??= frame.loaderId;
     if ((committedLoader ?? observed) !== frame.loaderId) { candidate = undefined; continue; }
-    idle = await step(() => p.evaluate(flowIdle));
+    idle = await step(() => p.evaluate(flowIdle, [scope.account]));
+    check(idle !== 'ACCOUNT_MISMATCH', 'ACCOUNT_MISMATCH');
     if (candidate === frame.loaderId && (idle === true ||
         !['LOADING', 'BUSY', 'ACCOUNT_HEADER', 'NEW_PROJECT'].includes(idle) || attempt === 24)) {
       const fence = navigationFence(home);
       fence.observe(snapshot);
-      fence.drain(childEvents);
-      return { fence, idle };
+      try { fence.drain(childEvents); }
+      catch (error) {
+        if (error.diagnostic) error.diagnostic.phase = 'bootstrap';
+        throw error;
+      }
+      return { fence, idleError: idleFailure(idle, 'bootstrap') };
     }
     candidate = frame.loaderId;
   }
@@ -297,11 +324,21 @@ export async function idleDocument(scope) {
     return digest([flowName, scope.id, id, loaderId, url]);
   };
   const before = await inspect();
-  const idle = await scope.step(p, () => p.evaluate(flowIdle));
-  requireIdle(idle, 'idle');
+  const idle = await scope.step(p, () => p.evaluate(flowIdle, [scope.account]));
+  const failure = idleFailure(idle, 'idle');
+  if (failure) throw failure;
   check(before === await inspect(), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
   if (scope.document) await scope.document.verify();
-  else fence.drain(await scope.step(p, () => p.events()));
+  else {
+    fence.drain(await scope.step(p, () => p.events()));
+    // Retain this same fence until the resumed goto / finish. An event
+    // arriving just after the idle read must not become startup history.
+    scope.resumeBarrier = async () => {
+      await inspect();
+      fence.drain(await scope.step(p, () => p.events()));
+      await scope.guard(p);
+    };
+  }
   return before;
 }
 
@@ -311,6 +348,8 @@ export async function rememberIdle(scope) {
   check(href === expected || (scope.project && href === expected + '/'), 'EGO_SPACE_UNVERIFIED', 'UNEXPECTED_DOCUMENT');
   const hash = await idleDocument(scope);
   check(href === await scope.step(scope.page, () => scope.page.url()), 'EGO_SPACE_UNVERIFIED', 'URL_CHANGED');
+  await scope.document?.verify();
+  await scope.guard(scope.page);
   plainDirectory(FLOW_HOME, true);
   mkdirSync(FLOW_HOME, { recursive: true });
   plainDirectory(FLOW_HOME);

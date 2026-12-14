@@ -108,11 +108,15 @@ async function scenario(key) {
       },
       evaluate(fn, data) {
         if (fn.name === 'flowIdle') {
+          if (key === 'switched') {
+            if (count('idle')) header.ariaLabel = 'Google Account: other (other@example.test)';
+            log.push('idle');
+          }
           if (key === 'split' && current === 'open') {
             flow.readyState = count('idle') ? 'complete' : 'interactive';
             log.push('idle');
           }
-          return runInNewContext('(' + fn + ')()', context());
+          return runInNewContext('(' + fn + ')(data)', { ...context(), data });
         }
         const [action] = data;
         if (action === 'status') return runInNewContext('(' + fn + ')(data)', { ...context(), data });
@@ -190,6 +194,12 @@ async function scenario(key) {
       const retry = await call(action);
       console.log(JSON.stringify({ key, action, first: reply.status, stage: reply.stage, retry: retry.status,
         marker: existsSync(marker), lock: existsSync(lock), clicks: count('click'), diagnostic: reply.diagnostic }));
+      if (key === 'switched') {
+        assert.equal(reply.status, 'ACCOUNT_MISMATCH');
+        assert.equal(retry.status, 'EGO_SPACE_UNVERIFIED');
+        assert.ok(!existsSync(marker) && !existsSync(lock));
+        assert.deepEqual(log, ['idle', 'idle']);
+      }
       return { key, result: reply };
     }
     assert.ok(reply.ok && reply.identityMatched && !reply.planVerified && !reply.finished, JSON.stringify(reply));
@@ -228,3 +238,4 @@ for (const { key, result, next, follow, before, count, log } of cases) {
   assert.ok(log.lastIndexOf('activate') > log.indexOf('close'));
   assert.equal(count('dismiss'), bad ? 1 : 2);
 }
+assert.equal((await scenario('switched')).result.status, 'ACCOUNT_MISMATCH');

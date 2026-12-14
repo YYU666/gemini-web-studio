@@ -205,8 +205,13 @@ export async function runOnce(action, args, {
       }
     }
     const status = await ui('status', ['LOADING', 'REACHABLE'], action === 'status' ? 1500 : 12000);
-    if (!generate) return publicPageResult({ ...base, ...status, ...(ego && { planVerified: false }),
-      ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false });
+    if (!generate) {
+      const { loggedIn, bound, identityMatched } = status;
+      return publicPageResult({ ...base, status: status.status, loggedIn: loggedIn === true, bound: bound === true,
+        identityMatched: identityMatched === true, ...(ego && { planVerified: false }),
+        ...(status.submission !== undefined && { submission: status.submission === 'not_sent' ? 'not_sent' : 'unknown' }),
+        ok: ['SIGNED_IN', 'REACHABLE'].includes(status.status), submitted: false }, true);
+    }
     check(status.status === 'SIGNED_IN', status.status);
     async function perform(step, wait, limit) {
       const result = await ui(step, wait, limit);
@@ -357,7 +362,7 @@ export async function runOnce(action, args, {
       }
     }
     return publicPageResult({ ...base, ok: false, status: err.status || 'FLOW_ERROR', diagnostic: pageDiagnostic(err),
-      stage, submission, submitted: submission !== 'not_sent', retryAutomatically: false });
+      stage, submission, submitted: submission !== 'not_sent', retryAutomatically: false }, true);
   } finally {
     await operation?.dispose().catch(() => {});
     if (!ego) await proof?.close().catch(() => {});

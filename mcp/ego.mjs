@@ -7,7 +7,7 @@ import { join, resolve, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { buildPromptWithContext, chatOptions } from './chrome-cdp.mjs';
 import { flowLease, flowName } from './ego-space.mjs';
-import { check, pageDiagnostic, publicPageResult } from './flow-browser.mjs';
+import { check, flowStatus, pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 
 const version = '0.6.5.30';
 const digest = '1e516a4efbe3af0b627e7d6964942ed44800a88dda52e6f8c05501ffd09b6d76';
@@ -127,11 +127,8 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     const { result, spaceId, idle, idleDiagnostic } = await invoke(file, request, (seconds + 100) * 1000);
     base.connected = Number.isSafeInteger(spaceId);
     const { lockReceipt, ...payload } = result;
-    reply = publicPageResult({ ...base, ...payload });
-    if (pageDiagnostic(reply)) return reply;
-    if (reply.cleanupStatus) reply.cleanupDiagnostic = pageDiagnostic({
-      status: reply.cleanupStatus, diagnostic: reply.cleanupDiagnostic,
-    });
+    reply = publicPageResult({ ...base, ...payload }, flow);
+    if (pageDiagnostic(reply) || (flow && reply.status !== result.status)) return reply;
     if (site === 'flow' && action === 'generate_image' && result.ok) {
       try {
         const { settleGeneration } = await import('./flow.mjs');
@@ -152,14 +149,14 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
   } catch (err) {
     const unknown = writing && !!err.delivered;
     return publicPageResult({ ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', diagnostic: pageDiagnostic(err),
-      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' });
+      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' }, flow);
   } finally {
     try {
       if (finish) {
         const end = await invoke(await cli(), finish, 20000);
         reply.finished = end.finished === true;
         if (!reply.finished) {
-          reply.finishStatus = end.result?.status || 'EGO_FINISH_FAILED';
+          reply.finishStatus = flowStatus(end.result?.status, 'EGO_FINISH_FAILED');
           reply.finishDiagnostic = pageDiagnostic(end.result);
         }
       }

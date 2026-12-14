@@ -84,6 +84,7 @@ function fixture(t) {
   const task = { name: 'GWS-flow', ownership: 'agent', spaceId: 42, page: () => page,
     tabs: () => f.tabs.map(item => ({ ...item })), finish() { log.push('finish'); f.exists = false; },
     newPage: () => log.push('proof') };
+  f.task = task;
   const api = {
     listTaskSpaces: () => f.exists ? [{ name: task.name, ownership: task.ownership, id: 42 }] : [],
     createTaskSpace() { log.push('create'); f.exists = true; return task; },
@@ -208,3 +209,106 @@ for (const action of ['open', 'generate_image']) {
     t.diagnostic(JSON.stringify({ status: reply.status, trace: f.log }));
   });
 }
+
+for (const [name, frameId, reason] of [
+  ['unknown', 'unknown', 'FRAME_UNKNOWN'], ['missing', undefined, 'FRAME_INVALID'],
+  ['conflicting', 'unknown', 'FRAME_CONFLICT'],
+]) test('reject ' + name + ' frame before the matching home commit', async t => {
+  const f = fixture(t);
+  const request = event('frameStartedNavigating', { frameId, url: external });
+  if (name === 'conflicting') request.frameId = frame.id;
+  f.onGoto = () => f.queue.push(request, commit());
+  const reply = await f.call();
+  refused(reply, ['PAGE_CHANGED']);
+  assert.equal(reply.diagnostic.reason, reason);
+  assert.deepEqual(f.log, ['create', 'goto']);
+  assert.ok(!fs.existsSync(marker));
+});
+
+for (const [name, inject] of [
+  ['loader changed', f => { f.frame.loaderId = 'private-other'; }],
+  ['root pending', f => f.queue.push(...pending())],
+  ['foreign trip', f => f.queue.push(...trip())],
+  ['root pending and read timeout', f => {
+    f.queue.push(...pending());
+    f.onStatus = () => { throw Object.assign(Error(), { status: 'TIMEOUT' }); };
+  }],
+]) for (const resume of [false, true]) {
+  test('reject ' + name + ' after ' + (resume ? 'resume' : 'initial') + ' idle drain', async t => {
+    const f = fixture(t);
+    const previous = resume && await f.seed();
+    f.onIdle = () => {
+      f.onIdle = undefined;
+      f.onDrain = () => { f.onDrain = undefined; f.log.push('inject'); inject(f); };
+    };
+    const reply = await f.call();
+    refused(reply, ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']);
+    assert.deepEqual(f.log, resume ? ['use', 'inject'] : ['create', 'goto', 'inject']);
+    if (fs.existsSync(marker)) assert.equal(fs.readFileSync(marker, 'utf8'), previous);
+  });
+}
+
+test('a known widget can load while the new owned home is committing', async t => {
+  const f = fixture(t);
+  f.onGoto = () => f.queue.push(event('frameAttached', { frameId: 'widget', parentFrameId: frame.id }),
+    event('frameStartedNavigating', { frameId: 'widget', url: 'https://ogs.google.com/widget' }), commit());
+  const reply = await f.call();
+  assert.ok(reply.ok && reply.finished);
+  assert.deepEqual(f.log, ['create', 'goto', 'publish', 'status', 'publish', 'use', 'finish']);
+});
+
+test('pending navigation hidden by a first-read timeout invalidates the checkpoint', async t => {
+  const f = fixture(t);
+  f.onStatus = () => {
+    f.queue.push(...pending());
+    throw Object.assign(Error('private-details'), { status: 'TIMEOUT' });
+  };
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.equal(result.diagnostic.reason, 'NAVIGATION_PENDING');
+  assert.ok(!fs.existsSync(marker));
+  refused(await f.call(), ['EGO_SPACE_UNVERIFIED']);
+});
+
+test('recheck the root after publication before allowing the first read', async t => {
+  const f = fixture(t);
+  const tabs = f.task.tabs;
+  f.task.tabs = () => {
+    if (f.log.at(-1) === 'publish') { f.log.push('inject'); f.queue.push(...trip()); }
+    return tabs();
+  };
+  refused(await f.call(), ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']);
+  assert.deepEqual(f.log, ['create', 'goto', 'publish', 'inject']);
+  assert.ok(!fs.existsSync(marker));
+});
+
+for (const status of ['PAGE_CHANGED', 'EGO_SPACE_UNVERIFIED']) {
+  test(status + ' rejects extra fields from the evaluated status and round result', async t => {
+    const f = fixture(t);
+    const evaluate = f.page.evaluate;
+    const sensitive = { url: external, targetId: 'private-target', path: home, debug: { frame, note: 'private-note' } };
+    f.page.evaluate = (fn, data) => fn.name === 'flowIdle' ? evaluate(fn, data) : { status, ...sensitive };
+    refused(await f.call(), [status]);
+    const backend = { ego: { cli: () => 'offline', invoke: () => ({ spaceId: 42,
+      result: { ok: false, submitted: false, status, ...sensitive, cleanupStatus: 'private-cleanup' } }) } };
+    const reply = await runFlow('open', {}, backend);
+    refused(reply, [status]);
+    assert.equal(reply.cleanupStatus, 'EGO_CLEANUP_FAILED');
+  });
+}
+
+test('exceptions with concatenated or nested status and finish details cannot cross the boundary', async t => {
+  const f = fixture(t);
+  for (const status of ['PAGE_CHANGED private-detail', { code: 'EGO_SPACE_UNVERIFIED', url: external }]) {
+    f.exists = false;
+    f.frame = { ...frame, url: 'about:blank' };
+    f.onGoto = () => { throw Object.assign(Error('private-message'), { status }); };
+    refused(await f.call(), ['FLOW_ERROR']);
+  }
+  const backend = { ego: { cli: () => 'offline', invoke: (_, request) => request.action === 'finish'
+    ? { result: { status: 'EGO_SPACE_UNVERIFIED private-finish' } }
+    : { spaceId: 42, idle: true, result: { ok: true, status: 'SIGNED_IN', submitted: false } } } };
+  const result = await runFlow('open', {}, backend);
+  assert.equal(result.finishStatus, 'EGO_FINISH_FAILED');
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
+});

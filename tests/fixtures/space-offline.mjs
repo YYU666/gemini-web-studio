@@ -99,9 +99,9 @@ assert.equal(creates, 1);
 assert.equal(finishes, 1);
 assert.equal(spaces.size, 0);
 assert.ok(!existsSync(marker));
-const verification = ['use:' + originalId, 'frame', 'idle', 'frame', 'events'];
-assert.deepEqual(trace.slice(0, 7), ['round:status', ...verification, 'goto:' + originalId]);
-assert.deepEqual(trace.slice(-7), ['round:finish', ...verification, 'finish:' + originalId]);
+const verification = ['use:' + originalId, 'frame', 'idle', 'frame', 'events', 'frame', 'events'];
+assert.deepEqual(trace.slice(0, 9), ['round:status', ...verification, 'goto:' + originalId]);
+assert.deepEqual(trace.slice(-9), ['round:finish', ...verification, 'finish:' + originalId]);
 
 // Exercise the real flowIdle callback with the icon and title on separate lines.
 const buttonCases = [

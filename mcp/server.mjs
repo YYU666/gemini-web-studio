@@ -308,11 +308,14 @@ async function handleMessage(msg, serverVersion, started, generation) {
     };
   } catch (err) {
     if (pageDiagnostic(err)) return { jsonrpc: '2.0', id, result: toolResult(err) };
+    if (typeof msg.params?.name === 'string' && msg.params.name.startsWith('gemini_flow_')) {
+      return { jsonrpc: '2.0', id, result: toolResult({ ok: false, status: 'FLOW_ERROR', retryAutomatically: false }) };
+    }
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, status: 'TOOL_ERROR' }, null, 2) }],
         isError: true,
       },
     };

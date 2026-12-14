@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
 import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
 import { resolveNotesDir, todayStr } from './archive.mjs';
-import { check, FLOW, pageDiagnostic, pageOperation, plainDirectory } from './flow-browser.mjs';
+import { check, FLOW, flowStatus, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
 import { bootstrapHome, checkUnresolved, flowLease, flowName, forgetSpace, knownSpace, navigationFence, rememberIdle, verifyIdle } from './ego-space.mjs';
@@ -73,7 +73,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
   }
   await guard(page);
   const scope = {
-    id, page, guard, fresh: flow && !resume,
+    id, page, guard, fresh: flow && !resume, account: flow ? binding() : undefined,
     async step(p, fn) {
       await guard(p);
       try { return await fn(); }
@@ -103,6 +103,7 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
     await siteCheck(scope, page, site === 'flow' ? FLOW : gemini);
     await guard(page);
     if (flow) await verifyIdle(scope);
+    if (flow) await scope.resumeBarrier();
     await task.finish({ keep: [] });
     if (flow) {
       check(!(await api.listTaskSpaces()).some(s => s.id === id || s.name === name), 'EGO_FINISH_UNCONFIRMED');
@@ -115,7 +116,9 @@ export async function ownSpace(api, { name, site, spaceId, action }) {
 }
 
 async function siteCheck(scope, p, origin, exact = false) {
-  const url = new URL(await scope.step(p, () => p.url()));
+  const raw = await scope.step(p, () => p.url());
+  check(typeof raw === 'string' && URL.canParse(raw), 'PAGE_CHANGED', 'SITE_CHANGED');
+  const url = new URL(raw);
   if (url.origin === authenticated) check(false, /challenge|verify/i.test(url.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED', 'SITE_CHANGED');
   if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
@@ -297,11 +300,21 @@ export function flowRuntime(scope) {
     },
     async ui(action, state) {
       if (scope.idleError && action !== 'status') throw scope.idleError;
+      const statusDocument = scope.document ?? scope.readOnly;
+      if (action === 'status') await statusDocument.verify();
       if (action === 'new') await Promise.all([scope.document.verify(), scope.proofNavigation?.verify()]);
-      const result = await step(() => p.evaluate(flowUI, [action, state]));
+      const result = await step(async () => {
+        try { return await p.evaluate(flowUI, [action, state]); }
+        catch (error) {
+          // Retain a timeout checkpoint only if the same document still
+          // has no queued navigation after the failed read.
+          if (action === 'status' && error.status === 'TIMEOUT') await statusDocument.verify();
+          throw error;
+        }
+      });
       if (action === 'new' && result.status === 'OK') creating = true;
       if (action === 'status') {
-        await (scope.document ?? scope.readOnly).verify();
+        await statusDocument.verify();
         if (scope.idleError && state.preparing && result.status === 'SIGNED_IN') throw scope.idleError;
       }
       if (action === 'project' && result.status === 'OK') {
@@ -334,16 +347,14 @@ export function flowRuntime(scope) {
     ego: true,
     async connect(action) {
       if (scope.fresh) {
-        const { fence, idle } = await bootstrapHome(scope);
+        const { fence, idleError } = await bootstrapHome(scope);
         const document = pinnedDocument(scope, p, FLOW + '/', fence);
         await document.verify();
-        if (idle !== true) {
+        if (idleError) {
           // Report a login or quota screen without allowing any page action,
           // creating a checkpoint or authorizing a later round.
           scope.readOnly = document;
-          scope.idleError = Object.assign(Error('EGO_SPACE_UNVERIFIED'), { status: 'EGO_SPACE_UNVERIFIED',
-            diagnostic: pageDiagnostic({ status: 'EGO_SPACE_UNVERIFIED',
-              diagnostic: { phase: 'bootstrap', reason: 'IDLE_CONDITION', idle: idle || 'UNKNOWN' } }) });
+          scope.idleError = idleError;
           return session;
         }
         scope.document = document;
@@ -356,6 +367,7 @@ export function flowRuntime(scope) {
       // Subscribe before navigating. A startup batch is evaluated against
       // the committed home once, never drained as if it followed status.
       if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
+      await scope.resumeBarrier();
       await scope.step(p, () => p.goto(FLOW));
       await step(() => p.snapshot());
       scope.document = await watchDocument(scope, p, FLOW + '/', [FLOW + '/']);
@@ -539,7 +551,7 @@ export async function execute(api, request) {
       // Preserve only the original checkpoint, after the lock is released.
       try { await verifyIdle(scope); recovered = true; }
       catch (error) {
-        result.cleanupStatus = error.status || 'EGO_SPACE_UNVERIFIED';
+        result.cleanupStatus = flowStatus(error.status, 'EGO_SPACE_UNVERIFIED');
         result.cleanupDiagnostic = pageDiagnostic(error, result.cleanupStatus);
       }
     }
@@ -558,8 +570,9 @@ export async function execute(api, request) {
     }
     return reply;
   } catch (err) {
-    return { spaceId: scope?.id, result: { ok: false, status: err.status || 'EGO_STOPPED', diagnostic: pageDiagnostic(err),
-      submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' } };
+    return { spaceId: scope?.id, result: publicPageResult({ ok: false, status: err.status || 'EGO_STOPPED',
+      diagnostic: pageDiagnostic(err), submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' },
+    request.site === 'flow') };
   } finally { release?.(); }
 }
 
