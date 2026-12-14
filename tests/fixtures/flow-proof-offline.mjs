@@ -63,6 +63,8 @@ async function scenario(key) {
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
+    const history = url => ({ method: 'Page.navigatedWithinDocument', params: {
+      frameId: frame().id, url, navigationType: 'historyApi' } });
     const home = labs ? 'https://labs.google/fx/tools/flow/' : 'https://flow.google.com/';
     const child = { id: 'backgroundImage', parentId: frame().id, loaderId: 'child', url: 'about:blank' };
     const childURL = ['ntp-other', 'ntp-labs'].includes(key) ? 'https://widget.invalid/hidden' :
@@ -148,6 +150,14 @@ async function scenario(key) {
           if (labs) assert.equal(href, spa ? home.slice(0, -1) : home);
           buttons[1].click = () => {
             href = (key === 'ntp-labs' ? 'https://flow.google.com/' : home) + 'project/test';
+            if (key === 'ntp-labs') {
+              loader = 'migrated';
+              commit();
+            } else if (spa) {
+              const enter = () => { queue.push(history(href)); log.push('spa-project'); };
+              if (labs) deferred = enter;
+              else { queue.push(history(home)); enter(); }
+            }
             flow.body.innerText = 'Start creating or drop media';
             log.push('project');
           };
@@ -193,6 +203,11 @@ async function scenario(key) {
             object.dom = submitDom({ header, button, prompt: 'fixture', href, price: labs ? 7 : undefined, document: flow });
             Object.assign(object, object.dom.object);
           }
+          if (spa && count('locate') === 2) {
+            href += '/';
+            queue.push(history(href));
+            log.push('slash');
+          }
         }
         if (!args.length || ['account', 'verify', 'submit', 'confirmSubmit'].includes(action)) {
           if (action === 'confirmSubmit') log.push('hit');
@@ -203,7 +218,8 @@ async function scenario(key) {
         return { result: { value: { status: 'OK', x: 3, y: 4, asset: 'fixture' } } };
       },
       mouse: { click() { assert.equal(active, 'p1'); log.push('click'); }, move() {} },
-      async waitForEvent() { return { saveAs(file) { writeFileSync(file, png()); } }; },
+      async waitForEvent() { return { saveAs(file) { writeFileSync(file, png()); log.push('saved'); } }; },
+      normalize() { if (spa && href.endsWith('/test/')) href = href.slice(0, -1); },
     };
   }
   const api = {
@@ -219,6 +235,7 @@ async function scenario(key) {
   const backend = { ego: { cli: () => 'fixture', invoke(_, req) {
     // Lost finish transport leaves a real verified checkpoint for the next call.
     if (req.action === 'finish' && ['open', 'status'].includes(current) && !count('click')) throw Error('lost finish');
+    if (req.action === 'finish' && current === 'generate_image') space.page().normalize();
     return execute(api, structuredClone(req));
   } } };
   const call = action => {
@@ -269,7 +286,11 @@ for (const { key, result, next, follow, before, count, log } of cases) {
   assert.deepEqual(readFileSync(result.path), png());
   assert.ok(follow.finished && follow.identityMatched && follow.status === 'SIGNED_IN');
   assert.deepEqual(before, { creates: 1, uses: 3, tabs: 0, panel: false, checkpoint: false, lock: false });
-  for (const action of ['click', 'project', 'hit']) assert.equal(count(action), 1);
+  for (const action of ['click', 'project', 'hit', 'saved']) assert.equal(count(action), 1);
+  if (key.startsWith('ntp-spa')) {
+    assert.equal(count('spa-project'), 1);
+    assert.equal(count('slash'), 1);
+  }
   assert.equal(count('locate'), 2);
   assert.equal(count('open'), 0);
   assert.equal(count('dismiss'), 2);

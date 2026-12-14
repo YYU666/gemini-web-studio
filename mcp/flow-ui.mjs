@@ -53,6 +53,8 @@ export async function flowUI(action, state = {}, operation) {
     return fail(/challenge|verify/i.test(location.pathname) ? 'VERIFICATION_REQUIRED' : 'AUTH_REQUIRED');
   }
   const projectId = url => /^https:\/\/(?:flow\.google\.com|labs\.google\/fx\/tools\/flow)\/project\/([\w-]+)\/?$/.exec(url)?.[1];
+  const sameHref = href => href === location.href || (ego && projectId(href) && projectId(location.href) &&
+    href.replace(/\/$/, '') === location.href.replace(/\/$/, ''));
   const id = projectId(location.href);
   const home = ['https://flow.google.com/', 'https://labs.google/fx/tools/flow', 'https://labs.google/fx/tools/flow/'].includes(location.href);
   if (!home && !id) {
@@ -101,7 +103,7 @@ export async function flowUI(action, state = {}, operation) {
   if (/generation failed|failed to generate|couldn.t generate|blocked by|生成失败/i.test(alerts)) return fail('GENERATION_FAILED');
 
   const newProject = one(buttons.filter(b => /^(add )?(New project|新建项目|新增專案)$/i.test(text(b))));
-  if (project && (id !== project || (state.projectHref && state.projectHref !== location.href))) return fail('PROJECT_CHANGED');
+  if (project && (id !== project || (state.projectHref && !sameHref(state.projectHref)))) return fail('PROJECT_CHANGED');
   const editor = one(all('[role=textbox][contenteditable=true]'));
   // Flow marks the header aria-hidden while a settings or account panel is
   // open. Read its identity for comparison, never click a hidden control.
@@ -122,7 +124,7 @@ export async function flowUI(action, state = {}, operation) {
   if (!account || !identity) return fail('ACCOUNT_UNCONFIRMED');
   if (await digest(identity) !== account) return fail('ACCOUNT_MISMATCH');
   if (!avatar.isConnected || identity !== email(avatar.ariaLabel)) return fail('ACCOUNT_UNCONFIRMED');
-  if (operation?.header && (operation.header !== avatar || operation.changed || operation.href !== location.href)) {
+  if (operation?.header && (operation.header !== avatar || operation.changed || !sameHref(operation.href))) {
     return fail('ACCOUNT_UNCONFIRMED');
   }
   const excluded = 'button,a,[role=button],[role=link],[role=option],[data-promo],[class*="promo" i],' +
@@ -161,7 +163,9 @@ export async function flowUI(action, state = {}, operation) {
   }
   if (panel) return fail('MANUAL_REQUIRED');
   if (action === 'new') {
-    if (!home) return fail('PROJECT_CHANGED');
+    if (!home || (ego && state.sourceHome !== (location.href.endsWith('/') ? location.href : location.href + '/'))) {
+      return fail('PROJECT_CHANGED');
+    }
     const existing = all('a[href]').map(a => projectId(a.href)).filter(Boolean);
     return { ...click(newProject), existing };
   }
@@ -192,7 +196,7 @@ export async function flowUI(action, state = {}, operation) {
   const overlays = () => all(overlaySelector);
   const track = operation?.settings;
   const sameSource = () => track && track.editor === editor && track.composer === composer &&
-    track.trigger === trigger && track.project === id && track.href === location.href && composer.contains(trigger);
+    track.trigger === trigger && track.project === id && sameHref(track.href) && composer.contains(trigger);
   if (state.references) {
     const refs = state.references;
     const bad = () => fail('REFERENCE_UNVERIFIED');
@@ -209,7 +213,7 @@ export async function flowUI(action, state = {}, operation) {
     const ref = operation?.reference;
     const source = () => sameSource() && editor.isConnected && composer.isConnected && avatar.isConnected &&
       identity === email(avatar.ariaLabel) && !operation.changed && !operation.reference?.changed &&
-      track.href === location.href && trigger.isConnected && !editor.contains(input) &&
+      sameHref(track.href) && trigger.isConnected && !editor.contains(input) &&
       one([...document.querySelectorAll('flow-prompt-box')]) === composer &&
       one(all('[role=textbox][contenteditable=true]')) === editor &&
       root && root.isConnected && visible(root) && root.closest('flow-prompt-box') === composer &&
@@ -318,7 +322,7 @@ export async function flowUI(action, state = {}, operation) {
     const overlay = one(overlays());
     if (!overlay || overlay === track?.overlay || !editor.isConnected || !trigger.isConnected ||
         !avatar.isConnected || identity !== email(avatar.ariaLabel) || operation.changed ||
-        projectId(location.href) !== project || (state.projectHref && state.projectHref !== location.href)) return fail('SETTINGS_UNVERIFIED');
+        projectId(location.href) !== project || (state.projectHref && !sameHref(state.projectHref))) return fail('SETTINGS_UNVERIFIED');
     operation.settings = { editor, composer, trigger, project: id, href: location.href, overlay, reopened: !!track };
     return ok;
   }
@@ -391,7 +395,7 @@ export async function flowUI(action, state = {}, operation) {
       const previous = operation.submission;
       if (((ego || state.references) && !track?.reopened) || !submit.isConnected || !editor.isConnected ||
           (previous && (previous.button !== submit || previous.avatar !== avatar || previous.editor !== editor ||
-            previous.href !== location.href || previous.composer !== composer || previous.trigger !== trigger))) {
+            !sameHref(previous.href) || previous.composer !== composer || previous.trigger !== trigger))) {
         return fail('SUBMIT_CHANGED');
       }
       operation.submission ??= { button: submit, avatar, editor, composer, trigger, href: location.href };

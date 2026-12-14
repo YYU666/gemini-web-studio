@@ -158,12 +158,51 @@ for (const [name, input] of [
   if (name === 'second root commit') assert.equal(reply.diagnostic.event, 'Page.frameNavigated');
 });
 
-for (const url of [flow + 'project/private', 'https://one.google.com/']) {
-  test('pinned non-home keeps exact slash spelling for ' + url, () => {
+test('pinned One keeps its exact slash spelling', () => {
+  const url = 'https://one.google.com/';
+  const fence = navigationFence(url);
+  const frame = { id: root, loaderId: loader, url };
+  fence.observe({ frame });
+  assert.throws(() => fence.observe({ frame: { ...frame, url: url.slice(0, -1) } }), { status: 'PAGE_CHANGED' });
+});
+
+for (const base of [flow, labs]) {
+  const project = base + 'project/private';
+  const pin = (url, loaderId = loader) => {
     const fence = navigationFence(url);
-    const frame = { id: root, loaderId: loader, url };
-    fence.observe({ frame });
-    const alternate = url.endsWith('/') ? url.slice(0, -1) : url + '/';
-    assert.throws(() => fence.observe({ frame: { ...frame, url: alternate } }), { status: 'PAGE_CHANGED' });
+    fence.observe({ frame: { id: root, loaderId, url } });
+    return fence;
+  };
+  const reject = fn => assert.throws(fn, { status: 'PAGE_CHANGED' });
+  test('only the pinned project may normalize its trailing slash on ' + base, () => {
+    const f = pin(project);
+    f.begin([history(base.slice(0, -1)), history(project)], [project], pin(base));
+    f.observe({ frame: { id: root, loaderId: loader, url: project + '/' } });
+    f.drain([history(project + '/')]);
+    reject(() => f.drain([history(project + '/')]));
+    reject(() => f.drain([within(project, { navigationType: 'historySameDocument' })]));
+    reject(() => f.drain([history(base)]));
+    for (const suffix of ['//', '?', '#', '/edit', '2']) {
+      reject(() => f.observe({ frame: { id: root, loaderId: loader, url: project + suffix } }));
+    }
+  });
+  test('an explicit return to the same home is a one-time transition on ' + base, () => {
+    const f = pin(base);
+    f.begin([history(base.slice(0, -1))], [base], pin(project));
+    reject(() => f.drain([history(project)]));
+    reject(() => f.drain([history(base)]));
+    reject(() => pin(base).begin([history(base)], [base]));
+    reject(() => pin(base).begin([history(base)], [base], pin((base === labs ? flow : labs) + 'project/private')));
+    reject(() => pin(base).begin([history(base)], [base], pin(project, 'previous')));
+  });
+  test('project history cannot clear a pending load or replace the document on ' + base, () => {
+    for (const batch of [
+      [history(base)], [history(project), history(base), history(project)],
+      [history(project), event('frameStartedLoading', { frameId: root })],
+      [within(project, { navigationType: 'historyDifferentDocument' })],
+      [within(project, { unreachableUrl: project })], [within(project, { navigationType: 'fragment' })],
+      [within(project, { reason: 'reload' })], [{ ...history(project), navigationType: 'other' }],
+      [history(project), event('frameNavigated', { frame: { id: root, url: project, loaderId: loader } })],
+    ]) reject(() => pin(project).begin(batch, [project], pin(base)));
   });
 }

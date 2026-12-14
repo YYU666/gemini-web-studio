@@ -46,9 +46,10 @@ const redirectOnly = source => !source.unreachableUrl && !source.urlFragment &&
 // The existing product entry remains the goto target. Only this exact
 // alternate landing is recognized by the ego Flow backend.
 const labsHome = 'https://labs.google/fx/tools/flow';
-// Only these two literal home paths have alternate spellings. Never
-// normalize a project, another origin, a query or a fragment.
-export const flowHref = href => href === FLOW || href === labsHome ? href + '/' : href;
+// Only exact Flow routes have slash aliases. Keep origin and project ID
+// in both the live document comparison and the cross-round digest.
+export const flowHref = href => href === FLOW || href === labsHome ? href + '/' :
+  flowProject(href) ? href.replace(/\/$/, '') : href;
 export const isFlowHome = href => [FLOW + '/', labsHome + '/'].includes(flowHref(href));
 export const isFlowDocument = href => isFlowHome(href) || !!flowProject(href);
 export const oneHome = Object.freeze(['https://one.google.com/', 'https://one.google.com/?g1_landing_page=1']);
@@ -79,6 +80,16 @@ function identify(event, root, status, phase) {
   return { key, frame, full, context, sources };
 }
 
+// A within-document notification never supplies a new loader or cancels a
+// pending navigation. Check both the SDK envelope and the CDP params.
+function sameDocument(params, sources, loader) {
+  return [undefined, 'historyApi', 'other', 'navigation'].includes(params.navigationType) &&
+    sources.every(s => (s.navigationType === undefined || s.navigationType === params.navigationType) &&
+      (s.loaderId === undefined || s.loaderId === loader) && s.reason === undefined &&
+      (s.url === undefined || s.url === params.url) &&
+      [s.urlFragment, s.unreachableUrl].every(v => v === undefined || v === ''));
+}
+
 function checkTree(tree, root, status, phase, visit) {
   const seen = new Set([root]);
   function walk(node) {
@@ -102,7 +113,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
   const flowOrProof = isFlowDocument(href) || oneHome.includes(href);
   landing &&= isFlowDocument(href);
   const children = new Map();
-  let root, loader;
+  let root, loader, spelling, projectRoute = false;
   const phase = status === 'EGO_SPACE_UNVERIFIED' ? 'idle' : 'operation';
   const rootDetails = { phase, frame: 'root' };
   function details(e, key) {
@@ -129,6 +140,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     check(!root || loader === frame.loaderId, status, 'LOADER_CHANGED', rootDetails);
     check(!frame.unreachableUrl && (flowOrProof ? !frame.urlFragment && flowHref(frame.url) === href :
       frame.url + (frame.urlFragment || '') === href), status, 'URL_CHANGED', rootDetails);
+    spelling ??= frame.url;
     root = frame.id;
     loader = frame.loaderId;
     checkTree(tree, root, status, phase, landing ? undefined : f => {
@@ -155,6 +167,14 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
       const { key, frame, full, sources } = identify(event, root, status, phase);
       if (landing && key !== root) continue;
       const context = details(event, key);
+      // After handoff permit only a change in trailing slash on the pinned
+      // project. Even a same-spelling history event no longer has a grant.
+      if (key === root && projectRoute && method === 'Page.navigatedWithinDocument') {
+        check(params.url !== spelling && flowHref(params.url) === href && sameDocument(params, sources, loader),
+          status, 'NAVIGATION_COMMITTED', context);
+        spelling = params.url;
+        continue;
+      }
       if (flowOrProof && key !== root) {
         const attaching = method === 'Page.frameAttached';
         if (!full && !attaching) check(children.has(key), status, 'FRAME_UNKNOWN', context);
@@ -192,12 +212,21 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
       if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
     }
   }
-  function begin(events, destinations) {
+  function begin(events, destinations, previous) {
     check(Array.isArray(events), status, 'EVENT_BATCH', { phase });
     if (flowOrProof) {
       // Resumed goto, project creation and One have no fresh-page exception.
       // Admit only the prefix of one owned root commit on this exact loader.
-      let started, landed = false;
+      const create = previous && isFlowHome(previous.href) && !!flowProject(href);
+      const returning = previous && !!flowProject(previous.href) && isFlowHome(href);
+      const route = create || returning;
+      const sameLoader = route && loader === previous.loader;
+      if (route) {
+        check(destinations?.some(d => flowHref(d) === href), status, 'INITIAL_DESTINATION', rootDetails);
+        check(root === previous.root, status, 'ROOT_CHANGED', rootDetails);
+        check(!sameLoader || new URL(previous.href).origin === origin, status, 'INITIAL_DESTINATION', rootDetails);
+      }
+      let started, landed = false, prefix = false, routed = false;
       for (const e of events) {
         const method = e?.method;
         check(typeof method === 'string', status, 'EVENT_INVALID', { phase });
@@ -205,10 +234,23 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         const { key, frame, sources, context } = identify(e, root, status, phase);
         if (key !== root) { drain([e]); continue; }
         const url = method === 'Page.frameNavigated' ? frame.url : (e.params ?? e).url;
-        check(!landed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
+        if (route && method === 'Page.navigatedWithinDocument') {
+          check(sameLoader && !started && !landed && sameDocument(e.params ?? e, sources, loader),
+            status, 'INITIAL_COMMIT', context);
+          // Only a leading canonicalization of the verified source home may
+          // precede the target. After entry even one hop back is fatal.
+          if (create && !routed && flowHref(url) === previous.href) prefix = true;
+          else {
+            check(flowHref(url) === href, status, 'INITIAL_DESTINATION', context);
+            spelling = url;
+            routed = true;
+          }
+          continue;
+        }
+        check(!landed && !prefix && !routed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
           (s.loaderId === undefined || s.loaderId === loader)), status, 'INITIAL_COMMIT', context);
         if (method === 'Page.frameNavigated') {
-          check(frame.loaderId === loader && flowHref(url) === href, status, 'INITIAL_COMMIT', context);
+          check(!sameLoader && frame.loaderId === loader && flowHref(url) === href, status, 'INITIAL_COMMIT', context);
           landed = true;
         } else {
           check(pending.test(method) && ((destinations ?? [href]).some(d => flowHref(d) === flowHref(url)) ||
@@ -217,6 +259,8 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         }
       }
       check(!started || landed, status, 'NAVIGATION_PENDING', { ...rootDetails, event: started });
+      check(!prefix || routed, status, 'INITIAL_DESTINATION', rootDetails);
+      projectRoute = create && (sameLoader || landed);
       return;
     }
     const committedAt = events.findLastIndex(e => {
@@ -261,7 +305,8 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     }
     check(!scheduled, status, 'NAVIGATION_PENDING', { ...rootDetails, event: 'Page.frameScheduledNavigation' });
   }
-  return { observe, drain, begin, get root() { return root; }, activate() { landing = false; } };
+  return { observe, drain, begin, href, get root() { return root; }, get loader() { return loader; },
+    activate() { landing = false; } };
 }
 
 // Serialized for Page.evaluate. Return no DOM text or account identifiers.
@@ -494,7 +539,7 @@ export async function idleDocument(scope) {
   check(before === await inspect(), 'EGO_SPACE_UNVERIFIED', 'DOCUMENT_IDENTITY', { phase: 'idle' });
   if (scope.document) await scope.document.verify();
   else {
-    scope.resumeRoot = fence.root;
+    scope.resumeFence = fence;
     fence.drain(await scope.step(p, () => p.events()));
     // Retain this same fence until the resumed goto / finish. An event
     // arriving just after the idle read must not become startup history.

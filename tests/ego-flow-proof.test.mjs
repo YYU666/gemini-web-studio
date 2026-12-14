@@ -54,6 +54,11 @@ function fixture() {
         }
         if (action === 'new') {
           if (log.includes('create')) throw Object.assign(Error(), { status: 'UNEXPECTED_NEW' });
+          if (new URL(t.url).origin !== new URL(f.project).origin) {
+            t.loaderId = 'migrated-project';
+            t.events.push({ method: 'Page.frameNavigated', params: {
+              frame: { id: 'root-' + t.label, url: f.project, loaderId: t.loaderId } } });
+          }
           t.url = f.project;
         }
         return { status: 'OK', existing: [], project: 'new' };

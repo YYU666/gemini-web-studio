@@ -137,13 +137,22 @@ async function watchDocument(scope, p, initial, destinations) {
   const fence = navigationFence(initial);
   // Begin after the expected goto / new-project commit. Pending main-frame
   // loads in the initial batch must not disappear with that transition.
-  const prior = await scope.step(p, () => p.events());
+  let prior = await scope.step(p, () => p.events());
   await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
+  let previous;
   if (p === scope.page && isFlowDocument(initial)) {
-    check(fence.root === (scope.document?.fence.root ?? scope.resumeRoot), 'PAGE_CHANGED', 'ROOT_CHANGED',
+    previous = scope.document?.fence ?? scope.resumeFence;
+    check(fence.root === previous?.root, 'PAGE_CHANGED', 'ROOT_CHANGED',
       { frame: 'root', phase: 'operation' });
+    // A snapshot can split the source normalization from the SPA target.
+    // Read the queued tail before sealing the one authorized transition.
+    if (isFlowHome(initial) !== isFlowHome(previous.href) && fence.loader === previous.loader) {
+      const tail = await scope.step(p, () => p.events());
+      check(Array.isArray(prior) && Array.isArray(tail), 'PAGE_CHANGED', 'EVENT_BATCH', { phase: 'operation' });
+      prior = [...prior, ...tail];
+    }
   }
-  fence.begin(prior, destinations);
+  fence.begin(prior, destinations, previous);
   return pinnedDocument(scope, p, initial, fence);
 }
 
@@ -295,6 +304,7 @@ export function flowRuntime(scope) {
       if (action === 'new') {
         await checkOverlay(scope);
         await scope.document.verify();
+        state = { ...state, sourceHome: scope.document.initial };
       }
       const result = await step(async () => {
         try { return await p.evaluate(flowUI, [action, state]); }
@@ -329,7 +339,7 @@ export function flowRuntime(scope) {
       if (action === 'project' && result.status === 'OK') {
         const { initial: href } = await currentDocument();
         check(result.project && flowProject(href) === result.project &&
-          (result.href === undefined || result.href === href), 'PROJECT_CHANGED');
+          (result.href === undefined || flowHref(result.href) === href), 'PROJECT_CHANGED');
       }
       return result;
     },
