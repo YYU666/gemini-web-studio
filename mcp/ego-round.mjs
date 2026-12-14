@@ -133,15 +133,19 @@ async function siteCheck(scope, p, origin, exact = false) {
   return exact ? url.href : url.origin + url.pathname;
 }
 
-async function watchDocument(scope, p, initial, destinations) {
+// Keep the evidence from before the authorized click/goto. A later tree
+// describes the destination and must never establish its own source.
+function sourceDocument({ href, root, loader }) {
+  return Object.freeze({ href, root, loader });
+}
+
+async function watchDocument(scope, p, initial, destinations, previous) {
   const fence = navigationFence(initial);
   // Begin after the expected goto / new-project commit. Pending main-frame
   // loads in the initial batch must not disappear with that transition.
   let prior = await scope.step(p, () => p.events());
   await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
-  let previous;
   if (p === scope.page && isFlowDocument(initial)) {
-    previous = scope.document?.fence ?? scope.resumeFence;
     check(fence.root === previous?.root, 'PAGE_CHANGED', 'ROOT_CHANGED',
       { frame: 'root', phase: 'operation' });
     // A snapshot can split the source normalization from the SPA target.
@@ -150,6 +154,11 @@ async function watchDocument(scope, p, initial, destinations) {
       const tail = await scope.step(p, () => p.events());
       check(Array.isArray(prior) && Array.isArray(tail), 'PAGE_CHANGED', 'EVENT_BATCH', { phase: 'operation' });
       prior = [...prior, ...tail];
+      if (fence.needsTail(tail, true)) {
+        const next = await scope.step(p, () => p.events());
+        check(Array.isArray(next), 'PAGE_CHANGED', 'EVENT_BATCH', { phase: 'operation' });
+        prior.push(...next);
+      }
     }
   }
   fence.begin(prior, destinations, previous);
@@ -158,7 +167,17 @@ async function watchDocument(scope, p, initial, destinations) {
 
 function pinnedDocument(scope, p, initial, fence) {
   // A failed drain is terminal, even when a CDP object disposal catches it.
-  const drain = () => scope.step(p, async () => fence.drain(await p.events()));
+  const drain = () => scope.step(p, async () => {
+    const events = await p.events();
+    if (!fence.needsTail(events)) return fence.drain(events);
+    // No UI operation between the signal and its evidence. A missing
+    // match in the next batch remains pending and fails closed.
+    const tail = await scope.step(p, () => p.events());
+    check(Array.isArray(tail), 'PAGE_CHANGED', 'EVENT_BATCH', { phase: 'operation' });
+    fence.drain([...events, ...tail]);
+    await scope.step(p, async () => fence.observe((await p.cdp('Page.getFrameTree', {})).frameTree));
+    await scope.step(p, async () => check(flowHref(await p.url()) === initial, 'PAGE_CHANGED', 'URL_CHANGED', { frame: 'root' }));
+  });
   return {
     drain, initial, fence,
     async verify() {
@@ -268,13 +287,13 @@ async function checkpointHome(scope) {
 
 export function flowRuntime(scope) {
   const p = scope.page;
-  let creating = false, statusOnly = false;
+  let creating, statusOnly = false;
   async function currentDocument() {
     if (creating) {
       const href = await siteCheck(scope, p, FLOW, true);
       check(flowProject(href), 'PROJECT_CHANGED');
-      scope.document = await watchDocument(scope, p, href, [href]);
-      creating = false;
+      scope.document = await watchDocument(scope, p, href, [href], creating);
+      creating = undefined;
     }
     check(scope.document, 'PAGE_CHANGED', 'UNEXPECTED_DOCUMENT');
     return scope.document;
@@ -300,11 +319,14 @@ export function flowRuntime(scope) {
     async ui(action, state) {
       if (scope.idleError && action !== 'status') throw scope.idleError;
       const statusDocument = scope.document ?? scope.readOnly;
+      let source;
       if (action === 'status') await statusDocument.verify();
       if (action === 'new') {
         await checkOverlay(scope);
         await scope.document.verify();
-        state = { ...state, sourceHome: scope.document.initial };
+        source = sourceDocument(scope.document.fence);
+        check(isFlowHome(source.href), 'PAGE_CHANGED', 'UNEXPECTED_DOCUMENT');
+        state = { ...state, sourceHome: source.href };
       }
       const result = await step(async () => {
         try { return await p.evaluate(flowUI, [action, state]); }
@@ -319,7 +341,7 @@ export function flowRuntime(scope) {
           throw error;
         }
       });
-      if (action === 'new' && result.status === 'OK') creating = true;
+      if (action === 'new' && result.status === 'OK') creating = source;
       if (action === 'status') {
         await statusDocument.verify();
         if (result.submitted === true || ![undefined, 'not_sent'].includes(result.submission)) scope.identityDenied = true;
@@ -376,11 +398,12 @@ export function flowRuntime(scope) {
         // the committed home once, never drained as if it followed status.
         if (action === 'generate_image') await scope.step(p, () => p.cdp('Page.enable', {}));
         await scope.resumeBarrier();
+        const source = sourceDocument(scope.resumeFence);
         await scope.step(p, () => p.goto(FLOW));
         await step(() => p.snapshot());
         const href = await siteCheck(scope, p, FLOW, true);
         check(isFlowHome(href), 'PAGE_CHANGED', 'INITIAL_DESTINATION');
-        scope.document = await watchDocument(scope, p, href, [FLOW, FLOW + '/', href]);
+        scope.document = await watchDocument(scope, p, href, [FLOW, FLOW + '/', href], source);
       }
       scope.home = await idleDocument(scope);
       scope.document.fence.activate();

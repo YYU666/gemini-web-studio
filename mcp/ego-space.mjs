@@ -113,7 +113,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
   const flowOrProof = isFlowDocument(href) || oneHome.includes(href);
   landing &&= isFlowDocument(href);
   const children = new Map();
-  let root, loader, spelling, projectRoute = false;
+  let root, loader, projectRoute = false;
   const phase = status === 'EGO_SPACE_UNVERIFIED' ? 'idle' : 'operation';
   const rootDetails = { phase, frame: 'root' };
   function details(e, key) {
@@ -140,7 +140,6 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     check(!root || loader === frame.loaderId, status, 'LOADER_CHANGED', rootDetails);
     check(!frame.unreachableUrl && (flowOrProof ? !frame.urlFragment && flowHref(frame.url) === href :
       frame.url + (frame.urlFragment || '') === href), status, 'URL_CHANGED', rootDetails);
-    spelling ??= frame.url;
     root = frame.id;
     loader = frame.loaderId;
     checkTree(tree, root, status, phase, landing ? undefined : f => {
@@ -158,8 +157,24 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
       return true;
     });
   }
+  const loadingEvent = 'Page.frameStartedLoading';
+  function needsTail(events, transition = false) {
+    if ((!projectRoute && !transition) || !Array.isArray(events)) return false;
+    const last = events.findLast(e => (e?.params ?? e)?.frameId === root &&
+      (pending.test(e?.method) || changesDocument.test(e?.method)));
+    return last?.method === loadingEvent;
+  }
+  function checkLoader(sources, context) {
+    check(sources.every(s => s.loaderId === undefined || s.loaderId === loader), status, 'LOADER_CHANGED', context);
+  }
+  function checkLoading(sources, context) {
+    checkLoader(sources, context);
+    check(sources.every(s => s.url === undefined && s.urlFragment === undefined && s.unreachableUrl === undefined &&
+      s.reason === undefined && s.navigationType === undefined), status, 'NAVIGATION_PENDING', context);
+  }
   function drain(events, pendingOnly = false) {
     check(root && Array.isArray(events), status, 'EVENT_BATCH', { phase });
+    let loading = false;
     for (const event of events) {
       check(typeof event?.method === 'string', status, 'EVENT_INVALID', { phase });
       const { method, params = event } = event;
@@ -167,12 +182,19 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
       const { key, frame, full, sources } = identify(event, root, status, phase);
       if (landing && key !== root) continue;
       const context = details(event, key);
-      // After handoff permit only a change in trailing slash on the pinned
-      // project. Even a same-spelling history event no longer has a grant.
+      // A bare loading notification has no destination. Only an independently
+      // verified restatement of this exact project can complete the pair.
+      if (key === root && projectRoute && method === loadingEvent) {
+        check(!loading, status, 'NAVIGATION_PENDING', context);
+        checkLoading(sources, context);
+        loading = true;
+        continue;
+      }
       if (key === root && projectRoute && method === 'Page.navigatedWithinDocument') {
-        check(params.url !== spelling && flowHref(params.url) === href && sameDocument(params, sources, loader),
+        checkLoader(sources, context);
+        check(flowHref(params.url) === href && sameDocument(params, sources, loader),
           status, 'NAVIGATION_COMMITTED', context);
-        spelling = params.url;
+        loading = false;
         continue;
       }
       if (flowOrProof && key !== root) {
@@ -211,6 +233,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         { ...context, frameKind: frameKind(params.url) });
       if (method === 'Page.frameDetached' && params.reason !== 'swap') detach(key);
     }
+    check(!loading, status, 'NAVIGATION_PENDING', { ...rootDetails, event: loadingEvent });
   }
   function begin(events, destinations, previous) {
     check(Array.isArray(events), status, 'EVENT_BATCH', { phase });
@@ -226,7 +249,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         check(root === previous.root, status, 'ROOT_CHANGED', rootDetails);
         check(!sameLoader || new URL(previous.href).origin === origin, status, 'INITIAL_DESTINATION', rootDetails);
       }
-      let started, landed = false, prefix = false, routed = false;
+      let started, landed = false, prefix = false, routed = false, loading = false;
       for (const e of events) {
         const method = e?.method;
         check(typeof method === 'string', status, 'EVENT_INVALID', { phase });
@@ -234,20 +257,28 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         const { key, frame, sources, context } = identify(e, root, status, phase);
         if (key !== root) { drain([e]); continue; }
         const url = method === 'Page.frameNavigated' ? frame.url : (e.params ?? e).url;
+        if (sameLoader && method === loadingEvent) {
+          check(!started && !loading, status, 'NAVIGATION_PENDING', context);
+          checkLoading(sources, context);
+          loading = true;
+          continue;
+        }
         if (route && method === 'Page.navigatedWithinDocument') {
-          check(sameLoader && !started && !landed && sameDocument(e.params ?? e, sources, loader),
-            status, 'INITIAL_COMMIT', context);
+          check(sameLoader, status, 'LOADER_CHANGED', context);
+          checkLoader(sources, context);
+          check(!started, status, 'NAVIGATION_PENDING', { ...context, event: started });
+          check(!landed && sameDocument(e.params ?? e, sources, loader), status, 'NAVIGATION_COMMITTED', context);
           // Only a leading canonicalization of the verified source home may
           // precede the target. After entry even one hop back is fatal.
           if (create && !routed && flowHref(url) === previous.href) prefix = true;
           else {
             check(flowHref(url) === href, status, 'INITIAL_DESTINATION', context);
-            spelling = url;
+            loading = false;
             routed = true;
           }
           continue;
         }
-        check(!landed && !prefix && !routed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
+        check(!loading && !landed && !prefix && !routed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
           (s.loaderId === undefined || s.loaderId === loader)), status, 'INITIAL_COMMIT', context);
         if (method === 'Page.frameNavigated') {
           check(!sameLoader && frame.loaderId === loader && flowHref(url) === href, status, 'INITIAL_COMMIT', context);
@@ -259,6 +290,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         }
       }
       check(!started || landed, status, 'NAVIGATION_PENDING', { ...rootDetails, event: started });
+      check(!loading, status, 'NAVIGATION_PENDING', { ...rootDetails, event: loadingEvent });
       check(!prefix || routed, status, 'INITIAL_DESTINATION', rootDetails);
       projectRoute = create && (sameLoader || landed);
       return;
@@ -305,7 +337,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     }
     check(!scheduled, status, 'NAVIGATION_PENDING', { ...rootDetails, event: 'Page.frameScheduledNavigation' });
   }
-  return { observe, drain, begin, href, get root() { return root; }, get loader() { return loader; },
+  return { observe, drain, begin, needsTail, href, get root() { return root; }, get loader() { return loader; },
     activate() { landing = false; } };
 }
 

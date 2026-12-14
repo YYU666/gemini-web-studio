@@ -34,6 +34,7 @@ const root = 'root', loader = 'home-loader', original = png(13);
 const event = (method, params) => ({ method: 'Page.' + method, params });
 const spa = (url, attrs) => event('navigatedWithinDocument', { frameId: root, url, ...attrs });
 const history = url => spa(url, { navigationType: 'historyApi' });
+const loading = event('frameStartedLoading', { frameId: root });
 const commit = frame => event('frameNavigated', { frame: { ...frame } });
 const child = event('frameAttached', { frameId: 'widget', parentFrameId: root });
 const node = (innerText = '', ariaLabel) => ({
@@ -147,6 +148,10 @@ for (const base of [flow, labs]) {
       transition: f => [[spa(f.url, { navigationType: 'other', loaderId: loader })]] }],
     ['navigation interleaved with a child', { transition: f => [[child, spa(f.url, { navigationType: 'navigation' })]] }],
     ['later batch without a type', { transition: f => [[child], [spa(f.url)]] }],
+    ['a load followed by the exact SPA target', { transition: f => [[loading, history(f.url)]] }],
+    ['a load split from the target and a late restatement', { transition: f => [[loading], [child, history(f.url)]],
+      late: f => [history(f.url)] }],
+    ['a normalized source and adjacent loading batches', { transition: f => [[history(base)], [loading], [history(f.url)]] }],
   ]) test(base + ' opens a new SPA project via ' + name, windows, t => generated(t, { base, ...input }));
 }
 
@@ -180,7 +185,11 @@ for (const [name, transition] of [
   ['changed loader in event', f => [[spa(f.url, { loaderId: 'replacement' })]]],
   ['changed root', f => { f.id = 'replacement'; return [[spa(f.url, { frameId: f.id })]]; }],
   ['history traversal', f => [[spa(f.url, { navigationType: 'historySameDocument' })]]],
-  ['a pending load', f => [[event('frameStartedLoading', { frameId: root }), history(f.url)]]],
+  ['an unmatched load', () => [[loading]]],
+  ['a request hidden by a load and history', f => [[event('frameRequestedNavigation', { frameId: root, url: f.url }),
+    loading, history(f.url)]]],
+  ['two loads for one history event', f => [[loading, loading, history(f.url)]]],
+  ['a contradictory load', f => [[event('frameStartedLoading', { frameId: root, url: flow }), history(f.url)]]],
 ]) test('new-project SPA rejects ' + name, t => refused(t, { transition }));
 
 test('a valid SPA event cannot hide a later trip home and back', t => refused(t, {
@@ -189,7 +198,10 @@ test('a valid SPA event cannot hide a later trip home and back', t => refused(t,
 
 for (const [name, late] of [
   ['unrequested home return', () => [history(flow)]],
-  ['same project history', f => [history(f.url)]],
+  ['same project history traversal', f => [spa(f.url, { navigationType: 'historySameDocument' })]],
+  ['pending load after same project history', f => [history(f.url), loading]],
+  ['a reload hidden by history', f => [event('frameStartedNavigating', { frameId: root, url: f.url }), history(f.url)]],
+  ['a paired load with a new document', f => [loading, spa(f.url, { loaderId: 'other' })]],
   ['back and forward', f => [history(flow), history(f.url)]],
 ]) test('after locating, reject ' + name, t => refused(t, { transition: () => [], late }));
 

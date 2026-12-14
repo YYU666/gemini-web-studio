@@ -63,8 +63,9 @@ async function scenario(key) {
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
-    const history = url => ({ method: 'Page.navigatedWithinDocument', params: {
-      frameId: frame().id, url, navigationType: 'historyApi' } });
+    const history = (url, navigationType = 'historyApi') => ({ method: 'Page.navigatedWithinDocument', params: {
+      frameId: frame().id, url, navigationType } });
+    const loading = () => ({ method: 'Page.frameStartedLoading', params: { frameId: frame().id } });
     const home = labs ? 'https://labs.google/fx/tools/flow/' : 'https://flow.google.com/';
     const child = { id: 'backgroundImage', parentId: frame().id, loaderId: 'child', url: 'about:blank' };
     const childURL = ['ntp-other', 'ntp-labs'].includes(key) ? 'https://widget.invalid/hidden' :
@@ -155,8 +156,8 @@ async function scenario(key) {
               commit();
             } else if (spa) {
               const enter = () => { queue.push(history(href)); log.push('spa-project'); };
-              if (labs) deferred = enter;
-              else { queue.push(history(home)); enter(); }
+              if (labs) { queue.push(loading()); deferred = enter; }
+              else { queue.push(history(home), loading()); enter(); }
             }
             flow.body.innerText = 'Start creating or drop media';
             log.push('project');
@@ -203,11 +204,19 @@ async function scenario(key) {
             object.dom = submitDom({ header, button, prompt: 'fixture', href, price: labs ? 7 : undefined, document: flow });
             Object.assign(object, object.dom.object);
           }
-          if (spa && count('locate') === 2) {
+          if (spa && count('locate') === 1) {
+            queue.push(history(href, 'navigation'));
+            log.push('restate');
+          } else if (spa && count('locate') === 2) {
             href += '/';
-            queue.push(history(href));
+            queue.push(loading(), history(href));
             log.push('slash');
           }
+        }
+        if (spa && ['result', 'download', 'original'].includes(action)) {
+          queue.push(loading());
+          deferred = () => queue.push(history(href, 'other'));
+          log.push('restate-' + action);
         }
         if (!args.length || ['account', 'verify', 'submit', 'confirmSubmit'].includes(action)) {
           if (action === 'confirmSubmit') log.push('hit');
@@ -290,6 +299,7 @@ for (const { key, result, next, follow, before, count, log } of cases) {
   if (key.startsWith('ntp-spa')) {
     assert.equal(count('spa-project'), 1);
     assert.equal(count('slash'), 1);
+    for (const event of ['restate', 'restate-result', 'restate-download', 'restate-original']) assert.equal(count(event), 1);
   }
   assert.equal(count('locate'), 2);
   assert.equal(count('open'), 0);

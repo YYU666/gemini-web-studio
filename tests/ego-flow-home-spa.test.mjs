@@ -179,7 +179,8 @@ for (const base of [flow, labs]) {
     f.begin([history(base.slice(0, -1)), history(project)], [project], pin(base));
     f.observe({ frame: { id: root, loaderId: loader, url: project + '/' } });
     f.drain([history(project + '/')]);
-    reject(() => f.drain([history(project + '/')]));
+    f.drain([history(project + '/')]);
+    reject(() => f.drain([history(project + '//')]));
     reject(() => f.drain([within(project, { navigationType: 'historySameDocument' })]));
     reject(() => f.drain([history(base)]));
     for (const suffix of ['//', '?', '#', '/edit', '2']) {
