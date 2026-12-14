@@ -61,10 +61,13 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    const newTab = !proof && key === 'newtab';
+    const background = !proof && key === 'ntp-child';
+    const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
     const frame = () => ({ id: 'frame-' + label, url: newTab && !navigatedIn ? 'chrome://newtab/' : href, loaderId: loader });
+    const child = { id: 'backgroundImage', parentId: frame().id, loaderId: 'child', url: 'about:blank' };
+    const childURL = 'chrome-untrusted://new-tab-page/custom_background_image?url=fixture';
     const context = () => ({ ...env, document: proof ? one : flow, location: new URL(href) });
     // First Page.enable can deliver the already committed, tool-initiated
     // navigation. Queue it at goto if Page events were enabled beforehand.
@@ -86,7 +89,12 @@ async function scenario(key) {
         href = new URL(url).href;
         loader = 'loader-' + ++visits;
         if (enabled && key === 'startup') commit();
-        if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
+        if (initial && background) {
+          log.push('goto');
+          queue.push({ method: 'Page.frameStartedNavigating', params: { frameId: frame().id, url: href, loaderId: loader } },
+            { method: 'Page.frameNavigated', params: { frame: { ...child, url: childURL } } });
+          deferred = () => { commit(); log.push('land'); };
+        } else if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
           const home = href;
           if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
           else commit();
@@ -131,6 +139,10 @@ async function scenario(key) {
       },
       async cdp(method, data) {
         if (method === 'Page.enable') {
+          if (background && !enabled) {
+            queue.push({ method: 'Page.frameRequestedNavigation', params: { frameId: child.id, url: childURL } });
+            log.push('background');
+          }
           if (!enabled && navigatedIn === current && key === 'startup') commit();
           enabled = true;
           return {};
@@ -141,7 +153,8 @@ async function scenario(key) {
           log.push('activate');
           return {};
         }
-        if (method === 'Page.getFrameTree') return { frameTree: { frame: frame() } };
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: frame(),
+          ...(background && !navigatedIn && { childFrames: [{ frame: child }] }) } };
         if (method === 'Runtime.evaluate') {
           const objectId = label + '-handle';
           handles.set(objectId, {});
@@ -218,11 +231,12 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');
-  if (['redirect', 'split', 'blank', 'newtab'].includes(key)) {
+  if (key === 'ntp-child') assert.deepEqual(log.slice(0, 4), ['background', 'goto', 'land', 'checkpoint']);
+  if (['redirect', 'split', 'blank', 'newtab', 'ntp-child'].includes(key)) {
     assert.equal(count('land'), 1);
     assert.ok(log.indexOf('land') < log.indexOf('checkpoint') && log.indexOf('checkpoint') < log.indexOf('open'));
   }

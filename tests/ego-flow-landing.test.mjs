@@ -113,6 +113,96 @@ function refused(reply, statuses) {
   assert.equal(fs.existsSync(lock), false);
 }
 
+const wallpaper = 'chrome-untrusted://new-tab-page/custom_background_image?url=private-wallpaper';
+const background = { id: 'backgroundImage', parentId: frame.id, url: wallpaper, loaderId: 'paint' };
+const requestBackground = event('frameRequestedNavigation', { frameId: background.id, url: wallpaper });
+const commitBackground = event('frameNavigated', { frame: background });
+
+function withBackground(t) {
+  const f = fixture(t);
+  f.frame.url = 'chrome://new-tab-page/';
+  f.frame.loaderId = 'old';
+  const cdp = f.page.cdp;
+  let first = true;
+  f.page.cdp = method => {
+    const result = cdp(method);
+    if (first && result.frameTree) {
+      result.frameTree.childFrames = [{ frame: { ...background } }];
+      first = false;
+    }
+    return result;
+  };
+  return f;
+}
+
+for (const timing of ['entry', 'same batch', 'split batches', 'outgoing snapshot']) {
+  test('R5 preserves the first snapshot child until home commit, ' + timing, async t => {
+    const f = withBackground(t);
+    if (timing === 'entry') f.queue.push(requestBackground, commitBackground);
+    f.onGoto = () => {
+      const outgoing = timing === 'outgoing snapshot';
+      Object.assign(f.frame, outgoing ? { url: 'chrome://newtab/' } : frame);
+      f.queue.push(event('frameStartedNavigating', { frameId: frame.id, url, loaderId: frame.loaderId }));
+      if (timing !== 'entry') f.queue.push(requestBackground);
+      const land = () => {
+        Object.assign(f.frame, frame);
+        if (timing !== 'entry') f.queue.push(commitBackground);
+        f.queue.push(commit(), event('frameAttached', { frameId: 'widget', parentFrameId: frame.id }),
+          event('frameRequestedNavigation', { frameId: 'widget', url: 'https://ogs.google.com/widget' }));
+      };
+      if (outgoing || timing === 'split batches') f.onDrain = () => { f.onDrain = undefined; land(); };
+      else land();
+    };
+    const result = await f.call();
+    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
+    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+  });
+}
+
+for (const [name, events] of [
+  ['same child after home', [commit(), requestBackground]],
+  ['reused identifier after home', [commit(), event('frameAttached',
+    { frameId: background.id, parentFrameId: frame.id }), requestBackground]],
+  ['foreign root trip hidden by a valid background', [requestBackground, ...trip()]],
+  ['scheduled root behind a completed background', [commit(), ...pending(), commitBackground]],
+  ['conflicting parent', [event('frameRequestedNavigation', { ...requestBackground.params, parentFrameId: 'wrong' }), commit()]],
+  ['detached background', [event('frameDetached', { frameId: background.id }), requestBackground, commit()]],
+  ['lookalike new-tab destination', [event('frameRequestedNavigation',
+    { frameId: background.id, url: 'chrome-untrusted://new-tab-page.private-host/' }), commit()]],
+]) test('R5 rejects ' + name, async t => {
+  const f = withBackground(t);
+  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(...events); };
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.deepEqual(f.log, ['create', 'goto']);
+  assert.ok(!fs.existsSync(marker));
+});
+
+for (const [name, afterCommit] of [
+  ['a later Flow tree cannot authorize an earlier request', [event('frameRequestedNavigation',
+    { frameId: background.id, url: 'https://ogs.google.com/widget' })]],
+  ['a stale frame cannot reattach itself by navigating', [event('frameNavigated',
+    { frame: { ...background, url: 'https://ogs.google.com/widget' } })]],
+  ['a second home commit also retires the child', [event('frameAttached',
+    { frameId: background.id, parentFrameId: frame.id }), commit(), event('frameRequestedNavigation',
+    { frameId: background.id, url: 'https://ogs.google.com/widget' })]],
+]) test('R5 ' + name, async t => {
+  const f = withBackground(t);
+  const cdp = f.page.cdp;
+  f.onGoto = () => {
+    Object.assign(f.frame, frame);
+    f.queue.push(commit(), ...afterCommit);
+    f.page.cdp = method => {
+      const result = cdp(method);
+      if (result.frameTree) result.frameTree.childFrames = [{ frame: { ...background, url: 'https://ogs.google.com/widget' } }];
+      return result;
+    };
+  };
+  refused(await f.call(), ['PAGE_CHANGED']);
+  assert.deepEqual(f.log, ['create', 'goto']);
+  assert.ok(!fs.existsSync(marker));
+});
+
 for (const [rootURL, pageURL] of [
   ['chrome://newtab/', 'chrome://new-tab-page/'], ['chrome://new-tab-page/', 'chrome://newtab/'],
   ['https://flow.google.com', url], [url, 'https://flow.google.com'],

@@ -193,6 +193,58 @@ function idleFailure(idle, phase) {
   return guardError('EGO_SPACE_UNVERIFIED', 'IDLE_CONDITION', { idle: idle || 'UNKNOWN', phase });
 }
 
+// The native new-tab background can still be navigating when goto starts.
+// Only the outgoing document can use the Chrome background destination.
+// Retain retired IDs solely to require explicit reattachment after a commit.
+function bootstrapChildren(root, loader) {
+  const parents = new Map();
+  const seen = new Set();
+  const valid = url => url === 'about:blank' || (typeof url === 'string' &&
+    url.startsWith('chrome-untrusted://new-tab-page/') && !/[\\\x00-\x20]/.test(url));
+  const context = { phase: 'bootstrap', frame: 'child' };
+  function attach(key, parent, details) {
+    check(id(key) && key !== root && key !== parent && (parent === root || parents.has(parent)) &&
+      (!parents.has(key) || parents.get(key) === parent), 'PAGE_CHANGED', 'FRAME_CONFLICT', details);
+    parents.set(key, parent);
+    seen.add(key);
+  }
+  function detach(key) {
+    parents.delete(key);
+    for (const [child, parent] of parents) if (parent === key) detach(child);
+  }
+  function observe(node) {
+    for (const child of node.childFrames || []) {
+      const f = child?.frame;
+      check(f && f.parentId === node.frame.id, 'PAGE_CHANGED', 'FRAME_INVALID', context);
+      check(!seen.has(f.id) || parents.has(f.id), 'PAGE_CHANGED', 'FRAME_UNKNOWN', context);
+      attach(f.id, f.parentId, context);
+      check(valid(f.url) && !f.unreachableUrl, 'PAGE_CHANGED', 'FRAME_DESTINATION', context);
+      observe(child);
+    }
+  }
+  function consume(event, key, full, onFlow) {
+    const { method, params = event } = event;
+    const details = { ...context, event: method };
+    const frame = params.frame;
+    if (method !== 'Page.frameAttached' && seen.has(key)) {
+      check(parents.has(key), 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+    }
+    const parent = full ? frame.parentId : method === 'Page.frameAttached' ? params.parentFrameId : parents.get(key);
+    check(parent, 'PAGE_CHANGED', 'FRAME_UNKNOWN', { ...details, frame: 'unknown' });
+    check([params.parentFrameId, params.parentId, frame?.parentId, event.parentFrameId, event.parentId, event.frame?.parentId]
+      .every(value => value === undefined || value === parent), 'PAGE_CHANGED', 'FRAME_CONFLICT', details);
+    attach(key, parent, details);
+    const url = full ? frame.url : params.url;
+    const optional = ['Page.frameAttached', 'Page.frameDetached', 'Page.frameStartedLoading',
+      'Page.frameClearedScheduledNavigation'].includes(method);
+    check(!frame?.unreachableUrl && !event.frame?.unreachableUrl && [params.url, frame?.url, event.url, event.frame?.url]
+      .every(value => value === undefined || value === url) && (onFlow || (optional && url === undefined) || valid(url)),
+    'PAGE_CHANGED', 'FRAME_DESTINATION', details);
+    if (method === 'Page.frameDetached') detach(key);
+  }
+  return { loader, observe, consume, retire: () => parents.clear() };
+}
+
 // Only the caller that just created p1 may enter this one-shot bootstrap.
 // No page action runs here. Consume each event in order, including events
 // preceding the last home commit. History cannot discharge a pending load.
@@ -207,7 +259,7 @@ export async function bootstrapHome(scope) {
   scope.fresh = false;
   await step(() => p.cdp('Page.enable', {}));
   const tree = async () => (await step(() => p.cdp('Page.getFrameTree', {})))?.frameTree;
-  let root, entry, entryCommit;
+  let root, entry, entryCommit, lineage, flowFence, needHomeCommit = false;
   const childEvents = [];
   function verifyChildren(fence) {
     try { fence.drain(childEvents); }
@@ -236,7 +288,15 @@ export async function bootstrapHome(scope) {
         status, 'FRAME_CONFLICT', context);
       if (key !== root) {
         check(!full || frame.parentId, status, 'ROOT_CHANGED', context);
-        childEvents.push(event);
+        lineage?.consume(event, key, full, homeCommit);
+        if (lineage && !homeCommit) {
+          // A Flow snapshot may precede delivery of the commit event.
+          // Never grant trust on a guessed boundary between documents.
+          if (!beforeGoto) needHomeCommit = true;
+        } else {
+          childEvents.push(event);
+          if (flowFence) verifyChildren(flowFence);
+        }
         continue;
       }
       changed = true;
@@ -256,7 +316,17 @@ export async function bootstrapHome(scope) {
         if (beforeGoto) {
           check(!entryCommit, status, 'INITIAL_COMMIT', context);
           entryCommit = { kind: entry, loader: frame.loaderId };
+          if (entry === 'chrome_newtab' && lineage?.loader !== frame.loaderId) {
+            lineage = bootstrapChildren(root, frame.loaderId);
+          }
         } else if (url !== blank) {
+          if (lineage) {
+            // Process the next child against this commit, even in the same
+            // batch. A later frame tree cannot vouch for an earlier event.
+            lineage.retire();
+            flowFence = navigationFence(home);
+            flowFence.observe({ frame: { ...frame, url: home } });
+          }
           homeCommit = true;
           committedLoader = frame.loaderId;
         }
@@ -302,6 +372,10 @@ export async function bootstrapHome(scope) {
     if (entry && entry !== kind && !(entry === 'about_blank' && kind === 'chrome_newtab')) reject('mismatch');
     const changedKind = entry && entry !== kind;
     if (kind !== 'empty') entry = kind;
+    if (from === 'chrome_newtab' && id(frame.loaderId)) {
+      lineage ??= bootstrapChildren(root, frame.loaderId);
+      if (lineage.loader === frame.loaderId) lineage.observe(snapshot);
+    }
     consume(await step(() => p.events()), true);
     check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
     if ((transition || changedKind) && entryCommit?.kind !== kind) reject('mismatch');
@@ -340,13 +414,18 @@ export async function bootstrapHome(scope) {
     const frame = snapshot?.frame;
     check(frame?.id === root && !frame.parentId, status, 'ROOT_CHANGED', rootContext);
     const href = await step(() => p.url());
+    const outgoing = !landed && !homeCommit && lineage && lineage.loader === frame.loaderId &&
+      entryKind(frame.url) === 'chrome_newtab';
     check(!frame.urlFragment && !frame.unreachableUrl &&
-      [frame.url, href].every(url => url === home || (!landed && entry === 'about_blank' && url === blank)),
+      [frame.url, href].every(url => url === home || (!landed && entry === 'about_blank' && url === blank) ||
+        (outgoing && entryKind(url) === 'chrome_newtab')),
       status, 'INITIAL_DESTINATION', rootContext);
+    if (outgoing) lineage.observe(snapshot);
     const changed = consume(await step(() => p.events()));
     if (changed || started || scheduled) candidate = undefined;
     if (href !== home || frame.url !== home || !id(frame.loaderId) || started || scheduled) continue;
     landed = true;
+    if (needHomeCommit && !homeCommit) continue;
     // Snapshot and events can arrive in either order. A subsequent loader
     // needs an explicit matching home commit, not merely the same URL.
     observed ??= frame.loaderId;
@@ -355,7 +434,7 @@ export async function bootstrapHome(scope) {
     check(idle !== 'ACCOUNT_MISMATCH', 'ACCOUNT_MISMATCH');
     if (candidate === frame.loaderId && (idle === true ||
         !['LOADING', 'BUSY', 'ACCOUNT_HEADER', 'NEW_PROJECT'].includes(idle) || attempt === 24)) {
-      const fence = navigationFence(home);
+      const fence = flowFence ?? navigationFence(home);
       fence.observe(snapshot);
       verifyChildren(fence);
       return { fence, idleError: idleFailure(scope.account ? idle : 'BINDING_REQUIRED', 'bootstrap') };
