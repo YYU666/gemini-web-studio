@@ -68,12 +68,15 @@ function validateDetach(event, key, parent, details) {
   'PAGE_CHANGED', 'FRAME_CONFLICT', details);
 }
 
-function checkRetired(tree, retired, phase) {
-  if (!retired?.size) return;
+// Outside the outgoing Chrome document, even a transient empty child is
+// not a placeholder. Check every snapshot, including those before pinning.
+function checkDocumentChildren(tree, retired, phase, status = 'PAGE_CHANGED') {
   for (const node of tree.childFrames || []) {
-    check(!retired.has(node.frame?.id) && !retired.has(node.frame?.parentId), 'PAGE_CHANGED', 'FRAME_UNKNOWN',
+    check(!retired?.has(node.frame?.id) && !retired?.has(node.frame?.parentId), status, 'FRAME_UNKNOWN',
       { phase, frame: 'unknown', frameState: 'retired' });
-    checkRetired(node, retired, phase);
+    check(id(node.frame?.url), status, 'FRAME_DESTINATION',
+      { phase, frame: 'child', frameKind: frameKind(node.frame?.url) });
+    checkDocumentChildren(node, retired, phase, status);
   }
 }
 
@@ -108,7 +111,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', retired) {
     check(frame.url + (frame.urlFragment || '') === href, status, 'URL_CHANGED', rootDetails);
     root = frame.id;
     loader = frame.loaderId;
-    checkRetired(tree, retired, phase);
+    checkDocumentChildren(tree, retired, phase, status);
     function visit(node) {
       for (const child of node.childFrames || []) {
         const f = child.frame;
@@ -275,7 +278,8 @@ function bootstrapChildren(root, loader) {
     // Chromium can report their individual removals later.
     if (!retired && !late.has(key)) teardown.set(key, parents.get(key));
     parents.delete(key);
-    slots.delete(key);
+    // Removal revokes the ID but does not prove what document loaded.
+    // An unresolved slot still requires the actual home commit.
     for (const [child, parent] of parents) if (parent === key) detach(child);
   }
   function observe(node, ids = new Set()) {
@@ -289,9 +293,11 @@ function bootstrapChildren(root, loader) {
       if (sampled && !seen.has(f.id)) late.add(f.id);
       attach(f.id, f.parentId, context);
       const kind = classify(f.url, [f]);
-      // Both fields must be explicitly empty. A slot has no document
-      // which could parent another frame or authorize a destination.
-      const placeholder = kind === 'empty' && f.loaderId === '';
+      // A loader can be allocated before the URL is populated. Its opaque
+      // value never establishes a destination or a right to parent frames.
+      const placeholder = kind === 'empty' && (f.loaderId === '' || id(f.loaderId)) &&
+        (child.childFrames === undefined || (Array.isArray(child.childFrames) && !child.childFrames.length)) &&
+        ![...parents.values()].includes(f.id);
       check(placeholder || valid(kind), 'PAGE_CHANGED', 'FRAME_DESTINATION', { ...context, frameKind: kind });
       if (placeholder) slots.add(f.id);
       observe(child, ids);
@@ -369,8 +375,8 @@ function bootstrapChildren(root, loader) {
       }
     } };
   }
-  return { loader, observe, consume, drained: () => late.clear(), retire, handoff,
-    checkLanding: tree => checkRetired(tree, retired ?? seen, 'bootstrap') };
+  return { loader, observe, consume, drained: () => late.clear(), retire, handoff, hasSlots: () => slots.size > 0,
+    retiredIds: () => retired ?? seen };
 }
 
 // Only the caller that just created p1 may enter this one-shot bootstrap.
@@ -503,7 +509,7 @@ export async function bootstrapHome(scope) {
     if (from === 'chrome_newtab' && id(frame.loaderId)) {
       lineage ??= bootstrapChildren(root, frame.loaderId);
       if (lineage.loader === frame.loaderId) lineage.observe(snapshot);
-    }
+    } else checkDocumentChildren(snapshot, undefined, 'bootstrap');
     consume(await step(() => p.events()), true);
     check(!started && !scheduled, status, 'NAVIGATION_PENDING', { ...rootContext, event: started || scheduled });
     if ((transition || changedKind) && entryCommit?.kind !== kind) reject('mismatch');
@@ -550,11 +556,11 @@ export async function bootstrapHome(scope) {
       status, 'INITIAL_DESTINATION', rootContext);
     if (outgoing) lineage.observe(snapshot);
     const changed = consume(await step(() => p.events()));
-    if (frame.url === home) lineage?.checkLanding(snapshot);
+    if (!outgoing) checkDocumentChildren(snapshot, lineage?.retiredIds(), 'bootstrap');
     if (changed || started || scheduled) candidate = undefined;
     if (href !== home || frame.url !== home || !id(frame.loaderId) || started || scheduled) continue;
     landed = true;
-    if (needHomeCommit && !homeCommit) continue;
+    if (!homeCommit && (needHomeCommit || lineage?.hasSlots())) continue;
     // Snapshot and events can arrive in either order. A subsequent loader
     // needs an explicit matching home commit, not merely the same URL.
     observed ??= frame.loaderId;

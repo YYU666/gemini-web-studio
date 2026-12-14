@@ -61,7 +61,9 @@ async function scenario(key) {
     tabs.push(tab);
     active = label;
     if (proof) log.push('open');
-    const background = !proof && ['ntp-child', 'ntp-empty', 'ntp-detach'].includes(key);
+    const background = !proof && key.startsWith('ntp-');
+    // Synthetic empty snapshot. The isolated R8 probe only saw about:blank.
+    const slot = key === 'ntp-slot';
     const newTab = !proof && (key === 'newtab' || background);
     let href = newTab ? 'chrome://new-tab-page/' : 'about:blank', loader = 'blank', enabled = false, navigatedIn, deferred;
     const queue = [], handles = new Map();
@@ -83,6 +85,7 @@ async function scenario(key) {
         return events;
       },
       goto(url) {
+        const fromNtp = background && !navigatedIn;
         navigatedIn = current;
         const initial = !proof && visits === 0;
         if (initial && key === 'redirect') commit(); // Delayed blank initialization.
@@ -97,9 +100,13 @@ async function scenario(key) {
             commit();
             log.push('land');
             // Synthetic late teardown. The isolated SDK control saw no detach.
-            if (key === 'ntp-detach') queue.push({ method: 'Page.frameDetached',
+            if (key === 'ntp-detach' || slot) queue.push({ method: 'Page.frameDetached',
               params: { frameId: child.id, reason: 'remove' } });
           };
+        } else if (fromNtp) {
+          // Post-replay status creates another Space. Its placeholder also
+          // needs an independent home commit, even on a direct landing.
+          commit();
         } else if (initial && ['redirect', 'split', 'blank', 'newtab'].includes(key)) {
           const home = href;
           if (key === 'blank') { href = 'about:blank'; loader = 'blank'; }
@@ -146,6 +153,8 @@ async function scenario(key) {
       async cdp(method, data) {
         if (method === 'Page.enable') {
           if (background && !enabled) {
+            if (slot) queue.push({ method: 'Page.frameAttached', params: { frameId: child.id, parentFrameId: child.parentId } },
+              { method: 'Page.frameStartedLoading', params: { frameId: child.id } });
             queue.push({ method: 'Page.frameRequestedNavigation', params: { frameId: child.id, url: childURL } });
             log.push('background');
           }
@@ -161,7 +170,8 @@ async function scenario(key) {
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: frame(),
           ...(background && !navigatedIn && { childFrames: [
-            { frame: key === 'ntp-empty' ? { ...child, url: '', loaderId: '' } : child },
+            { frame: slot ? { ...child, url: '', loaderId: '9fe5c928-39e1-4ba0-9086-bfd090b0a15e' } :
+              key === 'ntp-empty' ? { ...child, url: '', loaderId: '' } : child },
           ] }) } };
         if (method === 'Runtime.evaluate') {
           const objectId = label + '-handle';
@@ -239,7 +249,7 @@ async function scenario(key) {
 }
 
 const cases = [];
-for (const key of ['ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
+for (const key of ['ntp-slot', 'ntp-detach', 'ntp-empty', 'ntp-child', 'newtab', 'redirect', 'split', 'blank', 'startup', 'focus', 'loading', 'bad-plan']) cases.push(await scenario(key));
 for (const { key, result, next, follow, before, count, log } of cases) {
   const bad = key === 'bad-plan';
   assert.equal(result.status, bad ? 'ULTRA_UNCONFIRMED' : 'COMPLETED');

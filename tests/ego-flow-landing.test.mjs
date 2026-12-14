@@ -153,7 +153,7 @@ for (const [name, initial, target] of [
   assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
 });
 
-for (const [name, change, frameKind] of [
+for (const [name, change, frameKind, allowTree] of [
   ['unreachable background', { unreachableUrl: external }, 'unreachable'],
   ['unreachable placeholder', { url: '', unreachableUrl: external }, 'unreachable'],
   ['unreachable error document', { url: 'chrome-error://chromewebdata/' }, 'unreachable'],
@@ -165,10 +165,19 @@ for (const [name, change, frameKind] of [
   ['srcdoc', { url: 'about:srcdoc' }, 'about_srcdoc'],
   ['third-party', { url: external }, 'other_origin'],
   ['missing', { url: undefined }, 'missing'],
-  ['empty on loaded child', { url: '' }, 'empty'],
+  ['empty on loaded child', { url: '' }, 'empty', true],
+  ['empty without loader field', { url: '', loaderId: undefined }, 'empty'],
 ]) for (const via of ['tree', 'event']) test('R6 classifies ' + name + ' from the ' + via, async t => {
   const child = { ...background, ...change };
   const f = withBackground(t, via === 'tree' ? child : { ...background, url: '', loaderId: '' });
+  // R8 permits the tree shape only. An actual empty commit still fails below.
+  if (via === 'tree' && allowTree) {
+    f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
+    const result = await f.call();
+    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
+    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+    return;
+  }
   if (via === 'event') f.queue.push(event('frameNavigated', { frame: child }));
   const result = await f.call();
   refused(result, ['PAGE_CHANGED']);
@@ -177,6 +186,95 @@ for (const [name, change, frameKind] of [
   assert.deepEqual(f.log, ['create']);
   assert.ok(!fs.existsSync(marker));
 });
+
+// Only the about:blank control matches the five R8 isolated child samples.
+// Empty URLs, event schedules, opaque loader values and landing are simulated.
+const slot = { ...background, url: '' };
+const attached = event('frameAttached', { frameId: slot.id, parentFrameId: frame.id });
+const loading = event('frameStartedLoading', { frameId: slot.id });
+const removed = event('frameDetached', { frameId: slot.id, reason: 'remove' });
+for (const [name, initial, before, ok] of [
+  ['ordinary blank leaf', { ...slot, url: 'about:blank' }, [], true],
+  ['slot resolved by a native commit', slot, [requestBackground, commitBackground], true],
+  ['slot removed without any commit', { ...slot, loaderId: '' }, [removed], false],
+]) test('R8 stable home snapshots without a root event after ' + name, async t => {
+  const f = withBackground(t, initial);
+  f.queue.push(...before);
+  f.onGoto = () => Object.assign(f.frame, frame);
+  const result = await f.call();
+  if (ok) {
+    assert.ok(result.ok && result.identityMatched && result.finished, JSON.stringify(result));
+    assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+  } else {
+    refused(result, ['PAGE_CHANGED']);
+    assert.equal(result.diagnostic.reason, 'INITIAL_UNSTABLE');
+    assert.deepEqual(f.log, ['create', 'goto']);
+  }
+});
+
+for (const [name, initial, batches] of [
+  ['about_blank control', { ...background, url: 'about:blank' }, [[commit()]]],
+  ['opaque loader without child commit', slot, [[commit()]]],
+  ['hex loader in one batch', { ...slot, loaderId: 'FE23'.repeat(8) },
+    [[attached, loading, requestBackground, commitBackground, removed, commit()]]],
+  ['UUID loader in separate batches', { ...slot, loaderId: '8a5e5aaf-3b53-4cb4-bd8f-e98f1c7c1a91' },
+    [[attached, loading], [requestBackground], [commitBackground, commit()], [removed]]],
+]) test('R8 outgoing leaf with ' + name, async t => {
+  const f = withBackground(t, initial);
+  f.onGoto = () => {
+    Object.assign(f.frame, frame);
+    f.queue.push(...batches.shift());
+    f.onDrain = () => f.queue.push(...(batches.shift() ?? []));
+  };
+  const result = await f.call();
+  assert.ok(result.ok && result.finished && result.identityMatched, JSON.stringify(result));
+  assert.equal(batches.length, 0);
+  assert.deepEqual(f.log, ['create', 'goto', 'status', 'publish', 'use', 'finish']);
+});
+
+for (const loaderId of [null, false, 1, [], {}, '  ']) test('R8 rejects malformed slot loader ' +
+  JSON.stringify(loaderId), async t => {
+  const f = withBackground(t, { ...slot, loaderId });
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.equal(result.diagnostic.frameKind, 'empty');
+  assert.deepEqual(f.log, ['create']);
+});
+
+for (const [name, events] of [
+  ['empty commit with a loader', [commit(slot)]],
+  ['foreign request', [event('frameRequestedNavigation', { frameId: slot.id, url: external })]],
+  ['subtree before commit', [requestBackground, event('frameAttached', { frameId: 'nested', parentFrameId: slot.id })]],
+  ['revived slot', [removed, attached]],
+  ['revived after landing', [commit(), attached]],
+]) test('R8 slot never authorizes ' + name, async t => {
+  const f = withBackground(t, slot);
+  f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(...events); };
+  const result = await f.call();
+  refused(result, ['PAGE_CHANGED']);
+  assert.equal(result.diagnostic.event, events.at(-1).method);
+  assert.deepEqual(f.log, ['create', 'goto']);
+});
+
+for (const [at, location] of ['non-NTP entry', 'first Flow tree', 'later Flow tree', 'pinned Flow tree'].entries()) {
+  test('R8 refuses empty child outside outgoing NTP on ' + location, async t => {
+    const f = at === 0 ? fixture(t) : withBackground(t);
+    const cdp = f.page.cdp;
+    let landing = 0;
+    f.page.cdp = method => {
+      const result = cdp(method);
+      if (result.frameTree && (at === 0 || (f.frame.url === url && ++landing === at))) {
+        result.frameTree.childFrames = [{ frame: { ...slot, id: 'fresh' } }];
+      }
+      return result;
+    };
+    f.onGoto = () => { Object.assign(f.frame, frame); f.queue.push(commit()); };
+    const result = await f.call();
+    refused(result, ['PAGE_CHANGED']);
+    assert.equal(result.diagnostic.frameKind, 'empty');
+    assert.deepEqual(f.log, at === 0 ? ['create'] : ['create', 'goto']);
+  });
+}
 
 for (const method of ['frameRequestedNavigation', 'frameNavigated']) {
   test('R6 an empty snapshot cannot authorize an empty ' + method, async t => {
