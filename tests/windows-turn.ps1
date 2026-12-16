@@ -118,6 +118,85 @@ $snippet.Current.ClassName = 'lm-play-pause active-lock'
 try { & $scriptPath; throw 'media accepted' } catch { if ($_.Exception.Message -ne 'MEDIA_RESPONSE_UNSUPPORTED') { throw } }
 $playing = $false
 
+if (!$TableFixtures) {
+    $attachment = New-TestNode 'attachment-container' '' 41
+    $label = New-TestNode 'follow-up-text' '' 42
+    $action = New-TestNode 'follow-up-button' 'action' 43
+    $suggestion = New-TestNode '' 'suggestion' 44
+    $prose = New-TestNode '' 'body' 45
+    $label.Current.ControlType = $attachment.Current.ControlType = [System.Windows.Automation.ControlType]::Group
+    $action.Current.ControlType = [System.Windows.Automation.ControlType]::Button
+    $prose.Current.ControlType = $suggestion.Current.ControlType = [System.Windows.Automation.ControlType]::Text
+    Add-Member -InputObject $panel -MemberType NoteProperty -Name Nodes -Value @($prose,$suggestion)
+    $raw = [pscustomobject]@{ First=@{41=$label;42=$suggestion}; Last=@{12=$attachment;41=$action;42=$suggestion}; Next=@{42=$action} }
+    Add-Member -InputObject $raw -MemberType ScriptMethod -Name GetFirstChild -Value { param($n) $this.First[$n.Id] }
+    Add-Member -InputObject $raw -MemberType ScriptMethod -Name GetLastChild -Value { param($n) $this.Last[$n.Id] }
+    Add-Member -InputObject $raw -MemberType ScriptMethod -Name GetNextSibling -Value { param($n) $this.Next[$n.Id] }
+    $result = & $scriptPath -RawWalker $raw
+    if (($result.fragments -join '/') -cne 'body') { throw 'follow-up included' }
+    $suggestion.Current.Name = 'changed'
+    if ((& $scriptPath -RawWalker $raw).signature -eq $result.signature) { throw 'suggestion change missed' }
+    foreach ($mutate in @(
+        { $label.Current.ClassName = 'follow-up-text-more' },
+        { $label.Current.ClassName = 'follow-up-text'; $action.Current.ControlType = [System.Windows.Automation.ControlType]::Text },
+        { $action.Current.ControlType = [System.Windows.Automation.ControlType]::Button; $raw.Next[42] = $prose },
+        { $raw.Next[42] = $action; $raw.First[42] = $prose },
+        { $raw.First[42] = $suggestion; $raw.Last[12] = $prose },
+        { $raw.Last[12] = $attachment; $panel.Nodes = @($suggestion,$prose) }
+    )) {
+        & $mutate
+        if ((& $scriptPath -RawWalker $raw).fragments.Count -ne 2) { throw 'body text dropped' }
+    }
+    $panel.Nodes = @($suggestion)
+    if ((& $scriptPath -RawWalker $raw).finished) { throw 'empty body' }
+    $panel.Nodes = $null
+
+    # Carbon thinking panel (model-thoughts) must be excluded from main response panels.
+    $thoughtsContainer = New-TestNode 'model-thoughts ng-star-inserted' '' 61
+    $thoughtsPanel = New-TestNode 'markdown markdown-main-panel' '' 62
+    $thoughtsText = New-TestNode '' 'internal chain of thought' 63
+    Add-Member -InputObject $thoughtsPanel -MemberType ScriptMethod -Name FindAll -Value { return $thoughtsText }
+    $origParentForThoughts = (Get-Command Parent).ScriptBlock
+    $origFindForThoughts = (Get-Command Find-Type).ScriptBlock
+    function Parent($node) {
+        if ($node.Id -eq 62) { return $thoughtsContainer }
+        if ($node.Id -eq 61) { return $response }
+        & $origParentForThoughts $node
+    }
+    function Find-Type($root,$type) {
+        if ($root.Id -eq 4 -and $type -eq 'Group') { return @($thoughtsContainer, $thoughtsPanel, $panel) }
+        if ($root.Id -eq 62 -and $type -eq 'Text') { return $thoughtsText }
+        & $origFindForThoughts $root $type
+    }
+    $thoughtRes = & $scriptPath -RawWalker $raw
+    if (!$thoughtRes.finished -or ($thoughtRes.fragments -join '/') -cne 'ok') { throw 'thoughts panel polluted body' }
+    function Parent($node) { & $origParentForThoughts $node }
+    function Find-Type($root,$type) { & $origFindForThoughts $root $type }
+
+    # Sent query with attached file chip text inside query-content must still match sent prompt.
+    $recover = $false
+    $expectedId = $null
+    $skill = ''
+    $promptText = 'review these files'
+    $files = @('ctx-a1b2c3d4e5f6.md')
+    $attachChipText = New-TestNode '' 'ctx-a1b2c3d4e5f6' 71
+    $attachChipParent = New-TestNode 'gem-attachment-tile' '' 72
+    $promptNode = New-TestNode '' 'review these files' 73
+    $savedQNodes = $questionNodes
+    $questionNodes = @($attachChipText, $promptNode)
+    function Parent($node) {
+        if ($node.Id -eq 71) { return $attachChipParent }
+        if ($node.Id -eq 72) { return $question }
+        & $origParentForThoughts $node
+    }
+    $attachRes = & $scriptPath -RawWalker $raw
+    if ($attachRes.changed -or !$attachRes.finished) { throw 'attachment chip in query caused TURN_CHANGED' }
+    $questionNodes = $savedQNodes
+    $files = @()
+    $recover = $true
+    function Parent($node) { & $origParentForThoughts $node }
+}
+
 if ($TableFixtures) {
     # Mimic GridPattern, GridItemPattern and the flat descendant order seen by
     # UIA. Serialize the actual windows-turn result at the bridge's wire depth.
@@ -138,7 +217,26 @@ if ($TableFixtures) {
         if ($root.Id -ge 101 -and $type -eq 'Text') { return $root.Pieces }
         & $liveFind $root $type
     }
-    foreach ($case in 'left','right','merged','split','span','missing','flat') {
+    $document = New-TestNode 'document' '' 90
+    $document.Current.ControlType = [System.Windows.Automation.ControlType]::Document
+    function Parent($node) {
+        if ($node.Id -eq 14 -or $node.Id -eq 13) { return $snippet }
+        if ($node.Id -eq 4) { return $document }
+        if ($node.Id -eq 5) { return $panel }
+        return $response
+    }
+    Add-Member -InputObject $document -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+        param($type,$out)
+        if ($case -notin 'range','silent') { return $false }
+        $out.Value = $this
+        return $true
+    }
+    Add-Member -InputObject $document -MemberType ScriptMethod -Name RangeFromChild -Value {
+        param($item)
+        if ($item.Id -notin 104,106) { throw 'wrong item' }
+        return $item
+    }
+    foreach ($case in 'left','right','merged','split','span','missing','flat','range','silent') {
         $values = @('站点','数量','结果','北桥','15','','南桥','31','已完成')
         if ($case -eq 'right') { $values[4] = ''; $values[5] = '15' }
         if ($case -eq 'merged') { $values[7] = '31+已完成'; $values[8] = '' }
@@ -151,6 +249,12 @@ if ($TableFixtures) {
         if ($case -ne 'flat') { $nodes += $grid }
         for ($i = 0; $i -lt $values.Count; $i++) {
             $cell = New-TestNode 'td' '' (101 + $i)
+            if ($case -eq 'range' -and $i -eq 3) { $cell.Current.Name = '北 桥'; $values[$i] = '' }
+            Add-Member -InputObject $cell -MemberType ScriptMethod -Name GetText -Value {
+                if ($this.Id -eq 104) { return '北桥' }
+                if ($case -eq 'silent') { return 'missing' }
+                return ''
+            }
             $cell.Current.Row = [math]::Floor($i / 3)
             $cell.Current.Column = $i % 3
             $cell.Current.RowSpan = $cell.Current.ColumnSpan = 1
@@ -190,10 +294,35 @@ if ($TableFixtures) {
 
 # Execute only the actual submission function against fake controls. No STA or OS invoke.
 $path = Join-Path $PSScriptRoot '..\mcp\windows-uia.ps1'
+# Exercise the real byte-offset parser against memory only. No clipboard I/O.
+$source = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+$first = $source.IndexOf('using System;')
+$last = $source.IndexOf("'@", $first)
+Add-Type -TypeDefinition $source.Substring($first,$last - $first)
+$format = "Version:0.9`r`nStartHTML:{0:D10}`r`nEndHTML:{1:D10}`r`nStartFragment:{2:D10}`r`nEndFragment:{3:D10}`r`nSourceURL:unused`r`n"
+$start = ($format -f 0,0,0,0).Length
+$body = '<div>北</div>'
+$from = $start + 3
+$to = $from + [Text.Encoding]::UTF8.GetByteCount($body)
+$end = $to + 3
+foreach ($case in 'exact','short','backwards','header','utf8','oversize') {
+    $a = if ($case -eq 'header') { 1 } elseif ($case -eq 'backwards') { $to } else { $from }
+    $b = if ($case -eq 'utf8') { $from + 6 } else { $to }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($format -f $start,$end,$a,$b) + '前' + $body + '后')
+    $size = if ($case -eq 'short') { $end - 1 } elseif ($case -eq 'oversize') { 8000001 } else { $bytes.Length }
+    $ptr = [Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
+    try {
+        [Runtime.InteropServices.Marshal]::Copy($bytes,0,$ptr,$bytes.Length)
+        $parsed = [Native]::DecodeFragment($ptr,$size)
+        if ($case -eq 'exact') {
+            if ($parsed -cne $body) { throw 'fragment offset' }
+        } elseif ($parsed) { throw 'invalid offsets accepted' }
+    } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
+}
 $ast = [Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$null)
 $functions = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $n.Name -in 'Submit-Message','Require-One','Assert-Usable','Verify-Composition',
-        'Assert-Mounted','Selected-Chip','Skill-Groups','Control-Key' }, $false)
+        'Assert-Mounted','Selected-Chip','Has-BomEmbed','Skill-Groups','Control-Key' }, $false)
 foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
 $invoked = $false
 $sent = 0

@@ -20,7 +20,24 @@ $memory = @'
     static uint GetWindowThreadProcessId(IntPtr h, out uint pid) { pid = writer; return 1; }
     static bool OpenClipboard(IntPtr h) { return true; }
     static bool CloseClipboard() { return true; }
-    static IntPtr GetClipboardData(uint type) { reads++; return Marshal.StringToHGlobalUni("answer"); }
+    public static int htmlReads = 0;
+    public static bool mutateSequence, mutateOwner;
+    static uint RegisterClipboardFormat(string name) {
+        if (name != "HTML Format") throw new Exception();
+        return 1234;
+    }
+    static UIntPtr GlobalSize(IntPtr p) { throw new Exception(); }
+    static IntPtr GetClipboardData(uint type) {
+        if (type == 1234) {
+            htmlReads++;
+            if (mutateSequence) seq++;
+            if (mutateOwner) writer++;
+            return IntPtr.Zero;
+        }
+        if (type != 13) throw new Exception();
+        reads++;
+        return Marshal.StringToHGlobalUni("answer");
+    }
     static IntPtr GlobalLock(IntPtr p) { return p; }
     static void GlobalUnlock(IntPtr p) { Marshal.FreeHGlobal(p); }
     static IntPtr GetForegroundWindow() { return (IntPtr)5; }
@@ -182,17 +199,106 @@ function Observe-Turn {
     if ($case -eq 'switch' -and $observed -eq 2) { $state.turnId = 'two' }
     return $state
 }
-foreach ($case in 'stale','foreign','switch','valid') {
+foreach ($case in 'stale','foreign','switch','sequenceChanged','ownerChanged','valid') {
     $observed = 0
     [Native]::writer = if ($case -eq 'foreign') { 42 } else { 17 }
     [Native]::reads = 0
+    [Native]::htmlReads = 0
+    [Native]::mutateSequence = $case -eq 'sequenceChanged'
+    [Native]::mutateOwner = $case -eq 'ownerChanged'
     $code = ''
     try { $result = Copy-Response @{turn='turn';turnId='one';signature='sig'} }
     catch { $code = $_.Exception.Message }
     if ($case -in 'stale','foreign') {
-        if ($code -ne 'MARKDOWN_UNAVAILABLE' -or [Native]::reads) { throw "bad clipboard: $case $code" }
+        if ($code -ne 'MARKDOWN_UNAVAILABLE' -or [Native]::reads -or [Native]::htmlReads) { throw "bad clipboard: $case $code" }
+    } elseif ($case -in 'sequenceChanged','ownerChanged') {
+        if ($code -ne 'MARKDOWN_UNAVAILABLE' -or [Native]::reads -ne 1 -or [Native]::htmlReads -ne 1) { throw "mixed formats: $case" }
     } elseif ($case -eq 'switch') {
         if ($code -ne 'TURN_CHANGED') { throw "changed turn: $code" }
-    } elseif ($code -or $result.markdown -cne 'answer' -or [Native]::reads -ne 1) { throw "copy failed: $code" }
+    } elseif ($code -or $result.markdown -cne 'answer' -or [Native]::reads -ne 1 -or [Native]::htmlReads -ne 1) { throw "copy failed: $code" }
     Write-Output "copy=$case reads=$([Native]::reads) $code"
 }
+
+# Root Cause 2: Real Gemini Desktop 1.27.4 attachment label matching & Check-Files.
+$longBundle = 'gemini-context-79928228-1111-2222-3333-4452335bb5e7.md'
+if (!(Test-AttachmentLabel 'gemini-con...52335bb5e7' $longBundle)) { throw 'middle truncated md missed' }
+if (!(Test-AttachmentLabel 'gemini-con…52335bb5e7' $longBundle)) { throw 'unicode ellipsis md missed' }
+if (!(Test-AttachmentLabel 'probe-bg2' 'probe-bg2.md')) { throw 'short stem-only md missed' }
+if (!(Test-AttachmentLabel 'ctx-a1b2c3d4e5f6' 'ctx-a1b2c3d4e5f6.md')) { throw 'short ctx bundle missed' }
+if (!(Test-AttachmentLabel 'creem_webhook.py' 'creem_webhook.py')) { throw 'exact filename missed' }
+if (!(Test-AttachmentLabel 'very-long-name-pre...' 'very-long-name-prefix-suffix.md')) { throw 'end truncated missed' }
+if (Test-AttachmentLabel 'gemini-con...9999999999' $longBundle) { throw 'wrong suffix accepted' }
+if (Test-AttachmentLabel 'other-file' 'probe-bg2.md') { throw 'unrelated label accepted' }
+if (Test-AttachmentLabel 'ab...cd' 'ab1234cd.md') { throw 'too-short prefix/suffix accepted' }
+
+$tile1 = Node 41 'gem-attachment gds-label-l gem-attachment-tile lm-enabled' '' Group
+$tile1Text = Node 42 '' 'gemini-con...52335bb5e7' Text
+$tile1Close = Node 43 'mdc-icon-button' 'close gemini-con...52335bb5e7' Button
+$tile1Closed = 0
+Add-Member -InputObject $tile1Close -MemberType ScriptMethod -Name Invoke -Force -Value {
+    $script:tile1Closed++
+    $script:mockTiles = @($script:mockTiles | Where-Object { $_.Id -ne 41 })
+}
+$tile2 = Node 44 'gem-attachment gem-attachment-tile' '' Group
+$tile2Text = Node 45 '' 'user-preexisting' Text
+$tile2Close = Node 46 'mdc-icon-button' 'close user-preexisting' Button
+$tile2Closed = 0
+Add-Member -InputObject $tile2Close -MemberType ScriptMethod -Name Invoke -Force -Value {
+    $script:tile2Closed++
+    $script:mockTiles = @($script:mockTiles | Where-Object { $_.Id -ne 44 })
+}
+$mockTiles = @($tile1)
+$mockProgress = $false
+$origFindType = (Get-Command Find-Type).ScriptBlock
+function Find-Type($root,$type) {
+    if ($root -eq $composer -and $type -eq 'Group') { return $mockTiles }
+    if ($root -eq $composer -and $type -eq 'ProgressBar') { if ($mockProgress) { return Node 49 'mat-mdc-progress-spinner' '正在載入附件' ProgressBar }; return }
+    if ($root -eq $tile1 -and $type -eq 'Text') { if ($tile1HasText) { return $tile1Text }; return }
+    if ($root -eq $tile1 -and $type -eq 'Button') { return $tile1Close }
+    if ($root -eq $tile2 -and $type -eq 'Text') { return $tile2Text }
+    if ($root -eq $tile2 -and $type -eq 'Button') { return $tile2Close }
+    & $origFindType $root $type
+}
+$tile1HasText = $false
+$files = @($longBundle)
+$mockProgress = $true
+if (Check-Files) { throw 'uploading tile accepted' }
+$mockProgress = $false
+if (Check-Files) { throw 'empty-text tile accepted' }
+$tile1HasText = $true
+if (!(Check-Files)) { throw 'middle-truncated ready tile rejected' }
+$tile1.Current.ClassName = 'gem-attachment-tile error'
+if (Check-Files) { throw 'error tile accepted' }
+$tile1.Current.ClassName = 'gem-attachment gds-label-l gem-attachment-tile lm-enabled'
+
+# Root Cause 3: Transactional Rollback-OwnDraft removes ONLY self-added tiles & draft.
+$invoked = $false
+$ownedDialogOpen = $false
+$ownedMenuOpen = $false
+$ownedAttachmentAttempt = $false
+$ownedDraftDirty = $false
+$mockTiles = @($tile2)
+$preExistingTileKeys = @('1.44')
+$edit.Current.Value = 'user draft'
+# Pre-existing user draft/tile untouched when flags are false
+if (Rollback-OwnDraft) { throw 'untouched draft reported cleaned' }
+if ($tile2Closed -ne 0 -or $edit.Current.Value -cne 'user draft') { throw 'pre-existing user draft modified' }
+
+# Self-added tile + own dirty draft ARE rolled back while pre-existing tile stays untouched
+$mockTiles = @($tile2, $tile1)
+$ownedAttachmentAttempt = $true
+$ownedDraftDirty = $true
+$edit.Current.Value = 'own failed draft'
+if (!(Rollback-OwnDraft)) { throw 'own draft rollback returned false' }
+if ($tile1Closed -ne 1 -or $tile2Closed -ne 0) { throw "wrong tiles closed: own=$tile1Closed user=$tile2Closed" }
+if ($edit.Current.Value -cne '') { throw 'own draft not cleared' }
+
+# Post-submit ($invoked = $true) NEVER rolls back
+$invoked = $true
+$mockTiles = @($tile1)
+$ownedAttachmentAttempt = $true
+$ownedDraftDirty = $true
+$edit.Current.Value = 'submitted'
+if (Rollback-OwnDraft) { throw 'post-submit rollback ran' }
+if ($tile1Closed -ne 1 -or $edit.Current.Value -cne 'submitted') { throw 'post-submit state mutated' }
+Write-Output 'attachments_and_rollback=ok'

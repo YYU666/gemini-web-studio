@@ -12,7 +12,8 @@ const DEFAULT_CODEX_CACHE = join(process.env.CODEX_HOME || join(homedir(), '.cod
 const COMMON_FILES = [
   'plugin.json', 'README.md', 'storage.config.example.json', 'assets/logo.svg', 'examples/AGENTS.auto.md',
   'mcp/archive.mjs', 'mcp/brief.mjs', 'mcp/chrome-cdp.mjs', 'mcp/context.mjs', 'mcp/server.mjs',
-  'mcp/ego-space.mjs', 'mcp/ego.mjs', 'mcp/ego-round.mjs', 'mcp/desktop.mjs', 'mcp/windows-uia.ps1', 'mcp/windows-turn.ps1',
+  'mcp/ego-space.mjs', 'mcp/ego.mjs', 'mcp/ego-round.mjs', 'mcp/desktop-math.mjs', 'mcp/desktop.mjs',
+  'mcp/windows-uia.ps1', 'mcp/windows-turn.ps1',
   'mcp/flow-references.mjs', 'mcp/flow.mjs', 'mcp/flow-browser.mjs', 'mcp/flow-ui.mjs', 'mcp/flow-download.mjs',
   'skills/gemini-web/SKILL.md', 'skills/gemini-web/agents/openai.yaml',
 ];

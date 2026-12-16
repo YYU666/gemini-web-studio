@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { routeGemini } from '../mcp/desktop.mjs';
+import { createWarmUiaPool, routeGemini } from '../mcp/desktop.mjs';
 import { readArchiveNote } from '../mcp/archive.mjs';
 
 const markdown = '# FIRST\n\n- **pine**\n\n' + '~~~js\nlet x = 1;\n~~~\n\n' + '枝'.repeat(6100) + '\n\nLAST';
@@ -583,6 +583,163 @@ async function checkTable(t, state, text, valid) {
   }
 }
 
+test('native paired breaks in a grid cell preserve the original Markdown and reject ambiguous copies', async t => {
+  const gap = '<br>\n\n<br>';
+  const text = ['Overview', '| Stop | Route | Time |', '| --- | --- | --- |',
+    '| A | red' + gap + 'blue' + gap + 'green | 18 |', '| B | north | 21 |', 'End'].join('\n');
+  const grid = { rows: 3, columns: 3, cells: [
+    ['Stop'], ['Route'], ['Time'], ['A'], ['red blue green'], ['18'], ['B'], ['north'], ['21'],
+  ] };
+  const ui = ['Overview', grid, 'End'];
+  for (const [label, source, fragments, valid] of [
+    ['full matching grid', text, ui, true],
+    ['only a single paired break', text.replace('blue' + gap, 'blue '), ui, true],
+    ['missing piece', text.replace('blue' + gap, ''), ui, false],
+    ['truncated row', text.slice(0, text.indexOf('green')), ui, false],
+    ['wrong order', text.replace('blue' + gap + 'green', 'green' + gap + 'blue'), ui, false],
+    ['borrow from next column', text.replace('green | 18', 'green 1 | 8'), ui, false],
+    ['wrong internal spacing', text.replace('green', 'gr een'), ui, false],
+    ['missing break space', text.replace(gap, ''), ui, false],
+    ['no grid', text, [text], false],
+    ['no reliable cells', text, ['Overview', { ...grid, cells: grid.cells.flat() }, 'End'], false],
+    ['extra UI text after matching end', text, [...ui, 'additional paragraph'], false],
+    ['extra source text', text + '\nextra', ui, false],
+    ['orphan break', text.replace(gap, '<br>\n\n'), ui, false],
+    ['unmarked line wrapping', text.replace(gap, '\n\n'), ui, false],
+    ['misplaced pipe', text.replace('blue', 'bl|ue'), ui, false],
+    ['extra row', text.replace('End', '| A | red blue green | 18 |\nEnd'), ui, false],
+    ['unclosed last column', text.replace('18 |', '18'), ui, false],
+    ['literal code is not a break', text.replace('red', '`red').replace('green', 'green`'), ui, false],
+  ]) await t.test(label, st => checkTable(st, { ...snapshot, fragments }, source, valid));
+});
+
+test('native math requires same-copy HTML, ordered UIA coverage and grid coordinates', async t => {
+  const math = s => '<span class="math-inline" data-math="' + s + '">$' + s + '$</span>';
+  const raw = ['### Day', '', 'First $x_1$ value', '', '* **Last** $y$ value', '',
+    '| Key | Count |', '| --- | --- |', '| A $z$ B | 12 |', '', '---', '', '### Notes', '',
+    '```js', 'a  = "$x$";', '```', '', 'Done'].join('\n');
+  const html = '<div class="markdown-main-panel"><h3>Day</h3><div>First ' + math('x_1') +
+    ' value</div><ul><li><p><b>Last</b> ' + math('y') + ' value</p></li></ul>' +
+    '<table><thead><tr><td>Key</td><td>Count</td></tr></thead><tbody><tr><td>A ' + math('z') +
+    ' B</td><td>12</td></tr></tbody></table><h3>Notes</h3>' +
+    '<response-element><code-block><div class="code-block"><div class="code-block-decoration">' +
+    '<span>Example</span><div><button></button></div></div><pre><code>a  = "$x$";</code></pre></div>' +
+    '</code-block></response-element><div>Done</div></div>';
+  const grid = { rows: 2, columns: 2, cells: [['Key'], ['Count'], ['A B'], ['12']], ranges: ['Key', 'Count', 'A \n B', '12'] };
+  const fragments = ['Day', 'First 𝑥1 value', 'Last 𝑦 value', grid, 'Notes', 'Example', 'a  = ', '"$x$";', 'Done'];
+  const change = (i, value) => fragments.with(i, value);
+  const payload = { fragments, html, codeRanges: [{ start: 5, count: 2 }] };
+  for (const [label, source, changes, valid] of [
+    ['complete source', raw, {}, true],
+    ['missing HTML', raw, { html: undefined }],
+    ['missing formula', raw.replace('$z$', ''), {}],
+    ['extra formula in HTML', raw, { html: html.replace('Done', 'Done' + math('q')) }],
+    ['formula moved in native source', raw.replace('A $z$ B', '$z$ A B'), {}],
+    ['formula in different row', raw, { html: html.replace(math('z'), '').replace('Key', 'Key' + math('z')) }],
+    ['missing surrounding word', raw, { fragments: change(1, '𝑥1 value') }],
+    ['missing UIA math glyph', raw, { fragments: change(1, 'First  value') }],
+    ['wrong hidden item', raw, { fragments: change(3, { ...grid, ranges: grid.ranges.with(2, 'A 𝑏 B') }) }],
+    ['missing UIA text range', raw, { fragments: change(3, { ...grid, ranges: undefined }) }],
+    ['shifted placeholder', raw, { fragments: change(3, { ...grid, ranges: grid.ranges.with(2, '\nA  B') }) }],
+    ['missing grid name', raw, { fragments: change(3, { ...grid, cells: grid.cells.with(2, []) }) }],
+    ['mislabeled role', raw, { html: html.replace('<span>Example', '<span class="math-inline" data-math="x">Example') }],
+    ['missing code run', raw, { codeRanges: [{ start: 5, count: 1 }] }],
+    ['unknown tag', raw, { html: html.replace('Done', 'Done<script></script>') }],
+    ['duplicated attribute', raw, { html: html.replace('data-math="y"', 'data-math="y" data-math="y"') }],
+    ['truncated HTML and Markdown', raw.slice(0, -6), { html: html.replace('<div>Done</div>', '') }],
+    ['changed formula', raw.replace('$x_1$', '$x_2$'), {}],
+    ['different rendered symbol', raw, { fragments: change(1, 'First 𝑎1 value') }],
+    ['different HTML source', raw, { html: html.replace('data-math="y"', 'data-math="b"') }],
+    ['cross paragraph', raw, { html: html.replace(math('y'), math('x_1')).replace(math('x_1'), math('y')) }],
+    ['cross column', raw, { html: html.replace(math('z'), '').replace('12', math('z') + '12') }],
+    ['wrong location', raw, { html: html.replace('A ' + math('z'), math('z') + ' A') }],
+    ['no placeholder', raw, { fragments: change(3, { ...grid, ranges: grid.ranges.with(2, 'A B') }) }],
+    ['formula in code', raw, { html: html.replace('$x$', math('x')) }],
+    ['fake marker', raw, { html: html.replace('math-inline', 'math-inline-other') }],
+    ['wrong heading', raw, { html: html.replaceAll('h3', 'h2') }],
+    ['hidden extra content', raw, { html: html.replace('Done', 'Done<span hidden>extra</span>') }],
+    ['unclosed tag', raw, { html: html.slice(0, -6) }],
+    ['no grid', raw, { fragments: change(3, 'Key Count A B 12') }],
+    ['shifted grid', raw, { fragments: change(3, { ...grid, columns: 1 }) }],
+    ['code decoration is ordinary prose', raw, { codeRanges: [] }],
+    ['code space', raw, { fragments: change(6, 'a = ') }],
+    ['truncated UIA', raw, { fragments: fragments.slice(0, -1) }],
+    ['truncated Markdown', raw.slice(0, -4), {}],
+    ['extra source', raw + '\nExtra', {}],
+    ['extra text', raw, { fragments: [...fragments, 'Example'] }],
+  ]) await t.test(label, async st => {
+    const { run, cfg } = fixture(st, {
+      copy: () => ({ ...snapshot, ...payload, ...changes, sourceSha256: digest(source), markdown: source }),
+    });
+    const r = await run({ turnId }, 'read_active');
+    assert.equal(r.status, valid ? 'COMPLETED' : 'MARKDOWN_MISMATCH');
+    if (!valid) return assert.deepEqual(readdirSync(cfg.localNotesDir), []);
+    assert.equal(r.responseText, raw);
+    assert.equal(r.markdownSha256, digest(raw));
+    assert.equal(r.formulaVerification.count, 3);
+    assert.equal(r.formulaVerification.source, 'native-markdown+same-copy-html');
+    assert.ok(readFileSync(r.savedNotePath, 'utf8').endsWith(raw + '\n'));
+    assert.ok(!JSON.stringify(r).includes('data-math'));
+  });
+});
+
+test('math syntax and literal dollars preserve legacy calls without HTML', async t => {
+  for (const text of ['Pay $2 or $3 today', '`$x$`', '```txt\n$k$\n```']) {
+    await checkTable(t, { ...snapshot, fragments: [text] }, text, true);
+  }
+  await checkTable(t, { ...snapshot, fragments: ['Formula $x$'] }, 'Formula $x$', false);
+  for (const [src, visible, valid] of [
+    ['\\frac{1}{2}', '12', true],
+    ['\\frac{1}{2}', '21', false],
+    ['v_{\\text{new}}', '𝑣new', true],
+    ['\\unknown{a}', '𝑎', false],
+    ['\\frac{1}', '1', false],
+    ['\\vert{}b\\vert{}', '∣𝑏∣', true],
+    ['\\nabla b \\approx 2', '∇𝑏≈2', true],
+    ['\\in [2,4]', '∈[2,4]', true],
+  ]) {
+    const text = '1. *See* $' + src + '$ now';
+    const html = '<div class="markdown-main-panel"><ol start="1"><li><p><i>See</i> ' +
+      '<span class="math-inline" data-math="' + src + '">$' + src + '$</span> now</p></li></ol></div>';
+    await checkTable(t, { ...snapshot, fragments: ['See ' + visible + ' now'], html }, text, valid);
+  }
+});
+
+test('table code spacing needs the exact item range and the matching accessible name', async t => {
+  const text = '| A | B |\n| - | - |\n| **x`a b`y**`z` | 12 |';
+  const cells = [['A'], ['B'], ['x a b y z'], ['12']];
+  const ranges = ['A', 'B', 'xa byz', '12'];
+  const grid = { rows: 2, columns: 2, cells, ranges };
+  const change = (name, range) => ({
+    ...grid, cells: [['A'], ['B'], [name], ['12']], ranges: ['A', 'B', range, '12'],
+  });
+  for (const [label, source, fragments, valid] of [
+    ['nested and adjacent runs', text, [grid], true],
+    ['no added spaces', text, [change('xa byz', 'xa byz')], true],
+    ['native closing order', text.replace('**x`a b`y**`z`', '**label `xy**`.'), [change('label xy .', 'label xy.')], true],
+    ['closing order without range', text.replace('**x`a b`y**`z`', '**label `xy**`.'),
+      [{ ...change('label xy.', 'label xy.'), ranges: undefined }], false],
+    ['literal stars in the range', text.replace('**x`a b`y**`z`', '**label `xy**`.'), [change('label xy .', 'label xy**.')], false],
+    ['unclosed code', text.replace('**x`a b`y**`z`', '**label `xy**.'), [change('label xy .', 'label xy.')], false],
+    ['literal bold inside code', text.replace('**x`a b`y**', '`**x**`'), [change('**x** z', '**x**z')], true],
+    ['missing range', text, [{ ...grid, ranges: undefined }], false],
+    ['incomplete ranges', text, [{ ...grid, ranges: ranges.slice(0, 3) }], false],
+    ['unrelated name', text, [change('x ab y z', 'xa byz')], false],
+    ['shifted range', text, [change('x a b y z', 'x a byz')], false],
+    ['extra space inside literal code', text.replace('a b', 'a  b'), [grid], false],
+    ['dropped space in the excerpt', text, [change('x a b y z', 'xa  byz')], false],
+    ['missing accessible name hides body text', text.replace('12', ''), [{
+      ...grid, cells: [...cells.slice(0, 3), []],
+    }], false],
+    ['spaces in source match only padded name', text.replace('x`a b`y**`z`', 'x `a b` y** `z`'), [grid], false],
+    ['missing formula in both UI sources', text.replace('y**', 'y$k$**'), [grid], false],
+    ['wrong code order', text.replace('a b', 'b a'), [grid], false],
+    ['wrong column', text.replace('`z` | 12', '| `z`12'), [grid], false],
+    ['extra trailing prose', text, [grid, 'x'.repeat(51)], false],
+    ['flat data', text, [text], false],
+  ]) await t.test(label, st => checkTable(st, { ...snapshot, fragments }, source, valid));
+});
+
 test('PowerShell grid extraction through Node verifies the same cells and refuses ambiguous layouts',
   { skip: process.platform !== 'win32' }, async t => {
     const child = spawnSync('powershell.exe',
@@ -598,6 +755,9 @@ test('PowerShell grid extraction through Node verifies the same cells and refuse
       ['legitimate empty last cell', 'left', left, true],
       ['legitimate empty middle cell', 'right', right, true],
       ['ordered fragments inside one cell', 'split', left, true],
+      ['name padding with a cell range', 'range', left.replace('北桥', '北`桥`'), true],
+      ['range contradicts padded name', 'range', left.replace('北桥', '北 `桥`'), false],
+      ['empty name but range has text', 'silent', left, false],
       ['multi-fragment cell next to empty cell', 'merged', merged, true],
       ['cell contains different spacing', 'left', left.replace('15', '1 5'), false],
       ['missing trailing cell', 'left', tableReport('北桥 | 15'), false],
@@ -675,4 +835,224 @@ test('Markdown table detection respects fences, ordinary prose, alignment and es
     ['| 项目 |\n| - |\n| ' + String.raw`北\\\|桥` + ' |',
       [{ rows: 2, columns: 1, cells: [['项目'], ['北\\|桥']] }]],
   ]) await checkTable(t, { ...snapshot, fragments }, raw, true);
+});
+
+test('direct ask succeeds in background mode without FOCUS_FAILED while open still requires focus', async (t) => {
+  const { run, calls } = fixture(t, {
+    connect: ({ background }) => background
+      ? { ...ready, focused: false, backgroundReady: true }
+      : { ...ready, focused: false, backgroundReady: true },
+  });
+  const askResult = await run({ prompt: 'background review', returnMode: 'full' }, 'ask');
+  assert.equal(askResult.status, 'COMPLETED');
+  assert.equal(askResult.diagnostics.backgroundMode, true);
+  assert.equal(calls[0].background, true);
+  const openResult = await run({}, 'open');
+  assert.equal(openResult.status, 'FOCUS_FAILED');
+  assert.equal(calls.at(-1).background, undefined);
+});
+
+test('context bundle uses short non-truncating ctx filename and cleans up temp file', async (t) => {
+  const { run, cfg, calls } = fixture(t);
+  const src = join(cfg.localNotesDir, 'sample.py');
+  writeFileSync(src, 'def ok():\n    return True\n');
+  const result = await run({ prompt: 'audit', contextFiles: [src], contextMode: 'auto' }, 'ask');
+  assert.equal(result.ok, true);
+  const attachCall = calls.find((c) => c.action === 'attach');
+  assert.ok(attachCall);
+  assert.match(basename(attachCall.file), /^ctx-[0-9a-f]{12}\.md$/);
+  assert.equal(existsSync(attachCall.file), false);
+});
+
+test('long code review Markdown with nested lists, ordered lists, italic, hr and code verifies without partial/mismatch', async (t) => {
+  const review = [
+    '# 安全与支付审查结论',
+    '',
+    '## P0 阻塞项',
+    '',
+    '1. **签名校验绕过** (`creem_webhook.py`)',
+    '    - 必须使用 `hmac.compare_digest` 防止 *时序攻击*。',
+    '    - 检查时间戳窗口防重放。',
+    '',
+    '---',
+    '',
+    '```python',
+    'def verify_sig(secret: bytes, body: bytes, sig: str) -> bool:',
+    '    return hmac.compare_digest(expected, sig)',
+    '```',
+    '',
+    '> 结论：修复后即可放行。',
+  ].join('\n');
+  const fragments = [
+    '安全与支付审查结论',
+    'P0 阻塞项',
+    '签名校验绕过 (creem_webhook.py)',
+    '必须使用 hmac.compare_digest 防止 时序攻击。',
+    '检查时间戳窗口防重放。',
+    'Python',
+    '复制代码',
+    'def verify_sig(secret: bytes, body: bytes, sig: str) -> bool:',
+    '    return hmac.compare_digest(expected, sig)',
+    '结论：修复后即可放行。',
+  ];
+  const { run } = fixture(t, {
+    copy: () => ({ ...snapshot, sourceSha256: digest(review), fragments, markdown: review }),
+  });
+  const result = await run({ turnId }, 'read_active');
+  assert.equal(result.status, 'COMPLETED');
+  assert.equal(result.complete, true);
+  assert.equal(result.truncated, false);
+  assert.equal(result.responseText, review);
+  assert.ok(readFileSync(result.savedNotePath, 'utf8').endsWith(review + '\n'));
+});
+
+test('warm UIA pool reuses warm worker, serializes leases, and auto-recovers after crash or timeout', async () => {
+  let spawns = 0;
+  let aborted = 0;
+  let closed = 0;
+  const actions = [];
+  let failNext = false;
+
+  const pool = createWarmUiaPool(() => {
+    const id = ++spawns;
+    let alive = true;
+    return {
+      isAlive: () => alive,
+      async call(action) {
+        actions.push(`${id}:${action}`);
+        if (failNext && action !== 'end') {
+          failNext = false;
+          alive = false;
+          throw Object.assign(new Error('boom'), { status: 'UIA_UNAVAILABLE' });
+        }
+        if (action === 'connect') return { ...ready, warm: true };
+        if (action === 'end') return { ok: true };
+        return { ok: true };
+      },
+      abort() { alive = false; aborted++; },
+      close() { alive = false; closed++; },
+    };
+  });
+
+  // 1. First call spawns cold worker; second call reuses warm worker.
+  const l1 = await pool.acquire();
+  assert.equal(l1.warm, false);
+  await l1.call('connect');
+  await l1.close();
+  assert.equal(pool.hasWarmWorker(), true);
+
+  const l2 = await pool.acquire();
+  assert.equal(l2.warm, true);
+  await l2.call('connect');
+  await l2.close();
+  assert.equal(spawns, 1);
+  assert.deepEqual(actions, ['1:connect', '1:end', '1:connect', '1:end']);
+
+  // 2. Transport crash discards broken worker and next acquire self-heals with a new worker.
+  failNext = true;
+  const l3 = await pool.acquire();
+  await assert.rejects(() => l3.call('connect'), { status: 'UIA_UNAVAILABLE' });
+  await l3.close();
+  assert.equal(aborted, 1);
+  assert.equal(pool.hasWarmWorker(), false);
+
+  const l4 = await pool.acquire();
+  assert.equal(l4.warm, false);
+  await l4.call('connect');
+  await l4.close();
+  assert.equal(spawns, 2);
+
+  // 3. Explicit abort (e.g. UIA_TIMEOUT) triggers self-heal on next call.
+  const l5 = await pool.acquire();
+  l5.abort();
+  await l5.close();
+  assert.equal(pool.hasWarmWorker(), false);
+
+  const l6 = await pool.acquire();
+  assert.equal(l6.warm, false);
+  await l6.call('connect');
+  await l6.close();
+  assert.equal(spawns, 3);
+
+  // 4. closeIdle shuts down warm worker cleanly with zero leaks.
+  pool.closeIdle();
+  assert.equal(closed, 1);
+  assert.equal(pool.hasWarmWorker(), false);
+});
+
+test('warm UIA pool keeps legacy non-warm bridges single-use without sending end', async () => {
+  let spawns = 0;
+  let closed = 0;
+  const actions = [];
+  const pool = createWarmUiaPool(() => {
+    spawns++;
+    return {
+      isAlive: () => true,
+      async call(action) {
+        actions.push(action);
+        if (action === 'connect') return ready; // No warm: true flag
+        throw new Error('unexpected ' + action);
+      },
+      abort() {},
+      close() { closed++; },
+    };
+  });
+  const l1 = await pool.acquire();
+  await l1.call('connect');
+  await l1.close();
+  assert.equal(closed, 1);
+  assert.equal(pool.hasWarmWorker(), false);
+  assert.deepEqual(actions, ['connect']);
+  assert.equal(spawns, 1);
+});
+
+test('Carbon attachment review with superscript math, inline citations, heading code padding and spaced bold-code closure verifies completely', async (t) => {
+  const raw = [
+    '审查完成。',
+    '',
+    '#### [P0] F-01：未比对 `sku_detail`、`custom_order_id` 字段',
+    '',
+    '* **风险**：',
+    '1. 查单时 **未校验 `AND user_ref = ?**`，最大值为 $2^{63}-1$ 与 $10^{15}$。',
+  ].join('\n');
+  const html = [
+    '<div class="markdown-main-panel">',
+    '<div><span>审查完成</span><span><response-element class="no-md"><source-footnote><sup class="superscript"></sup></source-footnote></response-element></span><span>。</span><sources-carousel-inline>   <source-inline-chip></source-inline-chip></sources-carousel-inline></div>',
+    '<h4>[P0] F-01：未比对 <code>sku_detail</code>、<code>custom_order_id</code> 字段</h4>',
+    '<ul><li><p><b>风险</b>：</p><ol start="1"><li><p>查单时 <b>未校验 <code>AND user_ref = ?</code></b>，最大值为 <span class="math-inline" data-math="2^{63}-1">$2^{63}-1$</span> 与 <span class="math-inline" data-math="10^{15}">$10^{15}$</span>。</p></li><sources-carousel-inline>   <source-inline-chip></source-inline-chip></sources-carousel-inline></ol></li></ul>',
+    '</div>',
+  ].join('');
+  const fragments = [
+    '审查完成',
+    '。',
+    '   ',
+    '[P0] F-01：未比对 sku_detail 、 custom_order_id 字段',
+    '风险',
+    '：',
+    '查单时 ',
+    '未校验 ',
+    'AND user_ref = ?',
+    '，最大值为 ',
+    '2', '63', '−', '1',
+    ' 与 ',
+    '10', '15',
+    '。',
+    '   ',
+  ];
+  const { run } = fixture(t, {
+    copy: () => ({ ...snapshot, sourceSha256: digest(raw), fragments, html, markdown: raw }),
+  });
+  const result = await run({ turnId }, 'read_active');
+  assert.equal(result.status, 'COMPLETED');
+  assert.equal(result.complete, true);
+  assert.equal(result.responseText, raw);
+  assert.equal(result.formulaVerification.count, 2);
+  assert.ok(readFileSync(result.savedNotePath, 'utf8').endsWith(raw + '\n'));
+
+  // Tampering superscript exponent must still be rejected.
+  const bad = raw.replace('2^{63}-1', '2^{64}-1');
+  const badRes = await fixture(t, {
+    copy: () => ({ ...snapshot, sourceSha256: digest(bad), fragments, html, markdown: bad }),
+  }).run({ turnId }, 'read_active');
+  assert.equal(badRes.status, 'MARKDOWN_MISMATCH');
 });

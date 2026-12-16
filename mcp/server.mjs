@@ -8,7 +8,7 @@ import {
   configureRuntime,
   loadConfig,
 } from './chrome-cdp.mjs';
-import { routeGemini } from './desktop.mjs';
+import { closeWarmUIA, routeGemini } from './desktop.mjs';
 import { flowTools, prepareGeneration, runFlow } from './flow.mjs';
 import { pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 import { readArchiveNote, searchArchiveNotes } from './archive.mjs';
@@ -417,6 +417,7 @@ function startStdioServer() {
     if (stopping) return;
     stopping = true;
     queue.finally(() => {
+      closeWarmUIA();
       process.stdin.pause();
       process.stdout.end();
       // Give outstanding Chrome sockets time to drain on Windows.

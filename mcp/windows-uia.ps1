@@ -1,4 +1,4 @@
-﻿# Windows PowerShell 5.1, STA. One private JSON-lines pipe per MCP call.
+﻿# Windows PowerShell 5.1, STA. Persistent warm JSON-lines pipe for desktop UIA.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
@@ -12,8 +12,13 @@ using System.Text;
 public static class Native {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int command);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flag);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
@@ -34,8 +39,37 @@ public static class Native {
     [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr h);
     [DllImport("user32.dll")] static extern bool CloseClipboard();
     [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint type);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern uint RegisterClipboardFormat(string format);
+    [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr data);
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+    public static bool FocusWindow(IntPtr h) {
+        if (h == IntPtr.Zero) return false;
+        if (IsIconic(h)) ShowWindowAsync(h, 9);
+        else ShowWindowAsync(h, 5);
+        if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
+        uint cur = GetCurrentThreadId();
+        uint unused;
+        IntPtr fg = GetForegroundWindow();
+        uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out unused) : 0;
+        uint targetThread = GetWindowThreadProcessId(h, out unused);
+        bool attachedFg = false, attachedTarget = false;
+        try {
+            if (fgThread != 0 && fgThread != cur) attachedFg = AttachThreadInput(cur, fgThread, true);
+            if (targetThread != 0 && targetThread != cur && targetThread != fgThread) attachedTarget = AttachThreadInput(cur, targetThread, true);
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+        } finally {
+            if (attachedTarget) AttachThreadInput(cur, targetThread, false);
+            if (attachedFg) AttachThreadInput(cur, fgThread, false);
+        }
+        if (GetForegroundWindow() == h) return true;
+        // Release Alt key to satisfy Windows foreground lock without opening menus.
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        return GetForegroundWindow() == h;
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct GuiInfo {
         public int size, flags;
@@ -65,20 +99,78 @@ public static class Native {
         }
         return true;
     }
+    public static string HtmlFragment;
+    // CF_HTML offsets are byte offsets. Stop after EndFragment, before any
+    // SourceURL, and decode only the fragment, never the surrounding document.
+    static int Field(IntPtr data, int size, ref int pos, string prefix) {
+        foreach (char c in prefix)
+            if (pos >= size || Marshal.ReadByte(data,pos++) != c) throw new FormatException();
+        int value = 0, digits = 0;
+        while (pos < size && digits < 10) {
+            int b = Marshal.ReadByte(data,pos);
+            if (b == 13 || b == 10) break;
+            if (prefix == "Version:" && b == 46) { pos++; continue; }
+            if (b < 48 || b > 57) throw new FormatException();
+            value = checked(value * 10 + b - 48);
+            digits++; pos++;
+        }
+        if (pos < size && Marshal.ReadByte(data,pos) == 13) pos++;
+        if (digits == 0 || pos >= size || Marshal.ReadByte(data,pos++) != 10) throw new FormatException();
+        return value;
+    }
+    static string Fragment() {
+        IntPtr data = GetClipboardData(RegisterClipboardFormat("HTML Format"));
+        if (data == IntPtr.Zero) return null;
+        ulong size = GlobalSize(data).ToUInt64();
+        if (size < 64 || size > 8000000) return null;
+        IntPtr p = GlobalLock(data);
+        if (p == IntPtr.Zero) return null;
+        try { return DecodeFragment(p,(int)size); }
+        finally { GlobalUnlock(data); }
+    }
+    public static string DecodeFragment(IntPtr p, int size) {
+        if (p == IntPtr.Zero || size < 64 || size > 8000000) return null;
+        try {
+            int i = 0, limit = Math.Min(size, 256);
+            Field(p,limit,ref i,"Version:");
+            int start = Field(p,limit,ref i,"StartHTML:");
+            int end = Field(p,limit,ref i,"EndHTML:");
+            int first = Field(p,limit,ref i,"StartFragment:");
+            int last = Field(p,limit,ref i,"EndFragment:");
+            if (i > start || first < start || last <= first || last > end || end > size) return null;
+            byte[] bytes = new byte[last-first];
+            Marshal.Copy(IntPtr.Add(p,first),bytes,0,bytes.Length);
+            return new UTF8Encoding(false,true).GetString(bytes);
+        } catch (FormatException) { return null; }
+          catch (OverflowException) { return null; }
+          catch (DecoderFallbackException) { return null; }
+    }
     // Never inspect pre-existing clipboard data. Verify the writer while holding the lock.
     public static string ReadCopy(uint before, uint expectedPid) {
+        HtmlFragment = null;
         if (before == GetClipboardSequenceNumber() || !OpenClipboard(IntPtr.Zero)) return null;
         try {
             uint pid;
-            if (before == GetClipboardSequenceNumber() ||
+            uint sequence = GetClipboardSequenceNumber();
+            if (before == sequence ||
                 GetWindowThreadProcessId(GetClipboardOwner(), out pid) == 0 || pid != expectedPid)
                 return null;
             IntPtr data = GetClipboardData(13); // CF_UNICODETEXT
             if (data == IntPtr.Zero) return null;
             IntPtr text = GlobalLock(data);
             if (text == IntPtr.Zero) return null;
-            try { return Marshal.PtrToStringUni(text); }
+            string markdown;
+            try { markdown = Marshal.PtrToStringUni(text); }
             finally { GlobalUnlock(data); }
+            // Once either representation was read, never retry against a
+            // later same-process copy if the original clipboard event changed.
+            if (sequence != GetClipboardSequenceNumber() ||
+                GetWindowThreadProcessId(GetClipboardOwner(), out pid) == 0 || pid != expectedPid) throw new InvalidOperationException();
+            string fragment = Fragment();
+            if (sequence != GetClipboardSequenceNumber() ||
+                GetWindowThreadProcessId(GetClipboardOwner(), out pid) == 0 || pid != expectedPid) throw new InvalidOperationException();
+            HtmlFragment = fragment;
+            return markdown;
         } finally { CloseClipboard(); }
     }
 }
@@ -86,6 +178,8 @@ public static class Native {
 
 $desc = [System.Windows.Automation.TreeScope]::Descendants
 $children = [System.Windows.Automation.TreeScope]::Children
+$rawWalker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+$verifiedSignatures = @{}
 function Find-Property($root, $property, $value, $scope = $desc) {
     $test = [System.Windows.Automation.PropertyCondition]::new($property, $value)
     $root.FindAll($scope, $test)
@@ -116,8 +210,44 @@ function Invoke-Control($node) {
 function Expand-Control($node, $open = $true) {
     Assert-Usable $node
     $pattern = $node.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-    if ($open) { $pattern.Expand() } else { $pattern.Collapse() }
-    Start-Sleep -Milliseconds 400
+    $state = $pattern.Current.ExpandCollapseState
+    if ($open) {
+        $script:ownedMenuOpen = $true
+        if ($state -ne [System.Windows.Automation.ExpandCollapseState]::Expanded) { $pattern.Expand() }
+    } else {
+        if ($state -ne [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $pattern.Collapse() }
+        $script:ownedMenuOpen = $false
+    }
+    Start-Sleep -Milliseconds 150
+}
+function Ensure-Foreground([switch]$AllowEditFocus) {
+    if ([Native]::GetForegroundWindow() -eq $handle) { return $true }
+    if (!$window.Current.IsEnabled) { return $false }
+    if ([Native]::FocusWindow($handle)) { return $true }
+    $wp = $null
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) {
+        if ($wp.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
+            try { $wp.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal) } catch {}
+        }
+    }
+    Start-Sleep -Milliseconds 120
+    if ([Native]::FocusWindow($handle)) { return $true }
+    try { [void](New-Object -ComObject WScript.Shell).AppActivate([int]$processId) } catch {}
+    Start-Sleep -Milliseconds 150
+    if ([Native]::GetForegroundWindow() -eq $handle) { return $true }
+    if ($AllowEditFocus -and $edit -and (Blank-Input)) {
+        try { $edit.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 150
+    }
+    return ([Native]::GetForegroundWindow() -eq $handle)
+}
+function Verify-Signature($path) {
+    $fi = Get-Item -LiteralPath $path -ErrorAction Stop
+    $key = "$path|$($fi.LastWriteTimeUtc.Ticks)|$($fi.Length)"
+    if ($verifiedSignatures[$key]) { return }
+    $signature = Get-AuthenticodeSignature -LiteralPath $path
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Google LLC(,|$)') { throw 'TARGET_UNTRUSTED' }
+    $verifiedSignatures[$key] = $true
 }
 function Find-Composer {
     $edits = @(Find-Type $app Edit | Where-Object {
@@ -170,11 +300,11 @@ function Connect-Window($request) {
         if ($request.executable -notin $paths -or ($running.Count -and $request.executable -ne $exe)) { throw 'TARGET_MISMATCH' }
         $script:exe = $request.executable
     }
-    $info = @{running=[bool]$running.Count; connected=$false; focused=$false; launched=$false; status='NOT_RUNNING'}
+    $info = @{running=[bool]$running.Count; connected=$false; focused=$false; backgroundReady=$false; launched=$false; warm=$true; status='NOT_RUNNING'}
     if (!$exe) { $info.status = 'NOT_INSTALLED'; return $info }
-    $signature = Get-AuthenticodeSignature -LiteralPath $exe
-    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Google LLC(,|$)') { throw 'TARGET_UNTRUSTED' }
+    Verify-Signature $exe
     $script:recover = [bool]$request.recover
+    $script:backgroundMode = [bool]$request.background
     if ($recover -and !$request.readOnly) { throw 'INVALID_MODE' }
     if (!$request.readOnly -or $recover) {
         $script:mutex = [Threading.Mutex]::new($false, 'Local\GeminiWebStudio.Desktop')
@@ -187,7 +317,7 @@ function Connect-Window($request) {
             $info.launched = $true
         }
         for ($i = 0; !$windows.Count -and $i -lt 60; $i++) {
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 200
             $windows = @(Get-Process Gemini -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 })
         }
     }
@@ -204,13 +334,14 @@ function Connect-Window($request) {
     $info.running = $true
     $info.processId = $processId
     if (!$request.readOnly) {
-        if ([Native]::IsIconic($handle)) { [void][Native]::ShowWindowAsync($handle,9) }
-        else { [void][Native]::ShowWindowAsync($handle,5) }
-        [void][Native]::SetForegroundWindow($handle)
-        Start-Sleep -Milliseconds 300
-        if ([Native]::GetForegroundWindow() -ne $handle -and $window.Current.IsEnabled) {
-            [void](New-Object -ComObject WScript.Shell).AppActivate([int]$processId)
-            Start-Sleep -Milliseconds 200
+        if ($backgroundMode) {
+            # Restore minimized window without stealing foreground focus.
+            if ([Native]::IsIconic($handle)) {
+                [void][Native]::ShowWindowAsync($handle, 4)
+                Start-Sleep -Milliseconds 200
+            }
+        } else {
+            [void](Ensure-Foreground)
         }
     }
     $info.focused = [Native]::GetForegroundWindow() -eq $handle
@@ -223,11 +354,10 @@ function Connect-Window($request) {
             try {
                 Find-Composer
                 $info.currentModel = Current-Model
-                if (!$request.readOnly -and !$info.focused -and $window.Current.IsEnabled -and (Blank-Input)) {
-                    $edit.SetFocus()
-                    Start-Sleep -Milliseconds 250
-                    $info.focused = [Native]::GetForegroundWindow() -eq $handle
+                if (!$request.readOnly -and !$backgroundMode -and !$info.focused -and $window.Current.IsEnabled) {
+                    $info.focused = Ensure-Foreground -AllowEditFocus
                 }
+                $info.backgroundReady = [bool]($window.Current.IsEnabled -and !$edit.Current.IsOffscreen -and ![Native]::IsIconic($handle))
                 $info.connected = $true
                 $info.status = 'READY'
                 $info.shareScreenAvailable = [bool](Find-Label $composer @('分享螢幕畫面','分享屏幕','共享屏幕','Share screen'))
@@ -240,7 +370,7 @@ function Connect-Window($request) {
             }
         }
         if ($request.readOnly) { break }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds 150
     }
     return $info
 }
@@ -282,24 +412,44 @@ function Select-Model($requested) {
     if ($requested -notmatch '^(?:Gemini )?(?:4 )?(Carbon|Neon|Hydrogen)(?: (High|Medium|Low|高|中等|低))?$') { throw 'MODEL_NOT_FOUND' }
     $family = $Matches[1]
     $level = $Matches[2]
+    # Fast path: already on requested model (and level if requested) — zero UI toggle needed.
+    $current = Current-Model
+    $levels = @{ High='(高|High)'; Medium='(中等|Medium)'; Low='(低|Low)' }
+    if ($current -match ('^(?:Gemini )?(?:4 )?' + $family + '(?: |$)')) {
+        if (!$level) { return }
+        $pat = if ($levels[$level]) { $levels[$level] } else { $level }
+        if ($current -match (' ' + $pat + '$')) { return }
+    }
     $picker = Find-ModelButton
     Expand-Control $picker
     try {
-        $radio = Require-One (Find-Type $window RadioButton | Where-Object {
+        $radios = @()
+        for ($i = 0; $i -lt 25; $i++) {
+            $radios = @(Find-Type $window RadioButton)
+            if ($radios.Count) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        $radio = Require-One ($radios | Where-Object {
             $_.Current.Name -match ('(?:^| )4 ' + $family + '$')
         }) 'MODEL_NOT_FOUND'
         if ($radio.Current.ClassName -notmatch '\bng-star-inserted\b') { throw 'MODEL_NOT_FOUND' }
         if (!$radio.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) {
             Invoke-Control $radio
-            Start-Sleep -Milliseconds 600
+            for ($i = 0; $i -lt 25; $i++) {
+                Start-Sleep -Milliseconds 100
+                if ((Current-Model) -match ('^(?:Gemini )?(?:4 )?' + $family + '(?: |$)')) { break }
+            }
         }
     } finally {
-        if ((Find-Type $window RadioButton)) { Expand-Control $picker $false }
+        if ((Find-Type $window RadioButton)) {
+            try { Expand-Control $picker $false } catch {
+                [void][Native]::PostMessage($handle, 0x0100, 0x1B, 0)
+            }
+        }
     }
     $current = Current-Model
     if ($current -notmatch ('^(?:Gemini )?(?:4 )?' + $family + '(?: |$)')) { throw 'MODEL_MISMATCH' }
     if ($level) {
-        $levels = @{ High='(高|High)'; Medium='(中等|Medium)'; Low='(低|Low)' }
         $pattern = $levels[$level]
         if (!$pattern) { $pattern = $level }
         if ($current -notmatch (' ' + $pattern + '$')) { throw 'MODEL_LEVEL_MISMATCH' }
@@ -332,6 +482,25 @@ function Skill-Groups {
         $_.Current.ClassName -match '\bat-mentions-v2-group\b' -and !$_.Current.IsOffscreen
     }
 }
+function Has-BomEmbed($label) {
+    $bom = [string][char]65279
+    $token = $bom + $skill + $bom
+    if (!$value -or !$value.Current.Value -or !$value.Current.Value.Contains($token)) { return $false }
+    if ($label -isnot [System.Windows.Automation.AutomationElement]) { return $false }
+    foreach ($walker in @([System.Windows.Automation.TreeWalker]::RawViewWalker, [System.Windows.Automation.TreeWalker]::ControlViewWalker)) {
+        try {
+            $prev = $walker.GetPreviousSibling($label)
+            $next = $walker.GetNextSibling($label)
+            if ($prev -and $next -and
+                $prev.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
+                $next.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
+                $prev.Current.Name -ceq $bom -and $next.Current.Name -ceq $bom) {
+                return $true
+            }
+        } catch {}
+    }
+    return $false
+}
 function Selected-Chip {
     if ((Find-Type $composer Menu) -or (Skill-Groups)) { return }
     $labels = @(Find-Label $edit $skill)
@@ -339,12 +508,12 @@ function Selected-Chip {
     if (!$labels.Count) { return }
     $label = $labels[0]
     if (!$skill.Equals($label.Current.Name) -or $label.Current.IsOffscreen -or !$label.Current.IsEnabled) { return }
-    # A menu option or a matching text run is not a selected Quill mention.
+    # A menu option or a plain typed text run is not a selected Quill mention.
     $node = $label
     $mention = $false
     for ($i = 0; $node -and $i -lt 8; $i++) {
         if ((Control-Key $node) -ceq (Control-Key $edit)) {
-            if ($mention) { return Control-Key $label }
+            if ($mention -or (Has-BomEmbed $label)) { return Control-Key $label }
             return
         }
         if ($node.Current.IsOffscreen -or !$node.Current.IsEnabled -or
@@ -361,23 +530,44 @@ function Assert-Mounted($content) {
         throw 'SKILL_MISMATCH'
     }
 }
+function Move-CaretToEnd {
+    if ($edit -isnot [System.Windows.Automation.AutomationElement]) { return }
+    try {
+        $tp = $null
+        if ($edit.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            $range = $tp.DocumentRange
+            $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
+            $range.MoveEndpointByRange([System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start, $range, $end)
+            $range.Select()
+        }
+    } catch {}
+}
+function Wait-Value($expectedVal, $maxSteps = 25) {
+    for ($i = 0; $i -lt $maxSteps; $i++) {
+        if ($value.Current.Value.Equals($expectedVal)) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return $value.Current.Value.Equals($expectedVal)
+}
 function Select-Skill {
     $script:chipKey = $script:mountedValue = $null
     $prefix = $skill.Substring(0,$skill.Length - 1)
     Assert-SkillContext
-    $edit.SetFocus()
+    if (!$backgroundMode) { $edit.SetFocus() }
     Assert-SkillContext
     Check-Empty
     if (Find-Label $edit $skill) { throw 'SKILL_AMBIGUOUS' }
+    $script:ownedDraftDirty = $true
     $value.SetValue('#' + $prefix)
-    Start-Sleep -Milliseconds 350
+    if (!(Wait-Value ('#' + $prefix) 25)) { throw 'INPUT_CHANGED' }
     Assert-SkillContext
-    if (!$value.Current.Value.Equals('#' + $prefix)) { throw 'INPUT_CHANGED' }
     $filter = '@' + $prefix
     $value.SetValue($filter)
+    if (!(Wait-Value $filter 25)) { throw 'INPUT_CHANGED' }
+    Move-CaretToEnd
     $selected = $false
-    for ($i = 0; $i -lt 24; $i++) {
-        Start-Sleep -Milliseconds 200
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 150
         Assert-SkillContext
         if ($selected) {
             $key = Selected-Chip
@@ -412,9 +602,11 @@ function Prepare-Chat($request) {
     Verify-Window
     Check-Empty
     if ($request.newChat) {
-        Invoke-Control (New-Button)
-        Start-Sleep -Milliseconds 750
-        for ($i = 0; $i -lt 20; $i++) {
+        if (!(Fresh-Chat)) {
+            Invoke-Control (New-Button)
+            Start-Sleep -Milliseconds 250
+        }
+        for ($i = 0; $i -lt 30; $i++) {
             try {
                 Find-Composer
                 if (Fresh-Chat) { break }
@@ -422,11 +614,12 @@ function Prepare-Chat($request) {
                 # The old editor may disappear before the new one is published.
                 if ($_.Exception.Message -ne 'INPUT_NOT_FOUND') { throw }
             }
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 150
         }
-        if ($i -ge 20 -or !(Fresh-Chat)) { throw 'NEW_CHAT_UNCONFIRMED' }
+        if ($i -ge 30 -or !(Fresh-Chat)) { throw 'NEW_CHAT_UNCONFIRMED' }
         Check-Empty
     }
+    $script:preExistingTileKeys = @(File-Tiles | ForEach-Object { Control-Key $_ })
     $script:skill = [string]$request.skill
     if ($skill) { $script:skillContext = Skill-Context }
     Select-Model $request.model
@@ -437,35 +630,156 @@ function Prepare-Chat($request) {
 function File-Tiles {
     Find-Type $composer Group | Where-Object { $_.Current.ClassName -match '\bgem-attachment-tile\b' }
 }
+function Test-AttachmentLabel($label, $file) {
+    if ([string]::IsNullOrWhiteSpace($label) -or [string]::IsNullOrWhiteSpace($file)) { return $false }
+    $trimmed = $label.Trim()
+    $stem = [IO.Path]::GetFileNameWithoutExtension($file)
+    if ($trimmed -ceq $file -or ($stem -and $trimmed -ceq $stem)) { return $true }
+    # Gemini Desktop 1.27+ strips extensions and middle-truncates long stems with "..." or "…".
+    if ($trimmed -cmatch '^(.{3,})(?:\.\.\.|…)(.{3,})$') {
+        $prefix = $Matches[1]
+        $suffix = $Matches[2]
+        foreach ($target in @($file, $stem)) {
+            if ($target -and ($prefix.Length + $suffix.Length) -lt $target.Length -and
+                $target.StartsWith($prefix, [StringComparison]::Ordinal) -and
+                $target.EndsWith($suffix, [StringComparison]::Ordinal)) {
+                return $true
+            }
+        }
+    }
+    if ($trimmed -cmatch '^(.{6,})(?:\.\.\.|…)$') {
+        $prefix = $Matches[1]
+        foreach ($target in @($file, $stem)) {
+            if ($target -and $prefix.Length -lt $target.Length -and
+                $target.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
 function Check-Files {
     $tiles = @(File-Tiles)
     if ($tiles.Count -ne $files.Count -or (Find-Type $composer ProgressBar)) { return $false }
     if (!$files.Count -and $composer.Current.ClassName -match 'with-file-preview') { return $false }
+    $used = @{}
     foreach ($file in $files) {
         $stem = [IO.Path]::GetFileNameWithoutExtension($file)
         $ext = [IO.Path]::GetExtension($file).TrimStart('.')
-        $match = @($tiles | Where-Object {
-            $texts = @((Find-Type $_ Text) | ForEach-Object { $_.Current.Name })
-            ($texts -ccontains $file -or ($texts -ccontains $stem -and $texts -contains $ext)) -and
-                $_.Current.ClassName -notmatch 'error|failed|loading'
-        })
-        if ($match.Count -ne 1) { return $false }
+        $matchedIndex = -1
+        $matchCount = 0
+        for ($ti = 0; $ti -lt $tiles.Count; $ti++) {
+            $tile = $tiles[$ti]
+            if ($tile.Current.ClassName -match 'error|failed|loading') { continue }
+            $texts = @((Find-Type $tile Text) | ForEach-Object { $_.Current.Name } | Where-Object { ![string]::IsNullOrEmpty($_) })
+            if (!$texts.Count) { continue }
+            $ok = ($texts -ccontains $stem -and $ext -and $texts -contains $ext)
+            if (!$ok) {
+                foreach ($t in $texts) {
+                    if (Test-AttachmentLabel $t $file) { $ok = $true; break }
+                }
+            }
+            if ($ok) {
+                $matchCount++
+                if (!$used[$ti] -and $matchedIndex -lt 0) { $matchedIndex = $ti }
+            }
+        }
+        if ($matchCount -lt 1 -or $matchedIndex -lt 0) { return $false }
+        $used[$matchedIndex] = $true
     }
     return $true
+}
+function Rollback-OwnDraft {
+    if ($invoked -or !$composer -or !$window) { return $false }
+    if (!$ownedDialogOpen -and !$ownedMenuOpen -and !$ownedAttachmentAttempt -and !$ownedDraftDirty) { return $false }
+    $cleaned = $false
+    try {
+        # 1. Cancel any open file dialog owned by this window if we opened it.
+        if ($ownedDialogOpen) {
+            foreach ($dlg in @(Find-Class $window '#32770' $children)) {
+                $dh = [IntPtr]$dlg.Current.NativeWindowHandle
+                if ($dh -and [Native]::GetAncestor($dh, 3) -eq $handle) {
+                    [void][Native]::PostMessage($dh, 0x0111, 2, 0) # WM_COMMAND IDCANCEL
+                    $cleaned = $true
+                }
+            }
+            $script:ownedDialogOpen = $false
+            Start-Sleep -Milliseconds 150
+        }
+        # 2. Close any open menu overlay inside composer/window that we opened.
+        if ($ownedMenuOpen -or $ownedDraftDirty) {
+            if ((Find-Type $window Menu) -or (Find-Type $window RadioButton)) {
+                [void][Native]::PostMessage($handle, 0x0100, 0x1B, 0) # WM_KEYDOWN VK_ESCAPE
+                Start-Sleep -Milliseconds 150
+                $cleaned = $true
+            }
+            $script:ownedMenuOpen = $false
+        }
+        # 3. Remove ONLY attachment tiles added by THIS call (never pre-existing user tiles).
+        if ($ownedAttachmentAttempt) {
+            for ($attempt = 0; $attempt -lt 6; $attempt++) {
+                $ownedTiles = @(File-Tiles | Where-Object { (Control-Key $_) -notin $preExistingTileKeys })
+                if (!$ownedTiles.Count) { break }
+                foreach ($tile in $ownedTiles) {
+                    $closeBtns = @(Find-Type $tile Button | Where-Object {
+                        $_.Current.IsEnabled -and !$_.Current.IsOffscreen
+                    })
+                    if ($closeBtns.Count) {
+                        try {
+                            $closeBtns[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                            $cleaned = $true
+                        } catch {}
+                    }
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            $script:ownedAttachmentAttempt = $false
+        }
+        # 4. Clear ONLY editor text written by THIS call (never pre-existing user draft).
+        if ($ownedDraftDirty -and $value) {
+            $value.SetValue('')
+            $cleaned = $true
+            for ($i = 0; $i -lt 30; $i++) {
+                if (Blank-Input) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            $script:ownedDraftDirty = $false
+        }
+    } catch {}
+    return $cleaned
 }
 function Attach-File($path) {
     Verify-Window
     if (!(Fresh-Chat) -or !(Check-Files)) { throw 'INPUT_CHANGED' }
     if ($skill) { Assert-Mounted $mountedValue } elseif (!(Blank-Input)) { throw 'INPUT_CHANGED' }
     if ((Find-Class $window '#32770' $children) -or !(Test-Path -LiteralPath $path -PathType Leaf)) { throw 'ATTACHMENT_NOT_READY' }
-    $tools = Require-One (Find-Label $composer @('上傳與工具','上传和工具','Uploads and tools','Upload and tools')) 'UPLOAD_CONTROL_NOT_FOUND'
-    Expand-Control $tools
-    $upload = Require-One (Find-Type $window MenuItem | Where-Object {
-        $_.Current.Name -match '^(上傳檔案|上传文件|Upload files)(\. |。|$)'
-    }) 'UPLOAD_CONTROL_NOT_FOUND'
-    Invoke-Control $upload
+    $script:ownedDialogOpen = $true
+    $script:ownedAttachmentAttempt = $true
+    # Prefer the composer's direct file selector button: works in pure background without opening a CDK menu or stealing focus.
+    $direct = @(Find-Class $composer 'hidden-local-file-image-selector-button' | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled
+    })
+    if ($direct.Count -eq 1) {
+        $direct[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    } else {
+        $tools = Require-One (Find-Label $composer @('上傳與工具','上传和工具','Uploads and tools','Upload and tools')) 'UPLOAD_CONTROL_NOT_FOUND'
+        $upload = $null
+        for ($tries = 0; $tries -lt 2 -and !$upload; $tries++) {
+            Expand-Control $tools
+            for ($i = 0; $i -lt 25; $i++) {
+                $found = @(Find-Type $window MenuItem | Where-Object {
+                    $_.Current.Name -match '^(上傳檔案|上传文件|Upload files)(\. |。|$)' -and !$_.Current.IsOffscreen
+                })
+                if ($found.Count -eq 1) { $upload = $found[0]; break }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        if (!$upload) { throw 'UPLOAD_CONTROL_NOT_FOUND' }
+        Invoke-Control $upload
+    }
+    $dialog = $null
     for ($i = 0; $i -lt 50; $i++) {
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 120
         $dialog = Find-Class $window '#32770' $children
         if ($dialog) { break }
     }
@@ -485,9 +799,12 @@ function Attach-File($path) {
         ![Native]::PostMessage($open,245,0,0)) { throw 'PICKER_MISMATCH' }
     $file = [IO.Path]::GetFileName($path)
     $script:files += $file
-    for ($i = 0; $i -lt 90; $i++) {
-        Start-Sleep -Milliseconds 250
-        if (!(Find-Class $window '#32770' $children) -and (Check-Files)) { return @{ready=$true; file=$file} }
+    for ($i = 0; $i -lt 120; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (!(Find-Class $window '#32770' $children)) {
+            $script:ownedDialogOpen = $false
+            if (Check-Files) { return @{ready=$true; file=$file} }
+        }
     }
     throw 'ATTACHMENT_NOT_READY'
 }
@@ -519,24 +836,40 @@ function Compose-Message($text) {
     $script:expected = $promptText
     if ($skill) {
         Assert-Mounted $mountedValue
-        $edit.SetFocus()
-        Assert-Mounted $mountedValue
-        $script:expected = $promptText + ' ' + $mountedValue
-        Insert-Prompt ($promptText + ' ')
+        $prevFg = [IntPtr]::Zero
+        $tookFocus = $false
+        if ($backgroundMode) {
+            $prevFg = [Native]::GetForegroundWindow()
+            if ($prevFg -ne $handle) {
+                if (!(Ensure-Foreground)) { throw 'FOCUS_FAILED' }
+                $tookFocus = $true
+            }
+        }
+        try {
+            $edit.SetFocus()
+            Assert-Mounted $mountedValue
+            $script:expected = $promptText + ' ' + $mountedValue
+            Insert-Prompt ($promptText + ' ')
+        } finally {
+            if ($tookFocus -and $prevFg -and $prevFg -ne $handle) {
+                [void][Native]::SetForegroundWindow($prevFg)
+            }
+        }
     } else {
         if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
-        $edit.SetFocus()
+        if (!$backgroundMode) { $edit.SetFocus() }
         if (!(Blank-Input)) { throw 'INPUT_CHANGED' }
+        $script:ownedDraftDirty = $true
         $value.SetValue($promptText)
     }
-    for ($i = 0; $i -lt 24; $i++) {
-        Start-Sleep -Milliseconds 250
+    for ($i = 0; $i -lt 40; $i++) {
         if ($skill) {
             Assert-SkillContext
             if ((Selected-Chip) -cne $chipKey) { throw 'SKILL_MISMATCH' }
         }
         if ($value.Current.Value.Equals($expected) -and !(Find-Type $composer Menu) -and
             (Find-Label $composer $sendLabels)) { break }
+        Start-Sleep -Milliseconds 150
     }
     Verify-Composition
     return @{verified=$true; files=$files.Count; model=$model; skill=$skill; skillVerified=[bool]$skill}
@@ -552,6 +885,8 @@ function Submit-Message {
     if ($send.Current.Name -notin $sendLabels -or $send.Current.ClassName -match '\bstop-button\b') { throw 'SEND_NOT_FOUND' }
     if ($skill) { Assert-Mounted $expected }
     $script:invoked = $true
+    $script:ownedDraftDirty = $false
+    $script:ownedAttachmentAttempt = $false
     $pattern.Invoke()
     return @{invoked=$true}
 }
@@ -575,16 +910,20 @@ function Copy-Response($request) {
     # A response can end below the viewport. Only invoke the verified footer by identity.
     $pattern = $copyButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     if (!$copyButton.Current.IsEnabled -or $copyButton.Current.Name -notin ($copyLabels + @('複製','复制','Copy'))) { throw 'MARKDOWN_UNAVAILABLE' }
+    $isRealElement = ($copyButton -is [System.Windows.Automation.AutomationElement])
     $before = [Native]::GetClipboardSequenceNumber()
     $pattern.Invoke()
-    for ($i = 0; $i -lt 40; $i++) {
+    $firstPassLimit = if ($isRealElement) { 15 } else { 40 }
+    for ($i = 0; $i -lt $firstPassLimit; $i++) {
         Start-Sleep -Milliseconds 100
-        $text = [Native]::ReadCopy($before,$processId)
+        try { $text = [Native]::ReadCopy($before,$processId) }
+        catch { throw 'MARKDOWN_UNAVAILABLE' }
         if ($text) {
             $after = Observe-Turn
             if (!$after.finished -or $after.turnId -cne $state.turnId -or $after.turn -cne $state.turn -or $after.signature -cne $state.signature) { throw 'TURN_CHANGED' }
             $state.fragments = $fragments
             $state.markdown = $text
+            $state.html = [Native]::HtmlFragment
             $sha = [Security.Cryptography.SHA256]::Create()
             try {
                 $bytes = [Text.Encoding]::UTF8.GetBytes($text.Replace("`r`n", "`n"))
@@ -593,18 +932,100 @@ function Copy-Response($request) {
             return $state
         }
     }
+    # If Chromium blocked background clipboard write while unfocused on an unlocked desktop,
+    # briefly activate Gemini only for the copy click and restore previous foreground immediately.
+    if ($isRealElement -and [Native]::GetClipboardSequenceNumber() -eq $before -and [Native]::GetForegroundWindow() -ne $handle) {
+        $prevFg = [Native]::GetForegroundWindow()
+        if (Ensure-Foreground) {
+            try {
+                $before = [Native]::GetClipboardSequenceNumber()
+                $pattern.Invoke()
+                for ($i = 0; $i -lt 25; $i++) {
+                    Start-Sleep -Milliseconds 100
+                    try { $text = [Native]::ReadCopy($before,$processId) }
+                    catch { throw 'MARKDOWN_UNAVAILABLE' }
+                    if ($text) {
+                        $after = Observe-Turn
+                        if (!$after.finished -or $after.turnId -cne $state.turnId -or $after.turn -cne $state.turn -or $after.signature -cne $state.signature) { throw 'TURN_CHANGED' }
+                        $state.fragments = $fragments
+                        $state.markdown = $text
+                        $state.html = [Native]::HtmlFragment
+                        $sha = [Security.Cryptography.SHA256]::Create()
+                        try {
+                            $bytes = [Text.Encoding]::UTF8.GetBytes($text.Replace("`r`n", "`n"))
+                            $state.sourceSha256 = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+                        } finally { $sha.Dispose() }
+                        return $state
+                    }
+                }
+            } finally {
+                if ($prevFg -and $prevFg -ne $handle) { [void][Native]::FocusWindow($prevFg) }
+            }
+        }
+    }
     throw 'MARKDOWN_UNAVAILABLE'
+}
+function Reset-Session {
+    if ($locked) {
+        try { $mutex.ReleaseMutex() } catch {}
+        $script:locked = $false
+    }
+    if ($mutex) {
+        try { $mutex.Dispose() } catch {}
+        $script:mutex = $null
+    }
+    $script:files = @()
+    $script:invoked = $false
+    $script:recover = $false
+    $script:backgroundMode = $false
+    $script:skill = ''
+    $script:skillContext = $null
+    $script:chipKey = $null
+    $script:mountedValue = $null
+    $script:model = ''
+    $script:promptText = ''
+    $script:expected = ''
+    $script:expectedId = $null
+    $script:copyButton = $null
+    $script:fragments = $null
+    $script:ownedDraftDirty = $false
+    $script:ownedDialogOpen = $false
+    $script:ownedMenuOpen = $false
+    $script:ownedAttachmentAttempt = $false
+    $script:preExistingTileKeys = @()
 }
 
 $files = @()
 $locked = $false
 $invoked = $false
+$recover = $false
+$backgroundMode = $false
+$ownedDraftDirty = $false
+$ownedDialogOpen = $false
+$ownedMenuOpen = $false
+$ownedAttachmentAttempt = $false
+$preExistingTileKeys = @()
 try {
     while ($null -ne ($line = [Console]::ReadLine())) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
         try {
             $request = ConvertFrom-Json -InputObject $line
-            if ($request.action -ne 'connect' -and !$locked) { throw 'CHAT_BUSY' }
-            if ($recover -and $request.action -notin 'observe','copy') { throw 'READ_ONLY' }
+            if ($request.action -eq 'ping') {
+                [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true; warm=$true; pid=$PID} -Compress))
+                continue
+            }
+            if ($request.action -eq 'end') {
+                if (!$invoked) { [void](Rollback-OwnDraft) }
+                Reset-Session
+                [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true} -Compress))
+                continue
+            }
+            if ($request.action -eq 'connect') {
+                Reset-Session
+            } elseif (!$locked) {
+                throw 'CHAT_BUSY'
+            }
+            if ($recover -and $request.action -notin 'connect','observe','copy') { throw 'READ_ONLY' }
             $expectedId = $request.turnId
             $reply = switch ($request.action) {
                 'connect' { Connect-Window $request }
@@ -620,11 +1041,15 @@ try {
         } catch {
             $code = $_.Exception.Message
             if ($code -cnotmatch '^[A-Z_]{3,50}$') { $code = 'UIA_CONTROL_ERROR' }
-            [Console]::WriteLine((ConvertTo-Json -InputObject @{error=$code; invoked=$invoked} -Compress))
-            break
+            $wasInvoked = $invoked
+            $rolledBack = $false
+            if (!$wasInvoked) {
+                $rolledBack = Rollback-OwnDraft
+            }
+            Reset-Session
+            [Console]::WriteLine((ConvertTo-Json -InputObject @{error=$code; invoked=$wasInvoked; rolledBack=$rolledBack} -Compress))
         }
     }
 } finally {
-    if ($locked) { $mutex.ReleaseMutex() }
-    if ($mutex) { $mutex.Dispose() }
+    Reset-Session
 }

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveNotesDir, saveMarkdownNote } from './archive.mjs';
 import { askGeminiWeb, formatReturnPayload, getGeminiWebStatus, loadConfig, openGeminiWeb } from './chrome-cdp.mjs';
 import { buildPromptWithContext } from './context.mjs';
+import { canonicalCodeClosure, verifyMathCopy } from './desktop-math.mjs';
 
 const chrome = { ask: askGeminiWeb, open: openGeminiWeb, status: getGeminiWebStatus };
 const script = fileURLToPath(new URL('./windows-uia.ps1', import.meta.url));
@@ -17,39 +18,165 @@ function check(valid, status) {
   if (!valid) throw Object.assign(new Error(status), { status });
 }
 
-// Each operation owns one STA and one Windows mutex until the pipe closes.
-// Neither prompts nor file names are passed in command-line arguments.
-function startUIA() {
+function spawnUIA() {
   const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const child = spawn(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-File', script], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
   let failed = false;
+  let exited = false;
   const onError = () => { failed = true; };
   child.on('error', onError);
   child.stdin.on('error', onError);
+  child.once('exit', () => { exited = true; failed = true; });
   return {
+    isAlive() { return !failed && !exited && child.stdin.writable; },
     async call(action, data = {}) {
-      check(!failed && child.stdin.writable, 'UIA_UNAVAILABLE');
+      check(!failed && !exited && child.stdin.writable, 'UIA_UNAVAILABLE');
       child.stdin.write(JSON.stringify({ action, ...data }) + '\n');
       const line = await lines.next();
       check(!line.done, 'UIA_UNAVAILABLE');
       const reply = JSON.parse(line.value);
       if (reply.error) {
-        throw Object.assign(new Error(reply.error), { status: reply.error, invoked: reply.invoked });
+        throw Object.assign(new Error(reply.error), { status: reply.error, invoked: reply.invoked, rolledBack: reply.rolledBack });
       }
       return reply;
     },
-    abort() { child.kill(); }, // The private PowerShell process only, never Gemini.
+    abort() {
+      failed = true;
+      exited = true;
+      child.kill();
+    }, // The private PowerShell process only, never Gemini.
     close() {
+      failed = true;
       child.stdin.end();
-      const guard = setTimeout(() => child.kill(), 2000);
+      const guard = setTimeout(() => { if (!exited) child.kill(); }, 2000);
       guard.unref();
       child.once('exit', () => clearTimeout(guard));
     },
   };
 }
+
+// Persistent warm STA worker pool: reuses one loaded PowerShell/.NET UIA
+// process across calls, serializes leases, and auto-respawns on timeout/crash.
+export function createWarmUiaPool(factory = spawnUIA) {
+  let worker = null;
+  let supportsWarm = false;
+  let tail = Promise.resolve();
+
+  function discard(target = worker) {
+    if (!target) return;
+    if (worker === target) {
+      worker = null;
+      supportsWarm = false;
+    }
+    try { target.abort?.(); } catch {}
+  }
+
+  function closeIdle() {
+    const target = worker;
+    worker = null;
+    supportsWarm = false;
+    if (target) {
+      try { target.close?.(); } catch {}
+    }
+  }
+
+  async function acquire() {
+    let releaseQueue;
+    const prev = tail;
+    tail = new Promise((resolve) => { releaseQueue = resolve; });
+    await prev;
+
+    let reused = false;
+    let current = worker;
+    if (current && current.isAlive && !current.isAlive()) {
+      discard(current);
+      current = null;
+    }
+    if (current) {
+      reused = true;
+    } else {
+      current = factory();
+      worker = current;
+      supportsWarm = false;
+    }
+
+    let released = false;
+    let tainted = false;
+
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      releaseQueue();
+    };
+
+    return {
+      warm: reused,
+      async call(action, data = {}, budget) {
+        try {
+          const reply = await current.call(action, data, budget);
+          if (action === 'connect' && reply?.warm === true) supportsWarm = true;
+          return reply;
+        } catch (error) {
+          if (!error?.status || error.status === 'UIA_UNAVAILABLE' || error.status === 'UIA_TIMEOUT') {
+            tainted = true;
+          }
+          throw error;
+        }
+      },
+      abort() {
+        tainted = true;
+        discard(current);
+      },
+      async close() {
+        try {
+          if (tainted || !supportsWarm || (current.isAlive && !current.isAlive())) {
+            if (worker === current) {
+              worker = null;
+              supportsWarm = false;
+            }
+            if (!tainted) {
+              try { current.close?.(); } catch {}
+            } else {
+              discard(current);
+            }
+            return;
+          }
+          let timer;
+          try {
+            await Promise.race([
+              current.call('end', {}),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('END_TIMEOUT')), 1500);
+                timer.unref?.();
+              }),
+            ]);
+          } catch {
+            discard(current);
+          } finally {
+            clearTimeout(timer);
+          }
+        } finally {
+          releaseOnce();
+        }
+      },
+    };
+  }
+
+  return { acquire, closeIdle, discard, hasWarmWorker: () => Boolean(worker && (!worker.isAlive || worker.isAlive())) };
+}
+
+const defaultWarmPool = createWarmUiaPool(spawnUIA);
+
+export function closeWarmUIA() {
+  defaultWarmPool.closeIdle();
+}
+
+process.once('exit', () => {
+  defaultWarmPool.closeIdle();
+});
 
 export async function routeGemini(operation, args = {}, cfg = loadConfig(), options = {}) {
   // An old storage template may still specify chrome. Require per-call opt-in.
@@ -123,10 +250,17 @@ function prose(text) {
   return text.normalize('NFC').replace(/[\s\u200b\ufeff]/gu, '');
 }
 
-function inlineText(line, inCell = false) {
-  return line.replace(/`([^`]+)`|\[([^\]\n]+)\]\((?:https?:\/\/|#)[^\s)]+\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\\(\|)/gu,
-    // tableRow has already decoded escaped pipes in cells.
-    (match, code, link, bold, strong, strike, pipe) => code ?? link ?? bold ?? strong ?? strike ?? (inCell ? match : pipe));
+function inlineText(line, inCell = false, rangeMode) {
+  const renderCode = code => rangeMode === 'name' ? ' ' + code + ' ' : code;
+  if (rangeMode) line = canonicalCodeClosure(line);
+  return line.replace(/`([^`]+)`|\[([^\]\n]+)\]\((?:https?:\/\/|#)[^\s)]+\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)|\\(\|)/gu,
+    (match, code, link, bold, strong, strike, italic, pipe) => {
+      if (code !== undefined) return renderCode(code);
+      // Only render code inside bold, never bold inside literal code.
+      if (rangeMode && bold !== undefined) return bold.replace(/`([^`]+)`/gu, (_, value) => renderCode(value));
+      // tableRow has already decoded escaped pipes in cells.
+      return link ?? bold ?? strong ?? strike ?? italic ?? (inCell ? match : pipe);
+    });
 }
 
 // Only unescaped pipes identify columns. Keep interior empty cells and
@@ -149,7 +283,7 @@ function tableRow(line) {
 
 const isDelimiter = cell => /^:?-+:?$/u.test(cell);
 
-function displayedLines(markdown) {
+function displayedLines(markdown, preserveMarkup = false) {
   const lines = markdown.split('\n');
   const blocks = [];
   let text = '';
@@ -173,7 +307,25 @@ function displayedLines(markdown) {
       table = false;
       continue;
     }
-    const cells = tableRow(line);
+    let cells = tableRow(line);
+    // Gemini can serialize a paragraph break inside an unfinished, pipe-bounded
+    // cell as <br>, a blank line, then <br>. Reassemble only that exact form
+    // for display comparison. Do not join ordinary newlines or span code runs.
+    if (table && cells && cells.length < table.columns && line.startsWith('|') && line.endsWith('<br>')) {
+      const parts = [];
+      let part = line;
+      while (part.endsWith('<br>')) {
+        const before = part.slice(0, -4);
+        check(/[^\s|\\]$/u.test(before) && !before.replace(/`[^`]*`/gu, '').includes('`') &&
+          lines[i + 1] === '' && /^<br>[^\s|]/u.test(lines[i + 2]), 'MARKDOWN_MISMATCH');
+        parts.push(before);
+        i += 2;
+        part = lines[i].slice(4);
+      }
+      check(part.endsWith('|') && !part.endsWith('\\|'), 'MARKDOWN_MISMATCH');
+      parts.push(part);
+      cells = tableRow(parts.join(' '));
+    }
     if (!cells) table = false;
     const separator = !table && tableRow(lines[i + 1]);
     // A delimiter may have just one column or one dash. Validate the
@@ -189,9 +341,13 @@ function displayedLines(markdown) {
     if (table) {
       check(cells.length === table.columns, 'MARKDOWN_MISMATCH');
       table.rows++;
-      table.cells.push(...cells.map(cell => inlineText(cell, true)));
+      table.cells.push(...cells);
     } else {
-      text += inlineText(line.replace(/^ {0,3}(?:#{1,6}|[-+*]|>)\s+/u, '')) + '\n';
+      const prevBlank = i === 0 || !lines[i - 1].trim();
+      const nextBlank = i === lines.length - 1 || !lines[i + 1].trim();
+      if (!preserveMarkup && prevBlank && nextBlank && /^ {0,3}(?:([-*_])\s*){3,}$/u.test(line)) continue;
+      const stripped = line.replace(/^(?:\s*>\s*)+/u, '').replace(/^\s*(?:#{1,6}|[-+*]|\d+[.)])\s+/u, '');
+      text += (preserveMarkup ? line : inlineText(stripped)) + '\n';
     }
   }
   flush();
@@ -202,7 +358,15 @@ function cellText(text) {
   return text.normalize('NFC').replace(/[\u200b\ufeff]/gu, '').trim().replace(/\s+/gu, ' ');
 }
 
-function verifyMarkdown(markdown, fragments) {
+function verifyMarkdown(markdown, result) {
+  const { fragments, html } = result;
+  const source = markdown.includes('$') ? displayedLines(markdown, true) : [];
+  const hasFormula = s => /(?<!\\)\$(?!\s)[^$\n]+(?<!\s)\$/u.test(s.replace(/`[^`\n]+`/gu, ''));
+  if (source.some(b => b.cells?.some(hasFormula) || (b.text && hasFormula(b.text))) ||
+      (typeof html === 'string' && /<span\s[^<>]*\bdata-math=/u.test(html))) {
+    try { return verifyMathCopy(source, result); }
+    catch { check(false, 'MARKDOWN_MISMATCH'); }
+  }
   const blocks = displayedLines(markdown);
   const tables = blocks.filter(block => block.cells);
   check(Array.isArray(fragments) && fragments.length, tables.length ? 'MARKDOWN_MISMATCH' : 'MARKDOWN_UNAVAILABLE');
@@ -219,11 +383,25 @@ function verifyMarkdown(markdown, fragments) {
   for (const [index, table] of tables.entries()) {
     const grid = grids[index];
     check(grid && grid.rows === table.rows && grid.columns === table.columns &&
-      Array.isArray(grid.cells) && grid.cells.length === table.cells.length, 'MARKDOWN_MISMATCH');
+      Array.isArray(grid.cells) && grid.cells.length === table.cells.length &&
+      (grid.ranges === undefined || (Array.isArray(grid.ranges) && grid.ranges.length === grid.cells.length)),
+      'MARKDOWN_MISMATCH');
     for (const [i, cell] of table.cells.entries()) {
       const pieces = grid.cells[i];
-      check(Array.isArray(pieces) && pieces.every(s => typeof s === 'string') &&
-        cellText(pieces.join('')) === cellText(cell), 'MARKDOWN_MISMATCH');
+      check(Array.isArray(pieces) && pieces.every(s => typeof s === 'string'), 'MARKDOWN_MISMATCH');
+      const actual = cellText(pieces.join(''));
+      const range = grid.ranges?.[i];
+      if (range == null) {
+        check(actual === cellText(inlineText(cell, true)), 'MARKDOWN_MISMATCH');
+      } else {
+        // A padded name alone cannot establish where the spaces came from.
+        const display = inlineText(cell, true, 'range');
+        const expected = cellText(display);
+        check(pieces.length <= 1 && typeof range === 'string' && cellText(range) === expected &&
+          (actual === expected || actual === cellText(inlineText(cell, true, 'name'))), 'MARKDOWN_MISMATCH');
+        // Preserve every space inside code, even if the name collapsed it.
+        if (cell.includes('`')) check(range.normalize('NFC') === display.normalize('NFC'), 'MARKDOWN_MISMATCH');
+      }
     }
     const end = blocks.indexOf(table, start);
     const next = fragments.indexOf(grid, offset);
@@ -259,7 +437,11 @@ function verifyText(blocks, fragments) {
       continue;
     }
     while (cursor < rows.length && !rows[cursor].trim()) cursor++;
-    const aliases = { js: 'javascript', ts: 'typescript', py: 'python', sh: 'bash' };
+    const aliases = {
+      js: 'javascript', ts: 'typescript', py: 'python', sh: 'bash', shell: 'bash',
+      yml: 'yaml', md: 'markdown', rb: 'ruby', rs: 'rust', cs: 'csharp', cpp: 'c++',
+      txt: 'text', plaintext: 'text',
+    };
     const lines = block.code.split('\n');
     const language = rows[cursor]?.trim().toLowerCase();
     if (rows[cursor] !== lines[0] && block.language &&
@@ -279,7 +461,7 @@ function verifyText(blocks, fragments) {
 }
 
 async function runDesktop(operation, args, cfg, {
-  platform = process.platform, connect = startUIA, pause = sleep, started = Date.now(),
+  platform = process.platform, connect, pause = sleep, started = Date.now(),
 }) {
   const read = operation === 'read_active';
   const ask = operation === 'ask';
@@ -337,7 +519,7 @@ async function runDesktop(operation, args, cfg, {
       prepared = buildPromptWithContext(args, { deadline });
       files = validateFiles(args.uploadFiles ?? []);
       if (prepared.contextBundleMarkdown) {
-        const path = join(tmpdir(), 'gemini-context-' + randomUUID() + '.md');
+        const path = join(tmpdir(), 'ctx-' + randomUUID().replace(/-/g, '').slice(0, 12) + '.md');
         writeFileSync(path, prepared.contextBundleMarkdown, { flag: 'wx', mode: 0o600 });
         bundle = path;
         files.push(path);
@@ -345,13 +527,19 @@ async function runDesktop(operation, args, cfg, {
     }
 
     check(remaining() > 0, 'UIA_TIMEOUT');
-    bridge = connect();
+    bridge = connect ? connect() : await defaultWarmPool.acquire();
+    if (bridge && typeof bridge.warm === 'boolean') diagnostics.uiaWarm = bridge.warm;
     const info = await call('connect', {
-      executable: cfg.desktop?.executablePath || '', readOnly: operation === 'status' || read, ...(read && { recover: true }),
+      executable: cfg.desktop?.executablePath || '',
+      readOnly: operation === 'status' || read,
+      ...(read && { recover: true }),
+      ...(ask && { background: true }),
     });
     Object.assign(base, info);
+    if (ask) diagnostics.backgroundMode = Boolean(info.backgroundReady && !info.focused);
     if (operation === 'status') return base;
-    check(info.connected && info.running && (read || info.focused), info.status === 'READY' ? 'FOCUS_FAILED' : info.status);
+    check(info.connected && info.running && (read || info.focused || (ask && info.backgroundReady === true)),
+      info.status === 'READY' ? 'FOCUS_FAILED' : info.status);
     if (!read && (ask || args.newChat || model)) {
       const ready = await call('prepare', { newChat: ask || Boolean(args.newChat), model, skill });
       check(!ready.draft, 'UNSENT_DRAFT');
@@ -412,7 +600,7 @@ async function runDesktop(operation, args, cfg, {
           check(result.turnId === base.turnId && result.turn === state.turn && result.signature === state.signature, 'TURN_CHANGED');
           check(typeof result.markdown === 'string' && result.markdown.trim(), 'MARKDOWN_UNAVAILABLE');
           const markdown = result.markdown.replace(/\r\n/g, '\n');
-          verifyMarkdown(markdown, result.fragments);
+          const formulaVerification = verifyMarkdown(markdown, result);
           const markdownSha256 = createHash('sha256').update(markdown).digest('hex');
           check(result.sourceSha256 === markdownSha256, 'MARKDOWN_MISMATCH');
           diagnostics.phase = 'verified';
@@ -421,13 +609,15 @@ async function runDesktop(operation, args, cfg, {
             ...args, returnMode: 'full', title: args.title || 'Gemini Desktop', prompt: '',
           } : args, prepared, base.currentModel, read ? undefined : model, markdown, base.turnId);
           return { ...base, ...receipt, complete: true,
+            ...(formulaVerification && { formulaVerification }),
             ...(read && { responseText: markdown, truncated: false }),
             markdownSha256 };
         }
       } else stable = 0;
       if (ask && !base.turnId && Date.now() >= confirmBy) break;
       stage('wait');
-      await pause(Math.max(0, Math.min(800, remaining())));
+      const delay = (state.finished || (ask && !base.turnId)) ? 250 : 800;
+      await pause(Math.max(0, Math.min(delay, remaining())));
     }
     if (base.turnId) return pending();
     check(false, 'GENERATION_TIMEOUT');
@@ -447,7 +637,7 @@ async function runDesktop(operation, args, cfg, {
     };
   } finally {
     stage(diagnostics.stage);
-    bridge?.close();
+    await bridge?.close();
     if (bundle) {
       try { unlinkSync(bundle); } catch { /* Best effort after the picker releases the file. */ }
     }
