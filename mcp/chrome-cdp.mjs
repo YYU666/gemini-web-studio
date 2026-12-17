@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameS
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { noteSections, resolveNotesDir, saveMarkdownNote, slugifyTopic, todayStr } from './archive.mjs';
+import { buildMediaReceipt, detectMediaFormat, noteSections, resolveNotesDir, saveMarkdownNote, slugifyTopic, todayStr } from './archive.mjs';
 import { briefSummary, extractStructuredBrief, hasBriefSections, omitOutOfScopeSections } from './brief.mjs';
 import { buildPromptWithContext } from './context.mjs';
 
@@ -662,6 +662,10 @@ export async function inspectGeminiState(cdp) {
         const ariaModel = aria
           .replace(/^open mode picker,?\\s*(currently\\s*)?/i, '')
           .replace(/^打开模式选择器[,，]?\\s*(当前[为是]?\\s*)?/i, '')
+          .replace(/^開啟模式挑選器[,，]?\\s*(目前[為是]?\\s*)?/i, '')
+          .replace(/^[「“"']/, '')
+          .replace(/[」”"']\\s*(模式|mode)?$/i, '')
+          .replace(/\\s*(模式|mode)$/i, '')
           .trim();
         const txt = (pickerBtn.innerText || '').replace(/\\s+/g, ' ').trim();
         currentModel = (ariaModel && ariaModel !== aria ? ariaModel : txt || aria) || null;
@@ -700,169 +704,610 @@ function evaluateValue(cdp, fn, value) {
     cdp.evalJs('(' + fn.toString() + ')(' + JSON.stringify(value) + ')', { awaitPromise: false });
 }
 
-export async function ensureModelSelected(cdp, targetModel = 'Neon High') {
+const MODEL_PRIMARY_ALIASES = Object.freeze({
+  auto: ['auto', '自动', '自動'],
+  hydrogen: ['hydrogen', '4 hydrogen', '全天候贴心协助', '全天候貼心協助'],
+  neon: ['neon', '4 neon', 'deeper analysis', '深入分析', '深度分析', '氖', '霓虹'],
+  carbon: ['carbon', '4 carbon', '编程与复杂任务', '程式編寫與複雜任務', '碳'],
+  pro: ['pro'],
+  thinking: ['thinking', '深度思考'],
+  fast: ['fast', 'flash', '快速'],
+});
+
+const MODEL_TIER_PATTERNS = Object.freeze({
+  high: '^(?:high|extra\\s+thorough|高|详尽|詳盡)(?:\\s|$)',
+  medium: '^(?:medium|med|balanced|中等|中|适中|適中|均衡)(?:\\s|$)',
+  low: '^(?:low|fast(?:\\s+and\\s+efficient)?|低|快速高效)(?:\\s|$)',
+});
+
+export function parseModelSpec(rawModel) {
+  const cleaned = String(rawModel || '')
+    .replace(/[()（）「」"']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return { raw: '', primary: '', primaryAliases: [], tier: null, tierAliases: [] };
+
+  let tier = null;
+  let rest = cleaned;
+  const tierPatterns = [
+    ['high', /(?:^|\s)(high|extra\s+thorough|高|详尽|詳盡)(?=$|\s)/i],
+    ['medium', /(?:^|\s)(medium|med|balanced|中等|适中|適中|均衡|中)(?=$|\s)/i],
+    ['low', /(?:^|\s)(low|fast\s+and\s+efficient|低|快速高效)(?=$|\s)/i],
+  ];
+  for (const [tierKey, re] of tierPatterns) {
+    if (re.test(rest)) {
+      tier = tierKey;
+      rest = rest.replace(re, ' ').replace(/\s+/g, ' ').trim();
+      break;
+    }
+  }
+  // Also handle compact Chinese suffix like "Neon高" or "Carbon中等"
+  if (!tier) {
+    const suffixMatch = rest.match(/^(.*?)([高中低]|中等|详尽|詳盡)$/i);
+    if (suffixMatch && suffixMatch[1].trim()) {
+      const sfx = suffixMatch[2];
+      tier = /高|详尽|詳盡/.test(sfx) ? 'high' : /中/.test(sfx) ? 'medium' : 'low';
+      rest = suffixMatch[1].trim();
+    }
+  }
+
+  const normalizedRest = rest
+    .replace(/\bgemini\b/gi, ' ')
+    .replace(/\b4(?=\s+(?:hydrogen|neon|carbon)\b)/gi, ' ')
+    .replace(/(?:模式|mode)$/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const lowRest = (normalizedRest || rest).toLowerCase();
+  let primaryKey = null;
+  for (const [key, aliases] of Object.entries(MODEL_PRIMARY_ALIASES)) {
+    if (aliases.some((alias) => lowRest === alias || lowRest.includes(alias))) {
+      primaryKey = key;
+      break;
+    }
+  }
+  const primary = primaryKey || lowRest;
+  const primaryAliases = primaryKey
+    ? [...MODEL_PRIMARY_ALIASES[primaryKey]]
+    : (lowRest ? [lowRest] : []);
+  const tierAliases = tier ? [MODEL_TIER_PATTERNS[tier]] : [];
+
+  return { raw: cleaned, primary, primaryAliases, tier, tierAliases };
+}
+
+function detectLabelTier(label) {
+  const s = String(label || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  if (/(?:^|\s)(high|extra\s+thorough|高|详尽|詳盡)(?=$|\s)/i.test(s) || /(?:neon|carbon|hydrogen|pro|auto)(?:高|详尽|詳盡)$/i.test(s)) {
+    return 'high';
+  }
+  if (/(?:^|\s)(medium|med|balanced|中等|适中|適中|均衡|中)(?=$|\s)/i.test(s) || /(?:neon|carbon|hydrogen|pro|auto)(?:中等|中|适中|適中)$/i.test(s)) {
+    return 'medium';
+  }
+  if (/(?:^|\s)(low|fast\s+and\s+efficient|低|快速高效)(?=$|\s)/i.test(s) || /(?:neon|carbon|hydrogen|pro|auto)(?:低|快速高效)$/i.test(s)) {
+    return 'low';
+  }
+  return null;
+}
+
+export function matchesModelLabel(label, rawModel, { allowImplicitTier = false } = {}) {
+  const spec = typeof rawModel === 'string' ? parseModelSpec(rawModel) : rawModel;
+  const low = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!low || !spec?.primaryAliases?.length) return false;
+  const primaryHit = spec.primaryAliases.some((alias) => {
+    if (/^[a-z0-9\s]+$/.test(alias)) {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(low);
+    }
+    return low.includes(alias.toLowerCase());
+  });
+  if (!primaryHit) return false;
+  if (!spec.tier) return true;
+  const labelTier = detectLabelTier(label);
+  if (labelTier === spec.tier) return true;
+  return Boolean(allowImplicitTier && labelTier === null);
+}
+
+async function closeOverlayMenus(cdp, maxEscapes = 2) {
+  for (let i = 0; i < maxEscapes; i++) {
+    const hasOverlay = await cdp.evalJs(
+      `(() => Boolean(document.querySelector('.cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane [role="menuitemcheckbox"], [role="menu"]')))()`,
+      { awaitPromise: false },
+    ).catch(() => false);
+    if (!hasOverlay) break;
+    try {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+    } catch {
+      break;
+    }
+    await sleep(200);
+  }
+}
+
+export async function ensureModelSelected(cdp, targetModel = 'Neon High', { strict = false } = {}) {
+  const requested = String(targetModel || 'Neon High').trim();
+  const spec = parseModelSpec(requested);
   const initial = await inspectGeminiState(cdp);
   const current = initial?.currentModel || '';
-  const targetTokens = String(targetModel || 'Neon High')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
 
-  const matchesTarget = (label) => {
-    const low = String(label || '').toLowerCase();
-    return targetTokens.every((t) => low.includes(t.toLowerCase()));
-  };
-
-  if (current && matchesTarget(current)) {
-    return { switched: false, requestedModel: targetModel, actualModel: current, availableOptions: [] };
+  if (current && matchesModelLabel(current, spec)) {
+    return { ok: true, switched: false, requestedModel: requested, actualModel: current, availableOptions: [] };
   }
 
   const opened = await openModePickerIfNeeded(cdp);
   if (!opened) {
+    if (strict) {
+      return {
+        ok: false,
+        status: 'MODEL_NOT_FOUND',
+        switched: false,
+        requestedModel: requested,
+        actualModel: current || 'unknown',
+        availableOptions: [],
+        message: `未找到模型选择器按钮，无法切换到「${requested}」，已中止发送。`,
+      };
+    }
     return {
+      ok: true,
       switched: false,
-      requestedModel: targetModel,
+      requestedModel: requested,
       actualModel: current || 'unknown',
       availableOptions: [],
       warning: '未找到模型选择器按钮，保持当前默认模型',
     };
   }
 
-  await sleep(550);
+  await sleep(500);
 
-  // Phase 1: Select primary model (e.g. "4 Neon") if not already checked
-  const step1 = await evaluateValue(cdp, (tokens) => {
-      const isVisible = (el) => {
-        if (!el) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  // Phase 1: Select primary model (e.g. "4 Neon", "4 Carbon", "4 Hydrogen", "自動")
+  const step1 = await evaluateValue(cdp, ({ primaryAliases, allowFallback }) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+    const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], .mat-mdc-menu-item, button'))
+      .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
+    const labels = items.map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+
+    const getIconNames = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
+      (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
+    );
+    const isLocked = (el) =>
+      el.getAttribute('aria-disabled') === 'true' ||
+      el.hasAttribute('disabled') ||
+      getIconNames(el).some((n) => n.includes('lock'));
+    const isChecked = (el) =>
+      el.getAttribute('aria-checked') === 'true' ||
+      getIconNames(el).some((n) => n === 'check' || n === 'done');
+    const isSubmenuTrigger = (el) =>
+      el.getAttribute('aria-haspopup') === 'true' ||
+      /thinking\s*level|思考程度|思考强度|推理强度/i.test(el.innerText || '');
+
+    const matchesAlias = (txt, aliases) => aliases.some((a) => {
+      if (/^[a-z0-9\s]+$/.test(a)) {
+        const escaped = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(txt);
+      }
+      return txt.includes(a.toLowerCase());
+    });
+
+    const primaryItems = items.filter((el) => !isSubmenuTrigger(el));
+    let candidate = primaryItems.find((el) => matchesAlias((el.innerText || '').toLowerCase(), primaryAliases) && !isLocked(el));
+    const lockedMatch = !candidate && primaryItems.some((el) => matchesAlias((el.innerText || '').toLowerCase(), primaryAliases) && isLocked(el));
+
+    if (!candidate && allowFallback) {
+      for (const fallback of ['neon', 'hydrogen', 'carbon', 'pro', 'auto', '氖', '霓虹']) {
+        candidate = primaryItems.find((el) => (el.innerText || '').toLowerCase().includes(fallback) && !isLocked(el));
+        if (candidate) break;
+      }
+    }
+    if (candidate) {
+      const label = (candidate.innerText || '').replace(/\s+/g, ' ').trim();
+      if (isChecked(candidate)) {
+        return { matched: true, clicked: null, alreadySelected: label, lockedMatch: false, labels };
+      }
+      candidate.click();
+      return { matched: true, clicked: label, alreadySelected: null, lockedMatch: false, labels };
+    }
+    return { matched: false, clicked: null, alreadySelected: null, lockedMatch, labels };
+  }, { primaryAliases: spec.primaryAliases, allowFallback: !strict });
+
+  if (!step1?.matched) {
+    await closeOverlayMenus(cdp);
+    if (strict) {
+      return {
+        ok: false,
+        status: 'MODEL_NOT_FOUND',
+        switched: false,
+        requestedModel: requested,
+        actualModel: current || 'unknown',
+        availableOptions: step1?.labels || [],
+        message: step1?.lockedMatch
+          ? `目标模型「${requested}」当前被锁定或不可用，已中止发送。`
+          : `页面模型菜单中未找到目标模型「${requested}」，已中止发送。`,
       };
-      const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'))
-        .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
-      const labels = items.map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
-
-      const getIconNames = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
-        (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
-      );
-      const isLocked = (el) =>
-        el.getAttribute('aria-disabled') === 'true' ||
-        el.hasAttribute('disabled') ||
-        getIconNames(el).some((n) => n.includes('lock'));
-      const isChecked = (el) =>
-        el.getAttribute('aria-checked') === 'true' ||
-        getIconNames(el).some((n) => n === 'check' || n === 'done');
-
-      const primaryToken = (tokens[0] || 'Neon').toLowerCase();
-      const primaryAliases = primaryToken === 'neon'
-        ? ['neon', 'deeper analysis', '氖', '霓虹']
-        : [primaryToken];
-      let candidate = items.find((el) => {
-        const txt = (el.innerText || '').toLowerCase();
-        return primaryAliases.some((a) => txt.includes(a)) && !isLocked(el);
-      });
-      if (!candidate) {
-        for (const fallback of ['neon', 'hydrogen', 'pro', 'auto', '氖', '霓虹']) {
-          candidate = items.find((el) => (el.innerText || '').toLowerCase().includes(fallback) && !isLocked(el));
-          if (candidate) break;
-        }
-      }
-      if (candidate) {
-        const label = (candidate.innerText || '').replace(/\s+/g, ' ').trim();
-        if (isChecked(candidate)) {
-          return { clicked: null, alreadySelected: label, labels };
-        }
-        candidate.click();
-        return { clicked: label, alreadySelected: null, labels };
-      }
-      return { clicked: null, alreadySelected: null, labels };
-    }, targetTokens);
+    }
+  }
 
   if (step1?.clicked) {
     await sleep(550);
   }
 
-  // Phase 2: Select thinking level tier (e.g. "High") if requested
-  const tierToken = targetTokens[1] || '';
-  if (tierToken) {
+  // Phase 2: Select thinking level tier (e.g. "High" / "高", "Medium" / "中等", "Low" / "低") if requested
+  let tierConfirmed = !spec.tier;
+  if (spec.tier && step1?.matched) {
     const mid = await inspectGeminiState(cdp);
-    if (!mid?.currentModel || !matchesTarget(mid.currentModel)) {
+    if (mid?.currentModel && matchesModelLabel(mid.currentModel, spec)) {
+      tierConfirmed = true;
+    } else {
       await openModePickerIfNeeded(cdp);
-      await sleep(500);
+      await sleep(450);
 
-      const tierRes = await evaluateValue(cdp, (tier) => {
-          const isVisible = (el) => {
-            if (!el) return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
-          };
-          const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'))
-            .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
-          const getIconNames = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
-            (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
-          );
-          const isLocked = (el) =>
-            el.getAttribute('aria-disabled') === 'true' ||
-            el.hasAttribute('disabled') ||
-            getIconNames(el).some((n) => n.includes('lock'));
+      const selectTierInMenu = (tierSpec) => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+        };
+        const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], .mat-mdc-menu-item, button'))
+          .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
+        const getIconNames = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
+          (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
+        );
+        const isLocked = (el) =>
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.hasAttribute('disabled') ||
+          getIconNames(el).some((n) => n.includes('lock'));
+        const isChecked = (el) =>
+          el.getAttribute('aria-checked') === 'true' ||
+          getIconNames(el).some((n) => n === 'check' || n === 'done');
+        const isModelItem = (el) => Boolean(el.getAttribute('data-test-id')?.startsWith('bard-mode-option-'));
+        const isSubmenuTrigger = (el) =>
+          el.getAttribute('aria-haspopup') === 'true' ||
+          /thinking\s*level|思考程度|思考强度|推理强度/i.test(el.innerText || '');
 
-          const tierLow = tier.toLowerCase();
-          const tierAliases = tierLow === 'high'
-            ? ['high', 'extra thorough', '高']
-            : tierLow === 'medium'
-              ? ['medium', 'balanced', '中']
-              : tierLow === 'low'
-                ? ['low', 'fast', '低']
-                : [tierLow];
-          const hit = items.find((el) => {
-            const txt = (el.innerText || '').toLowerCase();
-            return tierAliases.some((a) => txt.startsWith(a) || txt.includes(a)) && !isLocked(el);
-          });
-          if (hit) {
-            hit.click();
-            return { clickedTier: (hit.innerText || '').replace(/\s+/g, ' ').trim(), openedSubmenu: false };
-          }
-          const thinkingRow = items.find((el) => /thinking level|思考/i.test(el.innerText || ''));
-          if (thinkingRow) {
-            thinkingRow.click();
-            return { clickedTier: null, openedSubmenu: true };
-          }
-          return { clickedTier: null, openedSubmenu: false };
-        }, tierToken);
+        const tierItems = items.filter((el) => !isModelItem(el) && !isSubmenuTrigger(el));
+        const tierRe = tierSpec.tierPattern ? new RegExp(tierSpec.tierPattern, 'i') : null;
+        const matchTier = (el) => {
+          const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          return Boolean(tierRe && tierRe.test(txt));
+        };
 
-      if (tierRes?.openedSubmenu && !tierRes?.clickedTier) {
-        await sleep(400);
-        await evaluateValue(cdp, (tier) => {
-            const isVisible = (el) => {
-              if (!el) return false;
-              const r = el.getBoundingClientRect();
-              return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
-            };
-            const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'))
-              .filter((el) => isVisible(el) && el.closest('[role="menu"], [role="listbox"], .cdk-overlay-pane, .mat-mdc-menu-panel'));
-            const hit = items.find((el) => (el.innerText || '').toLowerCase().split(/\s+/).includes(tier.toLowerCase()));
-            if (hit) { hit.click(); return true; }
-            return false;
-          }, tierToken);
+        const hit = tierItems.find((el) => matchTier(el) && !isLocked(el));
+        if (hit) {
+          const label = (hit.innerText || '').replace(/\s+/g, ' ').trim();
+          const already = isChecked(hit);
+          if (!already) hit.click();
+          return { found: true, clickedTier: already ? null : label, alreadySelected: already ? label : null, openedSubmenu: false };
+        }
+        const thinkingRow = items.find((el) => isSubmenuTrigger(el) && !isLocked(el));
+        if (thinkingRow) {
+          thinkingRow.click();
+          return { found: false, clickedTier: null, alreadySelected: null, openedSubmenu: true };
+        }
+        return { found: false, clickedTier: null, alreadySelected: null, openedSubmenu: false };
+      };
+
+      const tierRes1 = await evaluateValue(cdp, selectTierInMenu, { tierPattern: spec.tierAliases[0] });
+      if (tierRes1?.found) {
+        tierConfirmed = true;
+      } else if (tierRes1?.openedSubmenu) {
+        await sleep(450);
+        const tierRes2 = await evaluateValue(cdp, selectTierInMenu, { tierPattern: spec.tierAliases[0] });
+        if (tierRes2?.found) {
+          tierConfirmed = true;
+        }
       }
       await sleep(450);
+
+      if (!tierConfirmed && strict) {
+        await closeOverlayMenus(cdp);
+        const failedState = await inspectGeminiState(cdp);
+        return {
+          ok: false,
+          status: 'MODEL_NOT_FOUND',
+          switched: failedState?.currentModel !== current,
+          requestedModel: requested,
+          actualModel: failedState?.currentModel || current || 'unknown',
+          availableOptions: step1?.labels || [],
+          message: `未能在思考程度菜单中找到目标强度「${requested}」，已中止发送。`,
+        };
+      }
     }
   }
 
-  // Close any lingering menu overlay safely
-  try {
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
-  } catch {
-    // ignore
-  }
+  await closeOverlayMenus(cdp);
   await sleep(250);
 
   const after = await inspectGeminiState(cdp);
+  const actualModel = after?.currentModel || step1?.clicked || step1?.alreadySelected || current || 'unknown';
+  const verified = Boolean(after?.currentModel && matchesModelLabel(after.currentModel, spec, {
+    allowImplicitTier: tierConfirmed && spec.tier === 'low',
+  }));
+
+  if (strict && !verified) {
+    return {
+      ok: false,
+      status: 'MODEL_MISMATCH',
+      switched: after?.currentModel !== current,
+      requestedModel: requested,
+      actualModel,
+      availableOptions: step1?.labels || [],
+      message: `模型切换复核失败：目标「${requested}」，当前显示「${actualModel}」，已中止发送。`,
+    };
+  }
+
   return {
+    ok: true,
     switched: after?.currentModel !== current,
-    requestedModel: targetModel,
-    actualModel: after?.currentModel || step1?.clicked || step1?.alreadySelected || current || 'unknown',
+    requestedModel: requested,
+    actualModel,
     availableOptions: step1?.labels || [],
+  };
+}
+
+const TOOL_SPECS = Object.freeze({
+  image: {
+    id: 'image',
+    aliases: ['image', 'img', 'create image', 'create_image', 'create-image', 'generate image', 'imagen', 'nano banana',
+      '生图', '生成图片', '生成图像', '建立图像', '建立圖像', '图片', '圖片', '图像', '圖像'],
+    icons: ['image_create', 'add_photo_alternate', 'image', 'photo', 'brush'],
+    menuTerms: ['create image', 'imagen', '建立圖像', '建立图像', '建立圖片', '建立图片', '生成图片', '生成图像', '生成圖片', '生成圖像'],
+    chipTerms: ['image', '圖片', '图片', '圖像', '图像', 'imagen'],
+  },
+  video: {
+    id: 'video',
+    aliases: ['video', 'vid', 'create video', 'create_video', 'create-video', 'generate video', 'veo',
+      '生视频', '生影片', '生成视频', '生成影片', '生成視頻', '建立视频', '建立影片', '建立視頻', '视频', '影片', '視頻'],
+    icons: ['movie', 'videocam', 'video_call', 'smart_display', 'video_spark'],
+    menuTerms: ['create video', 'veo', '建立影片', '建立视频', '建立視頻', '生成影片', '生成视频', '生成視頻'],
+    chipTerms: ['video', 'veo', '影片', '视频', '視頻'],
+  },
+  music: {
+    id: 'music',
+    aliases: ['music', 'audio', 'song', 'create music', 'create_music', 'create-music', 'generate music', 'lyria',
+      '生成音乐', '生成音樂', '创作音乐', '創作音樂', '音乐', '音樂'],
+    icons: ['music', 'music_note', 'audio_spark', 'library_music', 'audiotrack'],
+    menuTerms: ['create music', 'lyria', '創作音樂', '创作音乐', '生成音樂', '生成音乐'],
+    chipTerms: ['music', 'lyria', '音樂', '音乐'],
+  },
+  deep_research: {
+    id: 'deep_research',
+    aliases: ['deep_research', 'deep research', 'deep-research', 'research', '深度研究', '深度调研', '深度調研'],
+    icons: ['deep_research', 'travel_explore', 'manage_search', 'science'],
+    menuTerms: ['deep research', '深度研究', '深度调研', '深度調研'],
+    chipTerms: ['deep research', '深度研究', '深度调研', '深度調研'],
+  },
+  canvas: {
+    id: 'canvas',
+    aliases: ['canvas', '画布', '畫布'],
+    icons: ['canvas', 'draw', 'edit_note', 'article'],
+    menuTerms: ['canvas', '画布', '畫布'],
+    chipTerms: ['canvas', '画布', '畫布'],
+  },
+});
+
+export function normalizeToolSpec(rawTool) {
+  if (rawTool === undefined || rawTool === null) return null;
+  const trimmed = String(rawTool).trim();
+  if (!trimmed) return null;
+  const low = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  for (const spec of Object.values(TOOL_SPECS)) {
+    if (spec.aliases.some((alias) => low === alias.toLowerCase())) {
+      return { ...spec, requested: trimmed };
+    }
+  }
+  return { invalid: true, requested: trimmed };
+}
+
+export async function ensureToolSelected(cdp, rawTool) {
+  const spec = normalizeToolSpec(rawTool);
+  if (!spec) return { ok: true, selected: false, tool: null };
+  if (spec.invalid) {
+    return {
+      ok: false,
+      status: 'INVALID_TOOL',
+      requestedTool: spec.requested,
+      supportedTools: Object.keys(TOOL_SPECS),
+      message: `不支持的 tool 参数「${spec.requested}」，仅支持：${Object.keys(TOOL_SPECS).join(', ')}。`,
+    };
+  }
+
+  const readActiveTool = () => evaluateValue(cdp, ({ icons, chipTerms }) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+    const composer = document.querySelector('input-area-v2, input-area, .input-area, .input-area-container') || document;
+    const candidates = Array.from(composer.querySelectorAll(
+      'gem-button[data-test-id="deselect-drawer-item-gem-button"] button, ' +
+      'gem-button[data-test-id="deselect-drawer-item-gem-button"], ' +
+      '.toolbox-drawer-container button, ' +
+      '.selected-item-gem-button button, ' +
+      'button[aria-pressed="true"], ' +
+      'button[aria-label*="取消選取"], button[aria-label*="取消选择"], button[aria-label*="Deselect"], button[aria-label*="Remove"]'
+    )).filter(isVisible);
+
+    const getIcons = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
+      (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
+    );
+
+    const activeLabels = [];
+    for (const el of candidates) {
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const combined = `${text} ${aria}`.toLowerCase();
+      const elIcons = getIcons(el);
+      const isDeselectChip = Boolean(
+        el.closest('gem-button[data-test-id="deselect-drawer-item-gem-button"], .selected-item-gem-button, .toolbox-drawer-container') ||
+        /取消選取|取消选择|deselect|remove/i.test(aria) ||
+        el.getAttribute('aria-pressed') === 'true'
+      );
+      if (!isDeselectChip) continue;
+      if (text || aria) activeLabels.push(text || aria);
+      const iconMatch = elIcons.some((ic) => icons.includes(ic));
+      const textMatch = chipTerms.some((term) => combined.includes(term.toLowerCase()));
+      if (iconMatch || textMatch) {
+        return { active: true, label: text || aria, activeLabels };
+      }
+    }
+    return { active: false, label: null, activeLabels };
+  }, { icons: spec.icons, chipTerms: spec.chipTerms });
+
+  const already = await readActiveTool();
+  if (already?.active) {
+    return { ok: true, selected: true, alreadySelected: true, tool: spec.id, requestedTool: spec.requested, activeLabel: already.label };
+  }
+
+  const opened = await cdp.evalJs(
+    `(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      if (Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitemcheckbox"]')).some(isVisible)) {
+        return true;
+      }
+      const composer = document.querySelector('input-area-v2, input-area, .input-area, .input-area-container') || document;
+      const btns = Array.from(composer.querySelectorAll('button, [role="button"]')).filter(isVisible);
+      // Prefer explicit Tools / 上傳與工具 button, then fallback to composer "+" button
+      const hit = btns.find((b) => {
+        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        return /\\btools?\\b|工具|上傳與工具|上传与工具/.test(label) || (b.className || '').toLowerCase().includes('toolbox');
+      }) || btns.find((b) => Boolean(b.querySelector('mat-icon[fonticon="plus"], mat-icon[data-mat-icon-name="plus"], mat-icon[fonticon="add"], mat-icon[data-mat-icon-name="add"]')));
+      if (!hit) return false;
+      hit.click();
+      return true;
+    })()`,
+    { awaitPromise: false },
+  );
+
+  if (!opened) {
+    return {
+      ok: false,
+      status: 'TOOL_NOT_FOUND',
+      requestedTool: spec.requested,
+      tool: spec.id,
+      availableTools: [],
+      message: `未找到网页端「工具 / Tools」按钮，无法启用「${spec.requested}」，已中止发送。`,
+    };
+  }
+
+  await sleep(500);
+
+  const clickToolInMenu = ({ icons, menuTerms }) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+    const items = Array.from(document.querySelectorAll(
+      '.cdk-overlay-pane [role="menuitemcheckbox"], .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], [role="menu"] [role="menuitemcheckbox"], [role="menu"] [role="menuitem"], .cdk-overlay-pane button'
+    )).filter(isVisible);
+    const getIcons = (el) => Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
+      (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
+    );
+    const isLocked = (el) =>
+      el.getAttribute('aria-disabled') === 'true' ||
+      el.hasAttribute('disabled') ||
+      getIcons(el).some((n) => n.includes('lock'));
+
+    const availableTools = items
+      .filter((el) => el.getAttribute('role') === 'menuitemcheckbox' || !/上傳|上传|雲端硬碟|云端硬盘|drive|upload/i.test(el.innerText || ''))
+      .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+
+    const matchesItem = (el) => {
+      const elIcons = getIcons(el);
+      if (elIcons.some((ic) => icons.includes(ic))) return true;
+      const combined = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim().toLowerCase();
+      return menuTerms.some((term) => combined.includes(term.toLowerCase()));
+    };
+
+    const hit = items.find((el) => matchesItem(el) && !isLocked(el));
+    if (hit) {
+      const label = (hit.innerText || '').replace(/\s+/g, ' ').trim();
+      if (hit.getAttribute('aria-checked') !== 'true') hit.click();
+      return { found: true, clicked: label, locked: false, openedMore: false, availableTools };
+    }
+    const locked = items.some((el) => matchesItem(el) && isLocked(el));
+    if (locked) {
+      return { found: false, clicked: null, locked: true, openedMore: false, availableTools };
+    }
+    const more = items.find((el) => {
+      const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return /更多工具|more tools/i.test(txt) && !isLocked(el);
+    });
+    if (more) {
+      more.click();
+      return { found: false, clicked: null, locked: false, openedMore: true, availableTools };
+    }
+    return { found: false, clicked: null, locked: false, openedMore: false, availableTools };
+  };
+
+  let menuRes = await evaluateValue(cdp, clickToolInMenu, { icons: spec.icons, menuTerms: spec.menuTerms });
+  let availableTools = menuRes?.availableTools || [];
+
+  if (!menuRes?.found && menuRes?.openedMore) {
+    await sleep(500);
+    menuRes = await evaluateValue(cdp, clickToolInMenu, { icons: spec.icons, menuTerms: spec.menuTerms });
+    availableTools = [...new Set([...availableTools, ...(menuRes?.availableTools || [])])];
+  }
+
+  if (!menuRes?.found) {
+    await closeOverlayMenus(cdp);
+    return {
+      ok: false,
+      status: 'TOOL_NOT_FOUND',
+      requestedTool: spec.requested,
+      tool: spec.id,
+      availableTools,
+      message: menuRes?.locked
+        ? `网页端工具「${spec.requested}」当前被禁用或不可用，已中止发送。`
+        : `网页端「工具 / Tools」菜单中未找到「${spec.requested}」，已中止发送。`,
+    };
+  }
+
+  // Strongly verify that the selected tool chip is visible and active in the composer
+  const verifyDeadline = Date.now() + 3500;
+  let activeCheck = null;
+  while (Date.now() < verifyDeadline) {
+    await sleep(250);
+    activeCheck = await readActiveTool();
+    if (activeCheck?.active) break;
+  }
+
+  await closeOverlayMenus(cdp);
+  await sleep(150);
+  activeCheck = await readActiveTool();
+
+  if (!activeCheck?.active) {
+    return {
+      ok: false,
+      status: 'TOOL_NOT_ACTIVE',
+      requestedTool: spec.requested,
+      tool: spec.id,
+      clickedLabel: menuRes.clicked,
+      availableTools,
+      message: `已点击工具「${menuRes.clicked || spec.requested}」，但输入框未出现已激活的工具芯片，已中止发送。`,
+    };
+  }
+
+  return {
+    ok: true,
+    selected: true,
+    alreadySelected: false,
+    tool: spec.id,
+    requestedTool: spec.requested,
+    clickedLabel: menuRes.clicked,
+    activeLabel: activeCheck.label,
+    availableTools,
   };
 }
 
@@ -962,8 +1407,10 @@ export function formatReturnPayload({
   url,
   actualModel,
   requestedModel,
+  tool = null,
   responseText,
   mediaFiles = [],
+  mediaAssets = [],
   contextMeta = null,
   complete = true,
   scope,
@@ -983,9 +1430,11 @@ export function formatReturnPayload({
     url,
     actualModel,
     requestedModel,
+    ...(tool && { tool }),
     savedNotePath,
     archive,
     mediaFiles,
+    ...(mediaAssets.length > 0 && { mediaAssets }),
     contextMeta: effectiveMeta,
     responseLength: fullText.length,
   };
@@ -1337,7 +1786,40 @@ export const EXTRACT_RESPONSE_JS = `(() => {
   if (!md) {
     md = (body.innerText || '').trim();
   }
-  return { count, isGenerating, text: md };
+  const isVisibleEl = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const mediaLoading = Boolean(
+    Array.from(latest.querySelectorAll('[aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading-indicator, .shimmer, [data-test-id*="loading"]'))
+      .some(isVisibleEl)
+  );
+  const downloadBtns = Array.from(latest.querySelectorAll('button, a')).filter((el) => {
+    if (!isVisibleEl(el)) return false;
+    const aria = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+    if (/download|下载|下載/.test(aria)) return true;
+    return Array.from(el.querySelectorAll('mat-icon')).some((ic) => {
+      const icon = (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase();
+      return icon === 'download' || icon === 'file_download' || icon === 'save_alt';
+    });
+  });
+  const directMediaEls = [
+    ...Array.from(latest.querySelectorAll('audio, video')).filter((el) => {
+      const src = el.currentSrc || el.getAttribute('src') || el.querySelector('source')?.getAttribute('src') || '';
+      return Boolean(src);
+    }),
+    ...Array.from(latest.querySelectorAll('img')).filter((img) => {
+      if (!isVisibleEl(img)) return false;
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      if (!src || src.startsWith('data:image/svg')) return false;
+      const r = img.getBoundingClientRect();
+      return (img.naturalWidth >= 128 && img.naturalHeight >= 128) || (r.width >= 128 && r.height >= 128 && img.complete);
+    }),
+  ];
+  const mediaCount = Math.max(downloadBtns.length, directMediaEls.length);
+  return { count, isGenerating, text: md, mediaCount, mediaLoading };
 })()`;
 
 async function downloadResponseMedia(cdp, cfg, slug) {
@@ -1398,8 +1880,11 @@ async function downloadResponseMedia(cdp, cfg, slug) {
     const dst = join(destDir, name);
     try {
       if (statSync(src).isFile()) {
+        const bytes = readFileSync(src);
+        const fmt = detectMediaFormat(bytes);
+        if (!fmt) continue;
         copyFileSync(src, dst);
-        saved.push(dst);
+        saved.push(buildMediaReceipt(dst, bytes, fmt));
       }
     } catch {
       // ignore
@@ -1434,7 +1919,19 @@ export async function openGeminiWeb(args = {}) {
       }
       if (state?.status === 'BREAK_REMINDER') return breakReminderResult(state.href, false);
       if (state?.status === 'READY' && selectModel) {
-        modelResult = await ensureModelSelected(cdp, args.model || cfg.chrome?.defaultModel || 'Neon High');
+        modelResult = await ensureModelSelected(cdp, args.model || cfg.chrome?.defaultModel || 'Neon High', { strict: Boolean(args.model) });
+        if (modelResult?.ok === false) {
+          return {
+            ok: false,
+            status: modelResult.status || 'MODEL_MISMATCH',
+            launchedChrome: launched,
+            debugPort: port,
+            ...state,
+            modelResult,
+            submitted: false,
+            message: modelResult.message,
+          };
+        }
       }
       return {
         ok: true,
@@ -1531,10 +2028,10 @@ async function uploadFilesToGemini(cdp, filePaths) {
         const btn = Array.from(document.querySelectorAll('button')).find((b) => {
           if (!isVisible(b)) return false;
           const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-          if (aria.includes('upload') || aria.includes('上传') || aria.includes('add files') || aria.includes('添加文件')) {
+          if (aria.includes('upload') || aria.includes('上传') || aria.includes('上傳') || aria.includes('add files') || aria.includes('添加文件') || aria.includes('新增檔案')) {
             return true;
           }
-          return Boolean(b.querySelector('mat-icon[fonticon="add"], mat-icon[data-mat-icon-name="add"]'));
+          return Boolean(b.querySelector('mat-icon[fonticon="plus"], mat-icon[data-mat-icon-name="plus"], mat-icon[fonticon="add"], mat-icon[data-mat-icon-name="add"]'));
         });
         if (!btn) return false;
         btn.click();
@@ -1560,8 +2057,14 @@ async function uploadFilesToGemini(cdp, filePaths) {
           document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane [role="menuitem"], [role="menu"] [role="menuitem"], .cdk-overlay-pane button')
         ).filter(isVisible);
         const hit = candidates.find((el) => {
+          const icons = Array.from(el.querySelectorAll('mat-icon')).map((ic) =>
+            (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase()
+          );
+          if (icons.includes('attach_file') || icons.includes('upload_file')) return true;
           const text = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-          return text.includes('upload file') || text.includes('上传文件') || text.includes('上传图片') || text.includes('documents, data, code');
+          return text.includes('upload file') || text.includes('上传文件') || text.includes('上傳檔案') ||
+            text.includes('上传图片') || text.includes('上傳圖片') || text.includes('documents, data, code') ||
+            text.includes('文件、資料、程式碼');
         });
         if (!hit) return null;
         const r = hit.getBoundingClientRect();
@@ -1633,6 +2136,18 @@ export async function askGeminiWeb(args = {}, task) {
   const prompt = String(args.prompt || '').trim();
   if (!prompt) {
     throw new Error('prompt 不能为空');
+  }
+
+  const toolSpec = normalizeToolSpec(args.tool);
+  if (toolSpec?.invalid) {
+    return {
+      ok: false,
+      status: 'INVALID_TOOL',
+      submitted: false,
+      requestedTool: toolSpec.requested,
+      supportedTools: Object.keys(TOOL_SPECS),
+      message: `不支持的 tool 参数「${toolSpec.requested}」，仅支持：${Object.keys(TOOL_SPECS).join(', ')}。`,
+    };
   }
 
   const returnMode = ['full', 'summary', 'path_only'].includes(args.returnMode)
@@ -1710,10 +2225,42 @@ export async function askGeminiWeb(args = {}, task) {
       if (!owner) {
         return composerUnavailable('CHAT_BUSY', state.href);
       }
+      const explicitModel = typeof args.model === 'string' && args.model.trim().length > 0;
       const modelInfo = await ensureModelSelected(
         cdp,
-        args.model || cfg.chrome?.defaultModel || 'Neon High',
+        explicitModel ? args.model.trim() : (cfg.chrome?.defaultModel || 'Neon High'),
+        { strict: explicitModel },
       );
+      if (modelInfo?.ok === false) {
+        return {
+          ok: false,
+          status: modelInfo.status || 'MODEL_MISMATCH',
+          submitted: false,
+          href: state.href,
+          requestedModel: modelInfo.requestedModel,
+          actualModel: modelInfo.actualModel,
+          availableOptions: modelInfo.availableOptions || [],
+          message: modelInfo.message || '目标模型未找到或切换未生效，已中止发送。',
+        };
+      }
+
+      let toolInfo = null;
+      if (toolSpec) {
+        const runToolSelect = () => ensureToolSelected(cdp, args.tool);
+        toolInfo = cdp.withToolSelection ? await cdp.withToolSelection(runToolSelect) : await runToolSelect();
+        if (toolInfo?.ok === false) {
+          return {
+            ok: false,
+            status: toolInfo.status || 'TOOL_NOT_FOUND',
+            submitted: false,
+            href: state.href,
+            requestedTool: toolInfo.requestedTool,
+            tool: toolInfo.tool,
+            availableTools: toolInfo.availableTools || [],
+            message: toolInfo.message || '目标工具未找到或未生效，已中止发送。',
+          };
+        }
+      }
 
       const filesToUpload = [...directUploadFiles];
       if (task?.bundle) filesToUpload.push(task.bundle);
@@ -1797,7 +2344,7 @@ export async function askGeminiWeb(args = {}, task) {
             if (r.width === 0 || r.height === 0) return false;
             const aria = (b.getAttribute('aria-label') || '').toLowerCase();
             const cls = (b.className || '').toLowerCase();
-            return (aria.includes('send') || aria.includes('发送') || cls.includes('send-button')) &&
+            return (aria.includes('send') || aria.includes('发送') || aria.includes('傳送') || cls.includes('send-button')) &&
                    b.getAttribute('aria-disabled') !== 'true' && !b.disabled;
           });
           if (sendBtn) { sendBtn.click(); return true; }
@@ -1814,9 +2361,16 @@ export async function askGeminiWeb(args = {}, task) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
       }
 
-      const timeoutMs = Math.min(Math.max(Number(args.timeoutSeconds || 180), 15), 600) * 1000;
+      const isMediaGeneration = Boolean(
+        (toolSpec && ['image', 'video', 'music'].includes(toolSpec.id)) ||
+        args.downloadMedia ||
+        args.taskType === 'media'
+      );
+      const defaultTimeoutSec = toolSpec && ['video', 'music', 'deep_research'].includes(toolSpec.id) ? 360 : 180;
+      const timeoutMs = Math.min(Math.max(Number(args.timeoutSeconds || defaultTimeoutSec), 15), 600) * 1000;
       const deadline = Date.now() + timeoutMs;
       let latestText = '';
+      let latestMediaCount = 0;
       let stableTicks = 0;
       let sawNewTurn = false;
       let continueClicks = 0;
@@ -1825,15 +2379,20 @@ export async function askGeminiWeb(args = {}, task) {
       while (Date.now() < deadline) {
         await sleep(1200);
         const cur = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
-        if (cur?.count > prevCount || (cur?.text && cur.text !== prevText)) {
+        const mediaCountNow = Number(cur?.mediaCount || 0);
+        if (cur?.count > prevCount || (cur?.text && cur.text !== prevText) || mediaCountNow > 0) {
           sawNewTurn = true;
         }
         if (!sawNewTurn) continue;
 
         const textNow = String(cur?.text || '').trim();
-        if (!cur?.isGenerating && textNow && textNow === latestText) {
+        const busy = Boolean(cur?.isGenerating || cur?.mediaLoading);
+        const hasOutput = Boolean(textNow) || mediaCountNow > 0;
+        const requiredStableTicks = isMediaGeneration && mediaCountNow === 0 ? 5 : (isMediaGeneration ? 3 : 2);
+
+        if (!busy && hasOutput && textNow === latestText && mediaCountNow === latestMediaCount) {
           stableTicks += 1;
-          if (stableTicks >= 2) {
+          if (stableTicks >= requiredStableTicks) {
             const continuation = await cdp.evalJs(
                 `((allowContinue) => {
                   const btn = ${FIND_CONTINUE_BUTTON_JS};
@@ -1856,20 +2415,29 @@ export async function askGeminiWeb(args = {}, task) {
         } else {
           stableTicks = 0;
           latestText = textNow;
+          latestMediaCount = mediaCountNow;
         }
       }
 
       const finalHref = await cdp.evalJs('location.href', { awaitPromise: false });
       const blockedByBreak = !complete && await cdp.evalJs(FIND_BREAK_REMINDER_JS);
-      if (!latestText) {
+      if (!latestText && latestMediaCount === 0) {
         if (blockedByBreak) return breakReminderResult(finalHref, true);
         throw new Error('等待 Gemini 网页版回复超时或未读取到正文');
       }
-
-      let mediaFiles = [];
-      if (args.downloadMedia || args.taskType === 'media') {
-        mediaFiles = task ? await cdp.media(cfg, slug) : await downloadResponseMedia(cdp, cfg, slug);
+      if (!latestText && latestMediaCount > 0) {
+        latestText = '(已生成媒体文件，详见归档素材清单)';
       }
+
+      let rawMedia = [];
+      if (args.downloadMedia || args.taskType === 'media') {
+        rawMedia = task ? await cdp.media(cfg, slug) : await downloadResponseMedia(cdp, cfg, slug);
+      }
+      const mediaAssets = (Array.isArray(rawMedia) ? rawMedia : [])
+        .filter((item) => item && typeof item === 'object' && typeof item.path === 'string');
+      const mediaFiles = (Array.isArray(rawMedia) ? rawMedia : [])
+        .map((item) => (typeof item === 'string' ? item : item?.path))
+        .filter(Boolean);
 
       const shouldSave = returnMode !== 'full' || args.saveNote !== false;
       let savedNotePath = null;
@@ -1882,9 +2450,11 @@ export async function askGeminiWeb(args = {}, task) {
             taskType: args.taskType || '问答/调研',
             url: finalHref,
             model: modelInfo.actualModel,
+            tool: toolInfo?.tool || null,
             prompt,
             responseText: latestText,
             mediaFiles,
+            mediaAssets,
             contextMeta,
             complete,
             scope,
@@ -1904,8 +2474,10 @@ export async function askGeminiWeb(args = {}, task) {
         url: finalHref,
         actualModel: modelInfo.actualModel,
         requestedModel: modelInfo.requestedModel,
+        tool: toolInfo?.tool || null,
         responseText: latestText,
         mediaFiles,
+        mediaAssets,
         contextMeta,
         complete,
         scope,

@@ -1,10 +1,88 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 
 const DEFAULT_NOTES_DIR = join(homedir(), 'GeminiWebAssets', 'notes');
 const RESPONSE_HEADING = '\n## Gemini Web 输出内容\n\n';
+const AUDIO_FTYP_BRANDS = new Set(['M4A ', 'M4B ', 'M4P ', 'F4A ', 'F4B ']);
+
+export function detectMediaFormat(input, hintMime = '') {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input || []);
+  if (bytes.length < 4) return null;
+  const hint = String(hintMime || '').trim().toLowerCase();
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return { ext: 'png', mime: 'image/png', kind: 'image' };
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg', kind: 'image' };
+  }
+  // RIFF container: WEBP or WAVE
+  if (bytes.length >= 12 &&
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+    const fourcc = bytes.subarray(8, 12).toString('ascii');
+    if (fourcc === 'WEBP') return { ext: 'webp', mime: 'image/webp', kind: 'image' };
+    if (fourcc === 'WAVE') return { ext: 'wav', mime: 'audio/wav', kind: 'audio' };
+    return null;
+  }
+  // WebM / Matroska: 1A 45 DF A3
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return hint.startsWith('audio/')
+      ? { ext: 'webm', mime: 'audio/webm', kind: 'audio' }
+      : { ext: 'webm', mime: 'video/webm', kind: 'video' };
+  }
+  // ISO BMFF (MP4 / M4A): offset 4..8 === 'ftyp'
+  if (bytes.length >= 12 &&
+      bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    const majorBrand = bytes.subarray(8, 12).toString('ascii');
+    const boxSize = Math.min(bytes.length, Math.max(12, Math.min(64, bytes.readUInt32BE(0) || 12)));
+    const compatBrands = [];
+    for (let off = 16; off + 4 <= boxSize; off += 4) {
+      compatBrands.push(bytes.subarray(off, off + 4).toString('ascii'));
+    }
+    const isAudioBrand = AUDIO_FTYP_BRANDS.has(majorBrand) ||
+      (!hint.startsWith('video/') && compatBrands.some(b => AUDIO_FTYP_BRANDS.has(b)));
+    if (hint.startsWith('audio/') || isAudioBrand) {
+      return { ext: 'm4a', mime: 'audio/mp4', kind: 'audio' };
+    }
+    return { ext: 'mp4', mime: 'video/mp4', kind: 'video' };
+  }
+  // MP3 with ID3v2 tag: 49 44 33 ('ID3')
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return { ext: 'mp3', mime: 'audio/mpeg', kind: 'audio' };
+  }
+  // MP3 raw MPEG audio frame sync: FF FB / FF F3 / FF F2 / FF E3
+  if (bytes[0] === 0xff && (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2 || bytes[1] === 0xe3) &&
+      (bytes[2] & 0xf0) !== 0xf0 && (bytes[2] & 0x0c) !== 0x0c) {
+    return { ext: 'mp3', mime: 'audio/mpeg', kind: 'audio' };
+  }
+  // OGG: 4F 67 67 53 ('OggS')
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    return { ext: 'ogg', mime: 'audio/ogg', kind: 'audio' };
+  }
+  // FLAC: 66 4C 61 43 ('fLaC')
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+    return { ext: 'flac', mime: 'audio/flac', kind: 'audio' };
+  }
+  return null;
+}
+
+export function buildMediaReceipt(filePath, bytes, format) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  return {
+    path: filePath,
+    kind: format.kind,
+    mime: format.mime,
+    ext: format.ext,
+    bytes: buf.length,
+    sha256: createHash('sha256').update(buf).digest('hex'),
+  };
+}
 
 export function todayStr() {
   const now = new Date();
@@ -55,7 +133,7 @@ export function resolveNotesDir(cfg) {
 }
 
 export function saveMarkdownNote(cfg, {
-  title, project, taskType, url, model, prompt, responseText, mediaFiles = [], contextMeta, complete, scope, turnId,
+  title, project, taskType, url, model, tool, prompt, responseText, mediaFiles = [], mediaAssets = [], contextMeta, complete, scope, turnId,
 }) {
   const date = todayStr();
   const name = singleLine(title || prompt) || 'Gemini';
@@ -71,6 +149,7 @@ export function saveMarkdownNote(cfg, {
     `- **来源网页**：<${url}>`,
     `- **使用模型**：${singleLine(model) || 'unknown'}`,
   ];
+  if (tool) lines.push(`- **启用工具**：${singleLine(tool)}`);
   if (projectName) lines.push(`- **项目**：${projectName}`);
   if (scope) {
     if (scopeMetadata.scopeGoal) lines.push(`- **范围目标**：${scopeMetadata.scopeGoal}`);
@@ -80,7 +159,27 @@ export function saveMarkdownNote(cfg, {
   for (const file of [...(contextMeta?.filesAttached || []), ...(contextMeta?.uploadedFiles || [])]) {
     lines.push(`- **材料**：${singleLine(file, 512)}`);
   }
-  for (const file of mediaFiles) lines.push(`- **素材**：${singleLine(file, 512)}`);
+  const assetsByPath = new Map(
+    (Array.isArray(mediaAssets) ? mediaAssets : [])
+      .filter((item) => item && typeof item.path === 'string')
+      .map((item) => [item.path, item]),
+  );
+  const renderedPaths = new Set();
+  for (const entry of mediaFiles) {
+    const filePath = typeof entry === 'string' ? entry : entry?.path;
+    if (!filePath) continue;
+    renderedPaths.add(filePath);
+    const meta = typeof entry === 'object' && entry ? entry : assetsByPath.get(filePath);
+    if (meta && meta.mime && Number.isFinite(meta.bytes) && meta.sha256) {
+      lines.push(`- **素材**：${singleLine(filePath, 512)}（类型：${singleLine(meta.kind || 'media', 32)}，MIME：${singleLine(meta.mime, 64)}，大小：${meta.bytes} bytes，SHA-256：${singleLine(meta.sha256, 64)}）`);
+    } else {
+      lines.push(`- **素材**：${singleLine(filePath, 512)}`);
+    }
+  }
+  for (const meta of assetsByPath.values()) {
+    if (renderedPaths.has(meta.path)) continue;
+    lines.push(`- **素材**：${singleLine(meta.path, 512)}（类型：${singleLine(meta.kind || 'media', 32)}，MIME：${singleLine(meta.mime, 64)}，大小：${meta.bytes} bytes，SHA-256：${singleLine(meta.sha256, 64)}）`);
+  }
   if (contextMeta?.gitDiffChars) lines.push(`- **Git diff**：${contextMeta.gitDiffChars} 字符`);
   const content = `${lines.join('\n')}\n\n## 提示词\n\n${prompt}\n${RESPONSE_HEADING}${responseText}\n`;
   if (turnId !== undefined && !/^[a-f0-9]{64}$/.test(turnId)) throw new Error('Invalid desktop turn');

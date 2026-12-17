@@ -124,7 +124,10 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
     if (typeof url !== 'string' || !URL.canParse(url)) return false;
     const u = new URL(url);
     if (u.protocol !== 'https:' || u.username || u.password) return false;
-    if (!flowOrProof) return u.origin === origin || u.origin === 'https://ogs.google.com';
+    if (!flowOrProof) {
+      return u.origin === origin || u.origin === 'https://ogs.google.com' ||
+        (origin === 'https://gemini.google.com' && u.origin === 'https://accounts.google.com' && u.pathname === '/RotateCookiesPage');
+    }
     if (!/^https:\/\/[a-z0-9.-]+(?::443)?(?:[/?#]|$)/i.test(url) || /[\\\x00-\x20\x7f]/.test(url)) return false;
     return u.origin === origin || /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:google|gstatic)\.com$/.test(u.hostname);
   };
@@ -249,7 +252,8 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         check(root === previous.root, status, 'ROOT_CHANGED', rootDetails);
         check(!sameLoader || new URL(previous.href).origin === origin, status, 'INITIAL_DESTINATION', rootDetails);
       }
-      let started, landed = false, prefix = false, routed = false, loading = false;
+      const oneProof = oneHome.includes(href);
+      let started, landed = false, prefix = false, routed = false, loading = false, landedUrl = null;
       for (const e of events) {
         const method = e?.method;
         check(typeof method === 'string', status, 'EVENT_INVALID', { phase });
@@ -261,6 +265,13 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
           check(!started && !loading, status, 'NAVIGATION_PENDING', context);
           checkLoading(sources, context);
           loading = true;
+          continue;
+        }
+        if (oneProof && landed && method === 'Page.navigatedWithinDocument') {
+          checkLoader(sources, context);
+          check(!loading && sameDocument(e.params ?? e, sources, loader) && oneHome.includes(url),
+            status, 'NAVIGATION_COMMITTED', context);
+          landedUrl = url;
           continue;
         }
         if (route && method === 'Page.navigatedWithinDocument') {
@@ -281,8 +292,10 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         check(!loading && !landed && !prefix && !routed && sources.every(s => redirectOnly(s) && (s.url === undefined || s.url === url) &&
           (s.loaderId === undefined || s.loaderId === loader)), status, 'INITIAL_COMMIT', context);
         if (method === 'Page.frameNavigated') {
-          check(!sameLoader && frame.loaderId === loader && flowHref(url) === href, status, 'INITIAL_COMMIT', context);
+          const validCommit = oneProof ? oneHome.includes(url) : flowHref(url) === href;
+          check(!sameLoader && frame.loaderId === loader && validCommit, status, 'INITIAL_COMMIT', context);
           landed = true;
+          landedUrl = url;
         } else {
           check(pending.test(method) && ((destinations ?? [href]).some(d => flowHref(d) === flowHref(url)) ||
             (method === 'Page.frameStartedLoading' && url === undefined)), status, 'INITIAL_DESTINATION', context);
@@ -290,6 +303,7 @@ export function navigationFence(href, status = 'PAGE_CHANGED', landing = false) 
         }
       }
       check(!started || landed, status, 'NAVIGATION_PENDING', { ...rootDetails, event: started });
+      check(!landed || flowHref(landedUrl) === href, status, 'INITIAL_COMMIT', rootDetails);
       check(!loading, status, 'NAVIGATION_PENDING', { ...rootDetails, event: loadingEvent });
       check(!prefix || routed, status, 'INITIAL_DESTINATION', rootDetails);
       projectRoute = create && (sameLoader || landed);

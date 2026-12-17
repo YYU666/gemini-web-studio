@@ -33,7 +33,7 @@ function getServerVersion() {
 const stringList = { type: 'array', items: { type: 'string' } };
 const target = { type: 'string', enum: ['chrome', 'desktop', 'ego'], description: '覆盖配置 target。默认 ego，Chrome 须逐次指定，desktop 仅连接 Windows Gemini.exe，不回退到网页。ego 仅使用已运行的 ego 专用任务空间。' };
 const chromeOnly = { type: 'string', enum: ['chrome'] };
-const model = { type: 'string', description: 'Chrome 默认 Neon High。桌面可指定 Gemini 4 Carbon 等，默认保留当前模型。' };
+const model = { type: 'string', description: '模型与推理强度（如 Neon High、Carbon High、Hydrogen、Auto、4 Neon 高等）。网页端显式指定时未命中或复核未生效将立即报错中止；桌面默认保留当前模型。' };
 
 const TOOLS = [
   {
@@ -150,10 +150,14 @@ const TOOLS = [
           description: 'Chrome 超长回复中途暂停时是否自动点击「继续生成」，默认 true。桌面暂停时直接报错。',
         },
         model,
+        tool: {
+          type: 'string',
+          description: '可选，发送前在网页端「工具 / Tools」菜单中勾选并核验生效的工具：image | video | music | deep_research | canvas（兼容中英文别名，如「生成图片」「建立圖像」「創作音樂」「Deep Research」等）。未找到或未生效时立即报错中止。',
+        },
         newChat: { type: 'boolean', description: '无 chatUrl 时默认 true。桌面仅支持新对话。' },
         chatUrl: { type: 'string', description: '在固定的 Gemini 标签页中恢复上次结果的对话。与 newChat 二选一' },
         saveNote: { type: 'boolean', description: '默认保存 Markdown 正文。summary、path_only 始终保存。显式 full 可选择不保存。' },
-        downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频到 mediaArchiveDir' },
+        downloadMedia: { type: 'boolean', description: '是否下载回复中的图片/视频/音频到 mediaArchiveDir 并返回路径、类型、大小与 SHA-256' },
         waitForCompletion: { type: 'boolean', default: true, description: '桌面长任务推荐 false。确认新提问后返回 PENDING 和 turnId，只用 gemini_web_read_active 续查，禁止重发。' },
         timeoutSeconds: { type: 'number', description: 'Chrome 等待 15~600 秒，默认 180。桌面整次调用最多 135 秒，超时后已确认轮次返回 PENDING。' },
       },

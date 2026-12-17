@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
 import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
-import { resolveNotesDir, todayStr } from './archive.mjs';
+import { buildMediaReceipt, detectMediaFormat, resolveNotesDir, todayStr } from './archive.mjs';
 import { check, FLOW, flowProject, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
 import { saveOriginal, outputDirectory } from './flow-download.mjs';
@@ -14,6 +14,8 @@ import { bootstrapHome, checkUnresolved, flowHref, flowIdle, flowLease, flowName
 import { binding, runOnce } from './flow.mjs';
 
 const gemini = 'https://gemini.google.com';
+const GEMINI_APP_PATH = /^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/;
+const GEMINI_TOOL_PATH = /^\/(?:u\/\d+\/)?(?:image|video|music|canvas|deep-research)\/?$/;
 const one = 'https://one.google.com';
 const authenticated = 'https://accounts.google.com';
 
@@ -129,7 +131,7 @@ async function siteCheck(scope, p, origin, exact = false) {
     return flowHref(raw);
   }
   check(url.protocol === 'https:' && url.origin === origin && !url.username && !url.password, 'PAGE_CHANGED', 'SITE_CHANGED');
-  if (origin === gemini) check(/^\/(?:u\/\d+\/)?app(?:\/[\w-]+)?\/?$/.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
+  if (origin === gemini) check(GEMINI_APP_PATH.test(url.pathname) || GEMINI_TOOL_PATH.test(url.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
   return exact ? url.href : url.origin + url.pathname;
 }
 
@@ -200,7 +202,7 @@ async function operation(scope, p, origin, fn, watched) {
   const adapter = new EventEmitter();
   const step = f => scope.step(p, f);
   const initial = await siteCheck(scope, p, origin, true);
-  const navigation = watched ?? await watchDocument(scope, p, initial);
+  const navigation = watched ?? await watchDocument(scope, p, initial, origin === one ? oneHome : undefined);
   check(initial === navigation.initial, 'PAGE_CHANGED', 'URL_CHANGED');
   if (watched) await navigation.verify();
   adapter.send = async (method, data, timeout = 8000) => {
@@ -439,41 +441,312 @@ export async function geminiIdentity(account) {
   return 'OK';
 }
 
-async function media(scope, dir, slug) {
+export function archiveVerifiedMedia(output, bytes, hintMime = '', seenHashes = new Set()) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  check(buf.length > 0 && buf.length <= 256 * 1024 * 1024, 'INVALID_MEDIA');
+  const format = detectMediaFormat(buf, hintMime);
+  check(format, 'INVALID_MEDIA');
+  const destination = join(output, randomUUID() + '.' + format.ext);
+  const receipt = buildMediaReceipt(destination, buf, format);
+  if (seenHashes.has(receipt.sha256)) return null;
+  writeFileSync(destination, buf, { flag: 'wx' });
+  seenHashes.add(receipt.sha256);
+  return receipt;
+}
+
+async function captureMediaAction(scope, ensureOutput, clickFn, seenHashes, timeoutMs = 30000) {
   const p = scope.page;
-  const inspect = index => scope.step(p, () => p.evaluate(i => {
+  const hasNetwork = typeof p.cdp === 'function' && typeof p.events === 'function';
+  if (hasNetwork) {
+    await scope.step(p, () => p.cdp('Network.enable', {})).catch(() => {});
+    await scope.step(p, () => p.events()).catch(() => []);
+  }
+
+  let downloadResult = null;
+  let downloadSettled = false;
+  const pendingDl = typeof p.waitForEvent === 'function'
+    ? p.waitForEvent('download', { timeout: timeoutMs }).then(
+        dl => { downloadResult = dl; downloadSettled = true; },
+        () => { downloadSettled = true; },
+      )
+    : Promise.resolve();
+  pendingDl.catch(() => {});
+
+  await clickFn();
+
+  const deadline = Date.now() + timeoutMs;
+  const candidates = new Map(); // requestId -> { url, mime, finished }
+  while (Date.now() < deadline) {
+    if (downloadResult) {
+      const output = ensureOutput();
+      plainDirectory(output);
+      const stage = mkdtempSync(join(output, '.ego-'));
+      const source = join(stage, randomUUID());
+      try {
+        await scope.step(p, () => downloadResult.saveAs(source));
+        plainDirectory(stage);
+        await scope.guard(p);
+        const info = lstatSync(source);
+        check(info.isFile() && info.nlink === 1 && info.size > 0 && info.size <= 256 * 1024 * 1024, 'INVALID_MEDIA');
+        const bytes = readFileSync(source);
+        return archiveVerifiedMedia(output, bytes, '', seenHashes);
+      } finally {
+        try { unlinkSync(source); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        rmdirSync(stage);
+      }
+    }
+
+    if (hasNetwork) {
+      const evs = await scope.step(p, () => p.events()).catch(() => []);
+      for (const ev of evs || []) {
+        if (ev.method === 'Network.responseReceived') {
+          const r = ev.params?.response;
+          const mime = String(r?.mimeType || '').toLowerCase();
+          const cd = String(r?.headers?.['content-disposition'] || r?.headers?.['Content-Disposition'] || '');
+          const isMediaMime = /^(?:image\/(?!svg|x-icon|vnd\.microsoft\.icon)|video\/|audio\/)/i.test(mime);
+          const isMediaAttachment = /attachment/i.test(cd) && /\.(?:png|jpe?g|webp|mp4|webm|mp3|wav|m4a|ogg|flac)(?:["'\s;]|$)/i.test(cd);
+          if (r?.status === 200 && (isMediaMime || isMediaAttachment)) {
+            candidates.set(ev.params.requestId, { url: r.url, mime, finished: false });
+          }
+        } else if (ev.method === 'Network.loadingFinished' && candidates.has(ev.params?.requestId)) {
+          candidates.get(ev.params.requestId).finished = true;
+        }
+      }
+
+      for (const [requestId, info] of candidates) {
+        if (!info.finished) continue;
+        candidates.delete(requestId);
+        let buf = null;
+        try {
+          const body = await scope.step(p, () => p.cdp('Network.getResponseBody', { requestId }));
+          if (body?.body) buf = Buffer.from(body.body, body.base64Encoded ? 'base64' : 'utf8');
+        } catch {
+          // fallback to authenticated in-page fetch of the exact signed media URL
+          const fetched = await scope.step(p, () => p.evaluate(async u => {
+            try {
+              const res = await fetch(u, { credentials: 'include' });
+              if (!res.ok) return null;
+              const ab = await res.arrayBuffer();
+              if (!ab.byteLength || ab.byteLength > 64 * 1024 * 1024) return null;
+              const arr = new Uint8Array(ab);
+              let bin = '';
+              for (let i = 0; i < arr.length; i += 0x8000) bin += String.fromCharCode(...arr.subarray(i, i + 0x8000));
+              return { base64: btoa(bin), mime: res.headers.get('content-type') || '' };
+            } catch {
+              return null;
+            }
+          }, info.url)).catch(() => null);
+          if (fetched?.base64) buf = Buffer.from(fetched.base64, 'base64');
+        }
+        if (buf && buf.length > 0 && detectMediaFormat(buf, info.mime)) {
+          return archiveVerifiedMedia(ensureOutput(), buf, info.mime, seenHashes);
+        }
+      }
+    }
+
+    if (downloadSettled && !hasNetwork) break;
+    await new Promise(r => setTimeout(r, 300));
+  }
+  return null;
+}
+
+export async function media(scope, dir, slug) {
+  const p = scope.page;
+  const inspectButtons = index => scope.step(p, () => p.evaluate(i => {
+    const isVisible = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
     const latest = [...document.querySelectorAll('model-response,.response-container,[data-message-author-role=model]')].at(-1);
+    const hasDownloadIcon = el => [...el.querySelectorAll('mat-icon')].some(ic => {
+      const icon = (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase();
+      return icon === 'download' || icon === 'file_download' || icon === 'save_alt';
+    });
     const buttons = [...latest?.querySelectorAll('button,a') || []].filter(b =>
-      b.getClientRects().length && /download|下载|下載/i.test(b.ariaLabel || b.title || b.innerText));
+      isVisible(b) && (/download|下载|下載/i.test((b.ariaLabel || '') + ' ' + (b.title || '') + ' ' + (b.innerText || '')) || hasDownloadIcon(b)));
     if (i < 0) return buttons.length;
     if (!buttons[i]) return false;
     buttons[i].click();
     return true;
   }, index));
-  const count = await inspect(-1);
-  const files = [];
-  if (!count) return files;
-  const output = outputDirectory(join(dir, todayStr(), slug));
+
+  const clickDownloadSubmenuIfOpen = () => scope.step(p, () => p.evaluate(() => {
+    const isVisible = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane a')].filter(isVisible);
+    const hit = items.find(el => /full size|original|原始|原图|原圖|download|下载|下載|mp3|wav|mp4/i.test(
+      (el.ariaLabel || '') + ' ' + (el.innerText || '')
+    ));
+    if (!hit) return false;
+    hit.click();
+    return true;
+  }));
+
+  const count = await inspectButtons(-1);
+  const assets = [];
+  const seenHashes = new Set();
+  let output = null;
+  const ensureOutput = () => {
+    if (!output) output = outputDirectory(join(dir, todayStr(), slug));
+    return output;
+  };
+
   for (let i = 0; i < count; i++) {
-    const path = await capture(scope, output, async () => {
-      await siteCheck(scope, p, gemini);
-      check(await inspect(i), 'DOWNLOAD_UNAVAILABLE');
-    }, 30000, file => {
-      const info = lstatSync(file);
-      check(info.isFile() && info.nlink === 1 && info.size <= 256 * 1024 * 1024, 'INVALID_MEDIA');
-      const bytes = readFileSync(file);
-      const head = bytes.subarray(0, 16).toString('hex');
-      const ext = head.startsWith('89504e470d0a1a0a') ? 'png' : head.startsWith('ffd8ff') ? 'jpg' :
-        /^52494646.{8}57454250/.test(head) ? 'webp' : /^.{8}66747970/.test(head) ? 'mp4' :
-        head.startsWith('1a45dfa3') ? 'webm' : '';
-      check(ext, 'INVALID_MEDIA');
-      const destination = join(output, randomUUID() + '.' + ext);
-      writeFileSync(destination, bytes, { flag: 'wx' });
-      return destination;
-    });
-    files.push(path);
+    try {
+      const receipt = await captureMediaAction(scope, ensureOutput, async () => {
+        await siteCheck(scope, p, gemini);
+        check(await inspectButtons(i), 'DOWNLOAD_UNAVAILABLE');
+        await new Promise(r => setTimeout(r, 250));
+        await clickDownloadSubmenuIfOpen().catch(() => false);
+      }, seenHashes, 35000);
+      if (receipt) assets.push(receipt);
+    } catch (err) {
+      if (err?.status === 'INVALID_MEDIA') throw err;
+    }
   }
-  return files;
+
+  // Step B: Inspect media-card overflow menus ("更多選項" / "More options") for Download items
+  const inspectOverflow = index => scope.step(p, () => p.evaluate(i => {
+    const isVisible = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+    const latest = [...document.querySelectorAll('model-response,.response-container,[data-message-author-role=model]')].at(-1);
+    const hasMoreIcon = el => [...el.querySelectorAll('mat-icon')].some(ic => {
+      const icon = (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase();
+      return icon === 'more_horiz' || icon === 'more_vert';
+    });
+    const buttons = [...latest?.querySelectorAll('button') || []].filter(b => {
+      if (!isVisible(b)) return false;
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (/顯示更多選項|显示更多选项|show more/i.test(aria)) return false;
+      return hasMoreIcon(b) || /more options|更多選項|更多选项/i.test(aria);
+    });
+    if (i < 0) return buttons.length;
+    if (!buttons[i]) return false;
+    buttons[i].click();
+    return true;
+  }, index));
+
+  const findOverlayDownload = clickIt => scope.step(p, () => p.evaluate(doClick => {
+    const isVisible = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane a')].filter(isVisible);
+    const hit = items.find(el => {
+      const hasIcon = [...el.querySelectorAll('mat-icon')].some(ic => {
+        const icon = (ic.getAttribute('data-mat-icon-name') || ic.getAttribute('fonticon') || ic.innerText || '').trim().toLowerCase();
+        return icon === 'download' || icon === 'file_download' || icon === 'save_alt';
+      });
+      if (hasIcon) return true;
+      return /download|下载|下載/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || ''));
+    });
+    if (!hit) return false;
+    if (doClick) hit.click();
+    return true;
+  }, clickIt));
+
+  const overflowCount = assets.length === 0 ? await inspectOverflow(-1) : 0;
+  for (let i = 0; i < overflowCount; i++) {
+    try {
+      await siteCheck(scope, p, gemini);
+      if (!(await inspectOverflow(i))) continue;
+      await new Promise(r => setTimeout(r, 350));
+      const hasDownload = await findOverlayDownload(false);
+      if (!hasDownload) {
+        await scope.step(p, () => p.keyboard.press('Escape')).catch(() => {});
+        await new Promise(r => setTimeout(r, 150));
+        continue;
+      }
+      const receipt = await captureMediaAction(scope, ensureOutput, async () => {
+        await siteCheck(scope, p, gemini);
+        check(await findOverlayDownload(true), 'DOWNLOAD_UNAVAILABLE');
+      }, seenHashes, 35000);
+      if (receipt) assets.push(receipt);
+    } catch (err) {
+      if (err?.status === 'INVALID_MEDIA') throw err;
+      await scope.step(p, () => p.keyboard.press('Escape')).catch(() => {});
+    }
+  }
+
+  // Direct fallback/complement capture for <audio>, <video>, and generated <img> elements
+  const directSources = await scope.step(p, () => p.evaluate(() => {
+    const isVisible = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+    const latest = [...document.querySelectorAll('model-response,.response-container,[data-message-author-role=model]')].at(-1);
+    if (!latest) return [];
+    const results = [];
+    const seen = new Set();
+    const push = (kind, src, mime = '') => {
+      if (!src || seen.has(src)) return;
+      if (!/^(?:blob:|data:|https:\/\/)/i.test(src)) return;
+      seen.add(src);
+      results.push({ kind, src, mime });
+    };
+    for (const el of latest.querySelectorAll('audio, video')) {
+      const src = el.currentSrc || el.getAttribute('src') || el.querySelector('source')?.getAttribute('src') || '';
+      const mime = el.querySelector('source')?.getAttribute('type') || (el.tagName === 'AUDIO' ? 'audio/' : 'video/');
+      push(el.tagName.toLowerCase(), src, mime);
+    }
+    for (const img of latest.querySelectorAll('img')) {
+      if (!isVisible(img)) continue;
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      if (!src || src.startsWith('data:image/svg')) continue;
+      const r = img.getBoundingClientRect();
+      if ((img.naturalWidth >= 128 && img.naturalHeight >= 128) || (r.width >= 128 && r.height >= 128)) {
+        push('image', src, 'image/');
+      }
+    }
+    return results;
+  }));
+
+  const needDirect = assets.length === 0
+    ? directSources
+    : directSources.filter(s => s.kind === 'audio' || s.kind === 'video');
+
+  for (const item of needDirect) {
+    await siteCheck(scope, p, gemini);
+    const fetched = await scope.step(p, () => p.evaluate(async ({ src }) => {
+      try {
+        const res = await fetch(src, { credentials: 'include' });
+        if (!res.ok) return null;
+        const mime = res.headers.get('content-type') || '';
+        const buf = await res.arrayBuffer();
+        if (!buf.byteLength || buf.byteLength > 64 * 1024 * 1024) return null;
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        return { base64: btoa(binary), mime };
+      } catch {
+        return null;
+      }
+    }, { src: item.src }));
+    if (!fetched?.base64) continue;
+    const bytes = Buffer.from(fetched.base64, 'base64');
+    const hint = fetched.mime || item.mime || '';
+    const format = detectMediaFormat(bytes, hint);
+    if (!format) continue;
+    const receipt = archiveVerifiedMedia(ensureOutput(), bytes, hint, seenHashes);
+    if (receipt) assets.push(receipt);
+  }
+
+  return assets;
 }
 
 async function web(scope, request, receipt) {
@@ -481,9 +754,13 @@ async function web(scope, request, receipt) {
   const p = scope.page;
   const account = binding();
   let chat;
+  let allowingToolRoute = false;
   const step = async fn => {
     const current = await siteCheck(scope, p, gemini, true);
-    if (chat && !receipt.submitted) check(current === chat.initial, 'PAGE_CHANGED', 'URL_CHANGED');
+    if (chat && !receipt.submitted && current !== chat.initial) {
+      const parsed = new URL(current);
+      check(allowingToolRoute && GEMINI_TOOL_PATH.test(parsed.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
+    }
     return scope.step(p, fn);
   };
   const evaluate = (fn, value) => step(() => p.evaluate(fn, value));
@@ -527,7 +804,47 @@ async function web(scope, request, receipt) {
       await Promise.all([chat.verify(), proof.finalCheck()]);
       check(proof.valid() && Date.now() - verified <= 2500 && binding() === account, 'ULTRA_UNCONFIRMED');
       receipt.submitted = true;
-      return p.evaluate(code);
+      const sent = await p.evaluate(code);
+      if (sent === true && proof) {
+        const activeProof = proof;
+        proof = null;
+        await activeProof.close();
+      }
+      return sent;
+    },
+    async withToolSelection(fn) {
+      allowingToolRoute = true;
+      try {
+        const res = await fn();
+        if (chat && !receipt.submitted) {
+          const current = await siteCheck(scope, p, gemini, true);
+          if (current !== chat.initial) {
+            const parsed = new URL(current);
+            check(GEMINI_TOOL_PATH.test(parsed.pathname), 'PAGE_CHANGED', 'URL_CHANGED');
+            const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
+            const root = frameTree?.frame;
+            check(root?.id === chat.fence.root && root?.loaderId === chat.fence.loader && root?.url === current,
+              'PAGE_CHANGED', 'LOADER_CHANGED');
+            const prior = await scope.step(p, () => p.events());
+            for (const ev of prior || []) {
+              const params = ev?.params ?? ev;
+              const fid = params?.frame?.id ?? params?.frameId;
+              if (fid !== root.id) continue;
+              if (ev.method === 'Page.frameStartedLoading') continue;
+              if (ev.method === 'Page.navigatedWithinDocument') {
+                check(params?.url === current || params?.url === chat.initial, 'PAGE_CHANGED', 'NAVIGATION_COMMITTED');
+                continue;
+              }
+              check(!/^Page\.(frameScheduledNavigation|frameRequestedNavigation|frameStartedNavigating|frameNavigated|documentOpened|frameDetached)$/.test(ev.method),
+                'PAGE_CHANGED', 'NAVIGATION_COMMITTED');
+            }
+            chat = await watchDocument(scope, p, current);
+          }
+        }
+        return res;
+      } finally {
+        allowingToolRoute = false;
+      }
     },
     media: (config, slug) => media(scope, config.mediaArchiveDir, slug),
   };
@@ -539,6 +856,13 @@ async function web(scope, request, receipt) {
   check(href.replace(/\/$/, '') === url.replace(/\/$/, ''), 'CHAT_UNAVAILABLE');
   if (action === 'ask') {
     await scope.step(p, () => p.cdp('Page.enable', {}));
+    const hasEmptyChild = node => (node?.childFrames || []).some(c => c?.frame?.url === '' || hasEmptyChild(c));
+    const settleDeadline = Date.now() + 3000;
+    while (Date.now() < settleDeadline) {
+      const { frameTree } = await scope.step(p, () => p.cdp('Page.getFrameTree', {}));
+      if (!hasEmptyChild(frameTree)) break;
+      await new Promise(r => setTimeout(r, 250));
+    }
     const initial = await siteCheck(scope, p, gemini, true);
     const current = new URL(initial);
     check(current.origin + current.pathname === href, 'PAGE_CHANGED', 'URL_CHANGED');
@@ -550,8 +874,11 @@ async function web(scope, request, receipt) {
     mediaArchiveDir: cfg.mediaArchiveDir, defaultModel: cfg.chrome.defaultModel };
   if (action === 'status' || action === 'open') {
     if (action === 'open' && status === 'OK' && (args.model || !args.chatUrl)) {
-      const { availableOptions, ...model } = await ensureModelSelected(cdp, args.model || cfg.chrome.defaultModel);
+      const { availableOptions, ...model } = await ensureModelSelected(cdp, args.model || cfg.chrome.defaultModel, { strict: Boolean(args.model) });
       data.modelResult = model;
+      if (model.ok === false) {
+        return { ...data, ok: false, status: model.status || 'MODEL_MISMATCH', submitted: false, message: model.message };
+      }
     }
     return { ...data, ok: status === 'OK', status: status === 'OK' ? 'READY' : status, submitted: false };
   }
@@ -559,7 +886,7 @@ async function web(scope, request, receipt) {
   check(status === 'OK', status);
   await cdp.verify();
   const result = await askGeminiWeb(args, { ...request, cdp });
-  if (result.ok) await proof.close();
+  if (result.ok && proof) await proof.close();
   if (result.url) result.url = await siteCheck(scope, p, gemini);
   if (result.href) result.href = await siteCheck(scope, p, gemini);
   return { ...result, submitted: result.submitted ?? receipt.submitted };

@@ -298,7 +298,8 @@ test('MCP stdio handshake exposes 8 existing tools plus Flow and gemini_web_stat
             askProps.gitDiff &&
             askProps.returnMode &&
             askProps.autoContinue &&
-            askProps.chatUrl,
+            askProps.chatUrl &&
+            askProps.tool,
         );
         const statusObj = JSON.parse(lines[2].result.content[0].text);
         assert.equal(statusObj.debugPort, 9334);
