@@ -182,14 +182,28 @@ export async function routeGemini(operation, args = {}, cfg = loadConfig(), opti
   // An old storage template may still specify chrome. Require per-call opt-in.
   const target = !Object.hasOwn(cfg, 'target') || cfg.target === 'chrome' ? 'ego' : cfg.target;
   const selected = args.target === undefined ? (operation === 'read_active' ? 'desktop' : target) : args.target;
-  if (operation === 'read_active' && selected !== 'desktop') return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
   if (!['desktop', 'chrome', 'ego'].includes(selected)) return { ok: false, status: 'INVALID_TARGET', submitted: false };
+  if (operation === 'read_active' && !['desktop', 'ego'].includes(selected)) return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
+  if (args.interactionMode !== undefined && (typeof args.interactionMode !== 'string' || !['chat', 'task'].includes(args.interactionMode))) {
+    return {
+      ok: false,
+      status: 'INVALID_INTERACTION_MODE',
+      submitted: false,
+      requestedInteractionMode: args.interactionMode,
+      supportedInteractionModes: ['chat', 'task'],
+      message: `不支持的 interactionMode 参数「${String(args.interactionMode)}」，仅支持：chat, task。`,
+    };
+  }
   if (selected !== 'desktop') {
     if (args.skill !== undefined) return { ok: false, status: 'DESKTOP_SKILL_ONLY', submitted: false };
-    if (args.waitForCompletion === false || args.turnId !== undefined) return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
+    if (args.turnId !== undefined) return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
+    if (args.waitForCompletion === false && selected !== 'ego') return { ok: false, status: 'DESKTOP_ONLY', submitted: false };
     if (selected === 'ego') {
       const { runEgo } = await import('./ego.mjs');
       return runEgo('gemini', operation, args, cfg, options.ego);
+    }
+    if (args.interactionMode !== undefined) {
+      return { ok: false, status: 'INTERACTION_MODE_EGO_ONLY', submitted: false, message: 'interactionMode 仅支持 target="ego"。' };
     }
     const result = await (options.chrome || chrome)[operation](args);
     return {
@@ -485,7 +499,7 @@ async function runDesktop(operation, args, cfg, {
     check(args.waitForCompletion === undefined || (ask && typeof args.waitForCompletion === 'boolean'), 'DESKTOP_UNSUPPORTED_OPTION');
     check(args.turnId === undefined || (read && typeof args.turnId === 'string' && /^[a-f0-9]{64}$/.test(args.turnId)), 'INVALID_TURN_ID');
     if (read) check(Object.keys(args).every((key) => ['target', 'turnId', 'timeoutSeconds', 'title', 'project'].includes(key)), 'DESKTOP_UNSUPPORTED_OPTION');
-    check(args.chatUrl === undefined && args.url === undefined && !(ask && args.newChat === false)
+    check(args.chatUrl === undefined && args.url === undefined && args.interactionMode === undefined && !(ask && args.newChat === false)
       && !args.downloadMedia && args.taskType !== 'media' && (ask || args.skill === undefined), 'DESKTOP_UNSUPPORTED_OPTION');
     const model = args.model ?? cfg.desktop?.defaultModel ?? '';
     const skill = args.skill ?? '';

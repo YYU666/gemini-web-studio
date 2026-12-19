@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -9,7 +9,7 @@ import { briefSummary, extractStructuredBrief, hasBriefSections, omitOutOfScopeS
 import { buildPromptWithContext } from './context.mjs';
 
 export { extractStructuredBrief } from './brief.mjs';
-export { buildPromptWithContext } from './context.mjs';
+export { buildPromptWithContext, scanOutboundSecrets, assertNoOutboundSecrets } from './context.mjs';
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 let runtime = {};
@@ -443,7 +443,7 @@ function parseUrl(value) {
   }
 }
 
-function geminiChatUrl(value) {
+export function geminiChatUrl(value) {
   const url = parseUrl(value);
   return url?.origin === GEMINI_ORIGIN && CHAT_PATH.test(url.pathname)
     ? url.origin + url.pathname.replace(/\/$/, '')
@@ -2283,8 +2283,12 @@ export async function askGeminiWeb(args = {}, task) {
       }
 
       const beforeState = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
-      const prevCount = Number(beforeState?.count || 0);
-      const prevText = String(beforeState?.text || '');
+      const beforeUrl = (await cdp.evalJs('location.href', { awaitPromise: false })) || state.href;
+      const beforeCount = Number(beforeState?.count || 0);
+      const beforeMediaCount = Number(beforeState?.mediaCount || 0);
+      const beforeText = String(beforeState?.text || '');
+      const beforeDigest = createHash('sha256').update(beforeText).digest('hex');
+      const beforeChatUrl = geminiChatUrl(beforeUrl) || geminiChatUrl(state.href);
 
       const focused = await cdp.evalJs(
         `(() => {
@@ -2361,6 +2365,100 @@ export async function askGeminiWeb(args = {}, task) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
       }
 
+      if (task && args.waitForCompletion === false) {
+        const defaultTimeoutSec = toolSpec && ['video', 'music', 'deep_research'].includes(toolSpec.id) ? 360 : 180;
+        const maxTimeoutMs = Math.min(Math.max(Number(args.timeoutSeconds || defaultTimeoutSec), 15), 600) * 1000;
+        const confirmBudgetMs = Math.min(Math.max(Number(task.confirmTimeoutMs || 15000), 100), maxTimeoutMs);
+        const pollMs = Math.min(Math.max(Number(task.pollIntervalMs || 450), 10), 2000);
+        const confirmDeadline = Date.now() + confirmBudgetMs;
+        let sawActivity = false;
+        let confirmedChatUrl = beforeChatUrl;
+        let latestHref = beforeUrl;
+        let isGeneratingNow = false;
+
+        while (Date.now() < confirmDeadline) {
+          await sleep(pollMs);
+          const cur = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
+          latestHref = (await cdp.evalJs('location.href', { awaitPromise: false })) || latestHref;
+          const afterChatUrl = geminiChatUrl(latestHref);
+          confirmedChatUrl = afterChatUrl;
+          const afterCount = Number(cur?.count || 0);
+          const afterMediaCount = Number(cur?.mediaCount || 0);
+          const afterText = String(cur?.text || '');
+          const afterDigest = createHash('sha256').update(afterText).digest('hex');
+          isGeneratingNow = Boolean(cur?.isGenerating || cur?.mediaLoading);
+          const hasCountDelta = afterCount > beforeCount;
+          const hasMediaDelta = afterMediaCount > beforeMediaCount;
+          const hasTextDelta = Boolean(afterText) && (afterText !== beforeText || afterDigest !== beforeDigest);
+          const hasChatUrlDelta = Boolean(afterChatUrl && afterChatUrl !== beforeChatUrl);
+          if (
+            isGeneratingNow ||
+            hasCountDelta ||
+            hasMediaDelta ||
+            hasTextDelta ||
+            hasChatUrlDelta
+          ) {
+            sawActivity = true;
+          }
+          if (sawActivity && confirmedChatUrl) break;
+        }
+
+        if (!sawActivity) {
+          if (await cdp.evalJs(FIND_BREAK_REMINDER_JS)) return breakReminderResult(latestHref, true);
+          return {
+            ok: false,
+            status: 'SUBMISSION_UNCONFIRMED',
+            submitted: false,
+            submission: 'unknown',
+            complete: false,
+            url: latestHref,
+            chatUrl: confirmedChatUrl || null,
+            actualModel: modelInfo.actualModel,
+            requestedModel: modelInfo.requestedModel,
+            ...(toolInfo?.tool ? { tool: toolInfo.tool } : {}),
+            ...(task?.interactionMode ? { interactionMode: task.interactionMode } : {}),
+            message: '已触发发送但未在限定时间内观测到本轮新增增量证据，已拒绝确认提交。',
+          };
+        }
+
+        if (!confirmedChatUrl) {
+          return {
+            ok: false,
+            status: 'CHAT_URL_UNAVAILABLE',
+            submitted: true,
+            submission: 'confirmed',
+            doNotResend: true,
+            complete: false,
+            generating: isGeneratingNow,
+            url: latestHref,
+            chatUrl: null,
+            actualModel: modelInfo.actualModel,
+            requestedModel: modelInfo.requestedModel,
+            ...(toolInfo?.tool ? { tool: toolInfo.tool } : {}),
+            ...(task?.interactionMode ? { interactionMode: task.interactionMode } : {}),
+            contextMeta: compactContextMeta(contextMeta, returnMode),
+            message: '已确认本轮提交并检测到生成活动，但确认窗口内未能获取可续查的对话链接（仍停留在裸 /app），无法自动续查，禁止重复发送。',
+          };
+        }
+
+        return {
+          ok: true,
+          status: 'PENDING',
+          submitted: true,
+          submission: 'confirmed',
+          complete: false,
+          generating: isGeneratingNow,
+          url: confirmedChatUrl,
+          chatUrl: confirmedChatUrl,
+          actualModel: modelInfo.actualModel,
+          requestedModel: modelInfo.requestedModel,
+          ...(toolInfo?.tool ? { tool: toolInfo.tool } : {}),
+          ...(task?.interactionMode ? { interactionMode: task.interactionMode } : {}),
+          contextMeta: compactContextMeta(contextMeta, returnMode),
+          message: '已确认发送并获取对话链接，请使用 gemini_web_read_active(target="ego", chatUrl=...) 续查，禁止重发。',
+        };
+      }
+
       const isMediaGeneration = Boolean(
         (toolSpec && ['image', 'video', 'music'].includes(toolSpec.id)) ||
         args.downloadMedia ||
@@ -2380,7 +2478,13 @@ export async function askGeminiWeb(args = {}, task) {
         await sleep(1200);
         const cur = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
         const mediaCountNow = Number(cur?.mediaCount || 0);
-        if (cur?.count > prevCount || (cur?.text && cur.text !== prevText) || mediaCountNow > 0) {
+        const textCur = String(cur?.text || '');
+        const digestCur = createHash('sha256').update(textCur).digest('hex');
+        if (
+          cur?.count > beforeCount ||
+          (textCur && (textCur !== beforeText || digestCur !== beforeDigest)) ||
+          mediaCountNow > beforeMediaCount
+        ) {
           sawNewTurn = true;
         }
         if (!sawNewTurn) continue;
@@ -2499,6 +2603,197 @@ export async function askGeminiWeb(args = {}, task) {
       cdp.close();
     }
   });
+}
+
+export async function readGeminiWebActive(args = {}, task) {
+  if (!task?.cdp) {
+    return { ok: false, status: 'EGO_UNAVAILABLE', submitted: false, submission: 'read_only' };
+  }
+  const expectedChatUrl = geminiChatUrl(args.chatUrl ?? task.url);
+  if (!expectedChatUrl) {
+    return {
+      ok: false,
+      status: 'INVALID_CHAT_URL',
+      submitted: false,
+      submission: 'read_only',
+      message: 'ego 续查必须提供有效的 Gemini 对话链接（chatUrl）。',
+    };
+  }
+  const returnMode = ['full', 'summary', 'path_only'].includes(args.returnMode)
+    ? args.returnMode
+    : 'summary';
+  const cfg = task.cfg ?? loadConfig();
+  const cdp = task.cdp;
+
+  let state = await inspectGeminiState(cdp);
+  if (state?.hasInput && !state?.currentModel) {
+    state = (await waitForGeminiReady(cdp, 3000)) || state;
+  }
+  if (state?.status === 'AUTH_REQUIRED' || state?.status === 'VERIFICATION_REQUIRED') {
+    return {
+      ok: false,
+      status: state.status,
+      submitted: false,
+      submission: 'read_only',
+      href: state.href,
+      chatUrl: expectedChatUrl,
+    };
+  }
+  if (state?.status === 'BREAK_REMINDER') {
+    return { ...breakReminderResult(state.href, false), submission: 'read_only', chatUrl: expectedChatUrl };
+  }
+  if (geminiChatUrl(state?.href) !== expectedChatUrl) {
+    return { ...chatUnavailable(expectedChatUrl), submitted: false, submission: 'read_only', chatUrl: expectedChatUrl };
+  }
+
+  const hydrationMs = Math.min(
+    Math.max(Number(task.hydrationWaitMs ?? Math.min(Number(args.timeoutSeconds || 5) * 1000, 5000)), 0),
+    15000,
+  );
+  const stabilityMs = Math.min(Math.max(Number(task.stabilityWaitMs ?? 450), 0), 3000);
+  const pollMs = Math.min(Math.max(Number(task.pollIntervalMs ?? 350), 10), 1500);
+  const hydrationDeadline = Date.now() + hydrationMs;
+
+  let cur = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
+  while (
+    Date.now() < hydrationDeadline &&
+    !cur?.isGenerating &&
+    !cur?.mediaLoading &&
+    Number(cur?.count || 0) === 0
+  ) {
+    await sleep(pollMs);
+    cur = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
+  }
+
+  const finalHref = await cdp.evalJs('location.href', { awaitPromise: false });
+  if (geminiChatUrl(finalHref) !== expectedChatUrl) {
+    return { ...chatUnavailable(expectedChatUrl), submitted: false, submission: 'read_only', chatUrl: expectedChatUrl };
+  }
+
+  const makeGenerating = (snapshot) => ({
+    ok: true,
+    status: 'GENERATING',
+    complete: false,
+    submitted: false,
+    submission: 'read_only',
+    url: expectedChatUrl,
+    chatUrl: expectedChatUrl,
+    actualModel: state?.currentModel || null,
+    responseLength: String(snapshot?.text || '').trim().length,
+    mediaCount: Number(snapshot?.mediaCount || 0),
+    message: 'Gemini 仍在生成回复，请稍后继续使用 gemini_web_read_active 续查，禁止重发。',
+  });
+
+  if (cur?.isGenerating || cur?.mediaLoading) {
+    return makeGenerating(cur);
+  }
+
+  let latestText = String(cur?.text || '').trim();
+  const mediaCountNow = Number(cur?.mediaCount || 0);
+  if (!latestText && mediaCountNow === 0) {
+    const hasPendingUserTurn = await cdp.evalJs(
+      `(() => {
+        const hasUserTurn = Boolean(document.querySelector('user-query, .user-query-container, [data-message-author-role="user"]'));
+        const hasProgress = Array.from(document.querySelectorAll('[aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading-indicator'))
+          .some((el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+          });
+        return hasUserTurn || hasProgress;
+      })()`,
+      { awaitPromise: false },
+    );
+    if (hasPendingUserTurn) return makeGenerating(cur);
+    return {
+      ok: false,
+      status: 'NO_ACTIVE_TURN',
+      complete: false,
+      submitted: false,
+      submission: 'read_only',
+      url: expectedChatUrl,
+      chatUrl: expectedChatUrl,
+      actualModel: state?.currentModel || null,
+      message: '该对话中未检测到有效模型回复。',
+    };
+  }
+
+  if (stabilityMs > 0) {
+    await sleep(stabilityMs);
+    const cur2 = await cdp.evalJs(EXTRACT_RESPONSE_JS, { awaitPromise: false });
+    if (
+      cur2?.isGenerating ||
+      cur2?.mediaLoading ||
+      String(cur2?.text || '').trim() !== latestText ||
+      Number(cur2?.mediaCount || 0) !== mediaCountNow
+    ) {
+      return makeGenerating(cur2);
+    }
+  }
+
+  const hasContinueBtn = Boolean(await cdp.evalJs(`Boolean(${FIND_CONTINUE_BUTTON_JS})`, { awaitPromise: false }));
+  const complete = !hasContinueBtn;
+  if (!latestText && mediaCountNow > 0) {
+    latestText = '(已生成媒体文件，详见归档素材清单)';
+  }
+
+  const slug = slugifyTopic(args.title || 'gemini-web');
+  let rawMedia = [];
+  if (args.downloadMedia || args.taskType === 'media') {
+    rawMedia = await cdp.media(cfg, slug);
+  }
+  const mediaAssets = (Array.isArray(rawMedia) ? rawMedia : [])
+    .filter((item) => item && typeof item === 'object' && typeof item.path === 'string');
+  const mediaFiles = (Array.isArray(rawMedia) ? rawMedia : [])
+    .map((item) => (typeof item === 'string' ? item : item?.path))
+    .filter(Boolean);
+
+  const shouldSave = returnMode !== 'full' || args.saveNote !== false;
+  let savedNotePath = null;
+  let archive = { status: 'disabled' };
+  if (shouldSave) {
+    try {
+      const { notePath, ...destination } = saveMarkdownNote(cfg, {
+        title: args.title || 'Gemini Web',
+        project: args.project,
+        taskType: args.taskType || '问答/调研',
+        url: expectedChatUrl,
+        model: state?.currentModel || null,
+        prompt: '',
+        responseText: latestText,
+        mediaFiles,
+        mediaAssets,
+        complete,
+      });
+      savedNotePath = notePath;
+      archive = { status: 'saved', ...destination };
+    } catch (error) {
+      archive = { status: 'failed', reason: error.code || error.message, complete };
+    }
+  }
+
+  const result = formatReturnPayload({
+    returnMode,
+    maxReturnChars: args.maxReturnChars,
+    savedNotePath,
+    archive,
+    url: expectedChatUrl,
+    actualModel: state?.currentModel || null,
+    responseText: latestText,
+    mediaFiles,
+    mediaAssets,
+    complete,
+    responseFormat: args.responseFormat,
+    taskType: args.taskType,
+  });
+
+  return {
+    ...result,
+    complete,
+    chatUrl: expectedChatUrl,
+    submitted: false,
+    submission: 'read_only',
+  };
 }
 
 export async function closeGeminiChrome() {

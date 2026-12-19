@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { lstatSync, mkdtempSync, readFileSync, unlinkSync, rmdirSync, writeFileSync } from 'node:fs';
-import { askGeminiWeb, ensureModelSelected, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
+import { askGeminiWeb, ensureModelSelected, geminiChatUrl, readGeminiWebActive, waitForGeminiReady, inspectGeminiState } from './chrome-cdp.mjs';
 import { buildMediaReceipt, detectMediaFormat, resolveNotesDir, todayStr } from './archive.mjs';
 import { check, FLOW, flowProject, pageDiagnostic, pageOperation, plainDirectory, publicPageResult } from './flow-browser.mjs';
 import { flowUI, onePlan } from './flow-ui.mjs';
@@ -749,8 +749,232 @@ export async function media(scope, dir, slug) {
   return assets;
 }
 
+const INTERACTION_MODES = Object.freeze(['chat', 'task']);
+
+export function normalizeInteractionMode(rawMode) {
+  if (rawMode === undefined || rawMode === null) return null;
+  if (typeof rawMode !== 'string') return { invalid: true, requested: rawMode };
+  const normalized = rawMode.trim().toLowerCase();
+  if (INTERACTION_MODES.includes(normalized)) {
+    return { mode: normalized, requested: rawMode };
+  }
+  return { invalid: true, requested: rawMode };
+}
+
+function interactionModeError(status, message, details = {}) {
+  return Object.assign(new Error(message), {
+    name: 'InteractionModeError',
+    status,
+    submitted: false,
+    ...details,
+  });
+}
+
+// Live DOM verified on logged-in Gemini web (ego-browser):
+// <chat-spark-toggle> -> <gem-segmented-button-row role="group"> ->
+//   <gem-segmented-button class="... gem-segmented-button-selected" data-value="0|40">
+//     <button class="mat-ripple gem-segmented-button-action" aria-pressed="true|false">
+//       <span class="gem-segmented-button-content"><span class="gds-body-m">對話|任務</span></span>
+//     </button>
+//   </gem-segmented-button>
+export async function ensureInteractionModeSelected(
+  cdp,
+  requestedMode,
+  { retryWaitMs = 200, maxVerifyAttempts = 8 } = {},
+) {
+  const spec = normalizeInteractionMode(requestedMode);
+  if (!spec) return { ok: true, selected: false, actualMode: null, switched: false, verified: false };
+  if (spec.invalid) {
+    throw interactionModeError(
+      'INVALID_INTERACTION_MODE',
+      `不支持的 interactionMode 参数「${String(spec.requested)}」，仅支持：${INTERACTION_MODES.join(', ')}。`,
+      { requestedMode: spec.requested, actualMode: null, availableModes: [] },
+    );
+  }
+
+  const targetMode = spec.mode;
+  const evalFn = (fn, value) => {
+    if (typeof cdp.evaluateValue === 'function') return cdp.evaluateValue(fn, value);
+    return cdp.evalJs(`(${fn.toString()})(${JSON.stringify(value)})`, { awaitPromise: false });
+  };
+
+  const inspectAndMaybeClick = (action) => evalFn(({ mode, doClick }) => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+
+    const classify = (text, aria) => {
+      const candidates = [text, aria]
+        .map((s) => String(s || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      for (const label of candidates) {
+        if (/^(?:chat|對話|对话|聊天)$/i.test(label)) return 'chat';
+        if (/^(?:task|tasks|任務|任务)$/i.test(label)) return 'task';
+      }
+      return null;
+    };
+
+    const containerSelectors = [
+      'chat-spark-toggle',
+      '.input-area-container gem-segmented-button-row[role="group"]',
+      'input-container gem-segmented-button-row[role="group"]',
+      'input-area-v2 gem-segmented-button-row[role="group"]',
+    ];
+
+    let container = null;
+    for (const sel of containerSelectors) {
+      const candidate = document.querySelector(sel);
+      if (isVisible(candidate)) {
+        container = candidate;
+        break;
+      }
+    }
+
+    if (!container) {
+      return { foundContainer: false, options: [], availableModes: [], currentMode: null, clicked: false };
+    }
+
+    const segHosts = Array.from(container.querySelectorAll('gem-segmented-button')).filter(isVisible);
+    const items = [];
+    if (segHosts.length > 0) {
+      for (const host of segHosts) {
+        const btn = host.querySelector('button.gem-segmented-button-action, button') || host;
+        if (!isVisible(btn)) continue;
+        items.push({ host, btn });
+      }
+    } else {
+      for (const btn of Array.from(container.querySelectorAll('button[aria-pressed], [role="tab"], [role="radio"], button')).filter(isVisible)) {
+        items.push({ host: btn.closest('gem-segmented-button') || btn, btn });
+      }
+    }
+
+    const options = [];
+    let targetBtn = null;
+    for (const { host, btn } of items) {
+      const text = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = (btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const detected = classify(text, aria);
+      if (!detected) continue;
+
+      const ariaPressed = btn.getAttribute('aria-pressed');
+      const ariaSelected = btn.getAttribute('aria-selected');
+      const ariaChecked = btn.getAttribute('aria-checked');
+      let selected = false;
+      if (ariaPressed !== null) {
+        selected = ariaPressed === 'true';
+      } else if (ariaSelected !== null) {
+        selected = ariaSelected === 'true';
+      } else if (ariaChecked !== null) {
+        selected = ariaChecked === 'true';
+      } else {
+        selected = Boolean(host.classList?.contains('gem-segmented-button-selected'));
+      }
+
+      const disabled = Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
+      const dataValue = host.getAttribute('data-value') ?? btn.getAttribute('data-value') ?? null;
+      options.push({ mode: detected, label: text || aria, selected, disabled, dataValue });
+      if (detected === mode && !targetBtn) targetBtn = btn;
+    }
+
+    const availableModes = [...new Set(options.map((o) => o.mode))];
+    const selectedModes = [...new Set(options.filter((o) => o.selected).map((o) => o.mode))];
+    const currentMode = selectedModes.length === 1 ? selectedModes[0] : null;
+    const ambiguous = selectedModes.length > 1;
+
+    let clicked = false;
+    if (doClick && targetBtn && !targetBtn.disabled && targetBtn.getAttribute('aria-disabled') !== 'true') {
+      targetBtn.click();
+      clicked = true;
+    }
+
+    return { foundContainer: true, options, availableModes, currentMode, ambiguous, clicked };
+  }, action);
+
+  const initial = await inspectAndMaybeClick({ mode: targetMode, doClick: false });
+  const targetOpt = initial?.options?.find((o) => o.mode === targetMode);
+  if (!initial?.foundContainer || !targetOpt) {
+    throw interactionModeError(
+      'INTERACTION_MODE_NOT_FOUND',
+      `未在当前 Gemini 页面找到「${targetMode}」交互模式切换控件（当前可用：${initial?.availableModes?.join(', ') || '无'}），已中止发送。`,
+      {
+        requestedMode: targetMode,
+        actualMode: initial?.currentMode ?? null,
+        availableModes: initial?.availableModes || [],
+      },
+    );
+  }
+  if (targetOpt.disabled) {
+    throw interactionModeError(
+      'INTERACTION_MODE_MISMATCH',
+      `当前页面的「${targetMode}」交互模式控件处于禁用状态，已中止发送。`,
+      {
+        requestedMode: targetMode,
+        actualMode: initial.currentMode ?? null,
+        availableModes: initial.availableModes || [],
+      },
+    );
+  }
+  if (!initial.ambiguous && initial.currentMode === targetMode && targetOpt.selected) {
+    return {
+      ok: true,
+      status: 'OK',
+      requestedMode: targetMode,
+      actualMode: targetMode,
+      availableModes: initial.availableModes,
+      switched: false,
+      verified: true,
+    };
+  }
+
+  const clickedState = await inspectAndMaybeClick({ mode: targetMode, doClick: true });
+  if (!clickedState?.clicked) {
+    throw interactionModeError(
+      'INTERACTION_MODE_MISMATCH',
+      `未能点击「${targetMode}」交互模式切换控件，已中止发送。`,
+      {
+        requestedMode: targetMode,
+        actualMode: clickedState?.currentMode ?? null,
+        availableModes: clickedState?.availableModes || [],
+      },
+    );
+  }
+
+  let lastState = clickedState;
+  const attempts = Math.max(1, Number(maxVerifyAttempts) || 1);
+  for (let i = 0; i < attempts; i++) {
+    if (retryWaitMs > 0) await new Promise((r) => setTimeout(r, retryWaitMs));
+    lastState = await inspectAndMaybeClick({ mode: targetMode, doClick: false });
+    const afterOpt = lastState?.options?.find((o) => o.mode === targetMode);
+    if (lastState?.foundContainer && !lastState.ambiguous && lastState.currentMode === targetMode && afterOpt?.selected) {
+      return {
+        ok: true,
+        status: 'OK',
+        requestedMode: targetMode,
+        actualMode: targetMode,
+        availableModes: lastState.availableModes,
+        switched: true,
+        verified: true,
+      };
+    }
+  }
+
+  throw interactionModeError(
+    'INTERACTION_MODE_MISMATCH',
+    `切换至「${targetMode}」交互模式后复核未生效（当前状态：${lastState?.currentMode || '未知'}），已中止发送。`,
+    {
+      requestedMode: targetMode,
+      actualMode: lastState?.currentMode ?? null,
+      availableModes: lastState?.availableModes || [],
+    },
+  );
+}
+
 async function web(scope, request, receipt) {
   const { cfg, args, action, url } = request;
+  const readOnlyAction = action === 'read_active';
   const p = scope.page;
   const account = binding();
   let chat;
@@ -771,11 +995,13 @@ async function web(scope, request, receipt) {
     evalJs: code => code === 'location.href' ? siteCheck(scope, p, gemini) : step(() => p.evaluate(code)),
     evaluateValue: evaluate,
     async send(method, event) {
+      check(!readOnlyAction, 'READ_ONLY_VIOLATION');
       if (method === 'Input.insertText') return step(() => p.keyboard.insertText(event.text));
       check(method === 'Input.dispatchKeyEvent' && event.key === 'Escape');
       if (event.type === 'keyDown') await step(() => p.keyboard.press('Escape'));
     },
     async upload({ x, y }, files) {
+      check(!readOnlyAction, 'READ_ONLY_VIOLATION');
       await this.verify();
       const pending = p.waitForFileChooser({ timeout: 9000 });
       pending.catch(() => {});
@@ -792,6 +1018,7 @@ async function web(scope, request, receipt) {
       return proof.verify();
     },
     async sendPrompt(expected, code) {
+      check(!readOnlyAction, 'READ_ONLY_VIOLATION');
       const verified = await this.verify();
       const current = await inspectGeminiState(this);
       check(current.status === 'READY', current.status);
@@ -882,14 +1109,74 @@ async function web(scope, request, receipt) {
     }
     return { ...data, ok: status === 'OK', status: status === 'OK' ? 'READY' : status, submitted: false };
   }
+  if (action === 'read_active') {
+    if (status !== 'OK') {
+      return { ...data, ok: false, status, submitted: false, submission: 'read_only' };
+    }
+    const readResult = await readGeminiWebActive(args, { ...request, cdp });
+    if (readResult.url) readResult.url = await siteCheck(scope, p, gemini);
+    if (readResult.href) readResult.href = await siteCheck(scope, p, gemini);
+    if (readResult.url && geminiChatUrl(readResult.url)) {
+      readResult.chatUrl = geminiChatUrl(readResult.url);
+    }
+    return { ...readResult, submitted: false, submission: 'read_only' };
+  }
   check(action === 'ask', 'INVALID_ARGUMENT');
   check(status === 'OK', status);
   await cdp.verify();
-  const result = await askGeminiWeb(args, { ...request, cdp });
-  if (result.ok && proof) await proof.close();
+  let interactionMode;
+  if (args.interactionMode !== undefined) {
+    try {
+      const modeResult = await ensureInteractionModeSelected(cdp, args.interactionMode);
+      interactionMode = modeResult.actualMode;
+    } catch (modeErr) {
+      if (proof) {
+        const activeProof = proof;
+        proof = null;
+        await activeProof.close().catch(() => {});
+      }
+      return {
+        ok: false,
+        status: modeErr.status || 'INTERACTION_MODE_MISMATCH',
+        submitted: false,
+        submission: 'not_sent',
+        href,
+        requestedInteractionMode: modeErr.requestedMode ?? args.interactionMode,
+        actualInteractionMode: modeErr.actualMode ?? null,
+        availableInteractionModes: modeErr.availableModes || [],
+        message: modeErr.message || '目标交互模式控件不可用或切换核验失败，已中止发送。',
+      };
+    }
+  }
+  const result = await askGeminiWeb(args, { ...request, cdp, ...(interactionMode ? { interactionMode } : {}) });
+  if (result.ok && proof) {
+    const activeProof = proof;
+    proof = null;
+    await activeProof.close();
+  } else if (proof && ['MODEL_NOT_FOUND', 'MODEL_MISMATCH', 'TOOL_NOT_FOUND', 'TOOL_NOT_ACTIVE',
+    'INVALID_TOOL', 'SUBMISSION_UNCONFIRMED', 'CHAT_URL_UNAVAILABLE'].includes(result.status)) {
+    const activeProof = proof;
+    proof = null;
+    await activeProof.close().catch(() => {});
+  }
   if (result.url) result.url = await siteCheck(scope, p, gemini);
   if (result.href) result.href = await siteCheck(scope, p, gemini);
-  return { ...result, submitted: result.submitted ?? receipt.submitted };
+  if (Object.hasOwn(result, 'chatUrl')) {
+    result.chatUrl = result.url ? geminiChatUrl(result.url) : null;
+  }
+  if (args.waitForCompletion === false && result.ok && result.status === 'PENDING' && !result.chatUrl) {
+    result.ok = false;
+    result.status = 'CHAT_URL_UNAVAILABLE';
+    result.submitted = true;
+    result.doNotResend = true;
+    result.chatUrl = null;
+    result.message = '已确认本轮提交并检测到生成活动，但未能获取可续查的对话链接（仍停留在裸 /app），无法自动续查，禁止重复发送。';
+  }
+  return {
+    ...result,
+    ...(interactionMode ? { interactionMode } : {}),
+    submitted: result.submitted ?? receipt.submitted,
+  };
 }
 
 export async function execute(api, request) {
@@ -917,7 +1204,8 @@ export async function execute(api, request) {
     return reply;
   } catch (err) {
     return { spaceId: scope?.id, result: publicPageResult({ ok: false, status: err.status || 'EGO_STOPPED',
-      diagnostic: pageDiagnostic(err), submitted: receipt.submitted, submission: receipt.submitted ? 'unknown' : 'not_sent' },
+      diagnostic: pageDiagnostic(err), submitted: receipt.submitted,
+      submission: request.action === 'read_active' ? 'read_only' : (receipt.submitted ? 'unknown' : 'not_sent') },
     request.site === 'flow') };
   } finally { release?.(); }
 }

@@ -5,7 +5,7 @@ import { lstatSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { buildPromptWithContext, chatOptions } from './chrome-cdp.mjs';
+import { buildPromptWithContext, chatOptions, geminiChatUrl } from './chrome-cdp.mjs';
 import { flowLease, flowName } from './ego-space.mjs';
 import { check, flowStatus, pageDiagnostic, publicPageResult } from './flow-browser.mjs';
 
@@ -214,35 +214,78 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
   try {
     check(!['spaceId', 'space', 'taskSpace', 'page', 'profileId', 'debugPort', 'executablePath', 'cli']
       .some(k => Object.hasOwn(args, k)), 'INVALID_ARGUMENT');
-    const file = await cli();
-    base.running = true;
-    if (flow) release = await flowLease('host');
     const request = { site, name, action, args };
     if (site === 'gemini') {
       // Do not pass unrelated local configuration into the browser runtime.
       const { localNotesDir, knowledgeBase, mediaArchiveDir, chrome = {} } = cfg;
       request.cfg = { localNotesDir, knowledgeBase, mediaArchiveDir,
         chrome: { defaultModel: chrome.defaultModel, url: chrome.url } };
-      const opts = chatOptions(cfg, args, action === 'ask');
+      if (action === 'read_active') {
+        const forbidden = ['prompt', 'contextFiles', 'attachFiles', 'uploadFiles', 'gitDiff',
+          'newChat', 'interactionMode', 'tool', 'model', 'waitForCompletion', 'turnId', 'skill', 'scope'];
+        check(!forbidden.some(k => args[k] !== undefined), 'INVALID_ARGUMENT');
+        const validChatUrl = geminiChatUrl(args.chatUrl);
+        if (!validChatUrl) {
+          return {
+            ...base,
+            ok: false,
+            status: 'INVALID_CHAT_URL',
+            submitted: false,
+            submission: 'read_only',
+            message: 'ego 续查必须提供有效的 Gemini 对话链接（chatUrl，格式如 https://gemini.google.com/app/<id>）。',
+          };
+        }
+        request.url = validChatUrl;
+      } else if (action === 'ask') {
+        if (args.interactionMode !== undefined) {
+          if (typeof args.interactionMode !== 'string' || !['chat', 'task'].includes(args.interactionMode)) {
+            return {
+              ...base,
+              ok: false,
+              status: 'INVALID_INTERACTION_MODE',
+              submitted: false,
+              submission: 'not_sent',
+              requestedInteractionMode: args.interactionMode,
+              supportedInteractionModes: ['chat', 'task'],
+              message: `不支持的 interactionMode 参数「${String(args.interactionMode)}」，仅支持：chat, task。`,
+            };
+          }
+        }
+        if (args.waitForCompletion !== undefined) {
+          check(typeof args.waitForCompletion === 'boolean', 'INVALID_ARGUMENT');
+        }
+        if (typeof args.prompt === 'string' && args.prompt.trim()) {
+          const prepared = buildPromptWithContext({ ...args, prompt: args.prompt.trim() });
+          request.args = { ...args, uploadFiles: (args.uploadFiles || []).map(p => resolve(p)) };
+          if (prepared.contextBundleMarkdown) {
+            const path = join(tmpdir(), 'gemini-context-' + randomUUID() + '.md');
+            writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+            bundle = path;
+            writeFileSync(path, prepared.contextBundleMarkdown, { flag: 'r+' });
+            request.bundle = path;
+            delete prepared.contextBundleMarkdown;
+          }
+          request.prepared = prepared;
+        }
+      }
+    }
+    const file = await cli();
+    base.running = true;
+    if (flow) release = await flowLease('host');
+    if (site === 'gemini' && action !== 'read_active') {
+      const opts = chatOptions(request.cfg, args, action === 'ask');
       request.url = opts.chatUrl || (opts.newChat ? 'https://gemini.google.com/app' : opts.defaultUrl);
       if (action === 'ask') {
         check(typeof args.prompt === 'string' && args.prompt.trim(), 'INVALID_ARGUMENT');
-        const prepared = buildPromptWithContext({ ...args, prompt: args.prompt.trim() });
-        request.args = { ...args, uploadFiles: (args.uploadFiles || []).map(p => resolve(p)) };
-        if (prepared.contextBundleMarkdown) {
-          const path = join(tmpdir(), 'gemini-context-' + randomUUID() + '.md');
-          writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
-          bundle = path;
-          writeFileSync(path, prepared.contextBundleMarkdown, { flag: 'r+' });
-          request.bundle = path;
-          delete prepared.contextBundleMarkdown;
-        }
-        request.prepared = prepared;
       }
     }
-    const defaultSeconds = /^(video|music|deep_research|建立影片|建立视频|創作音樂|创作音乐|深度研究)$/i.test(String(args.tool || '').trim()) ? 360 : 180;
-    const seconds = Math.min(600, Math.max(15, Number(args.timeoutSeconds) || defaultSeconds));
-    const response = await invoke(file, request, (seconds + 100) * 1000);
+    const defaultSeconds = action === 'read_active'
+      ? 20
+      : (/^(video|music|deep_research|建立影片|建立视频|創作音樂|创作音乐|深度研究)$/i.test(String(args.tool || '').trim()) ? 360 : 180);
+    const maxSeconds = action === 'read_active' ? 135 : 600;
+    const minSeconds = action === 'read_active' ? 5 : 15;
+    const seconds = Math.min(maxSeconds, Math.max(minSeconds, Number(args.timeoutSeconds) || defaultSeconds));
+    const response = await invoke(file, request, (seconds + (action === 'read_active' ? 30 : 100)) * 1000);
     received = true;
     const { result, spaceId, idle, idleDiagnostic } = response;
     base.connected = Number.isSafeInteger(spaceId);
@@ -260,9 +303,32 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     if (['ACCOUNT_MISMATCH', 'ACCOUNT_UNCONFIRMED', 'ULTRA_UNCONFIRMED', 'AUTH_REQUIRED', 'VERIFICATION_REQUIRED'].includes(result.status)) {
       reply.message = flow ? '请人工检查 Flow 登录、绑定账号及验证状态。禁止自动重发。' : 'ego 内无法核实已绑定的 mu 与当前 Ultra 套餐，请人工检查登录、验证及订阅。禁止自动重发。';
     }
+    if (!flow && action === 'ask' && args.waitForCompletion === false && reply.ok && reply.status === 'PENDING') {
+      const validChatUrl = geminiChatUrl(reply.chatUrl);
+      if (!validChatUrl) {
+        reply = {
+          ...reply,
+          ok: false,
+          status: 'CHAT_URL_UNAVAILABLE',
+          submitted: true,
+          doNotResend: true,
+          chatUrl: null,
+          message: '已确认本轮提交并检测到生成活动，但未能获取可续查的对话链接（仍停留在裸 /app），无法自动续查，禁止重复发送。',
+        };
+      } else {
+        reply.chatUrl = validChatUrl;
+      }
+    }
     const cleanAbort = !flow && reply.submitted === false &&
-      ['MODEL_NOT_FOUND', 'MODEL_MISMATCH', 'TOOL_NOT_FOUND', 'TOOL_NOT_ACTIVE', 'INVALID_TOOL'].includes(reply.status);
-    if ((reply.ok && !['PARTIAL', 'PENDING'].includes(reply.status) || cleanAbort) && base.connected) {
+      ['MODEL_NOT_FOUND', 'MODEL_MISMATCH', 'TOOL_NOT_FOUND', 'TOOL_NOT_ACTIVE', 'INVALID_TOOL',
+        'INVALID_INTERACTION_MODE', 'INTERACTION_MODE_NOT_FOUND', 'INTERACTION_MODE_MISMATCH',
+        'NO_ACTIVE_TURN', 'SUBMISSION_UNCONFIRMED'].includes(reply.status);
+    const asyncAskSettled = !flow && action === 'ask' && args.waitForCompletion === false && (
+      (reply.ok && reply.status === 'PENDING' && reply.submission === 'confirmed' && Boolean(geminiChatUrl(reply.chatUrl))) ||
+      reply.status === 'CHAT_URL_UNAVAILABLE' ||
+      reply.status === 'SUBMISSION_UNCONFIRMED'
+    );
+    if ((reply.ok && !['PARTIAL', 'PENDING'].includes(reply.status) || asyncAskSettled || cleanAbort) && base.connected) {
       if (!flow || (idle === true && (action === 'generate_image' ||
           (reply.status === 'SIGNED_IN' && reply.bound === true && reply.identityMatched === true)))) {
         finish = { site, name, action: 'finish', spaceId };
@@ -273,8 +339,16 @@ export async function runEgo(site, action, args, cfg, { cli = trustedCLI, invoke
     return reply;
   } catch (err) {
     const unknown = writing && (received || !!err.delivered);
-    return publicPageResult({ ...base, ok: false, status: err.status || 'EGO_UNAVAILABLE', diagnostic: pageDiagnostic(err),
-      submitted: unknown, submission: unknown ? 'unknown' : 'not_sent' }, flow, action, args);
+    const isContextError = !flow && !unknown && err?.name === 'ContextError' && typeof err.status === 'string';
+    return publicPageResult({
+      ...base,
+      ok: false,
+      status: err.status || 'EGO_UNAVAILABLE',
+      ...(isContextError ? { message: err.message, ...err.details } : {}),
+      diagnostic: pageDiagnostic(err),
+      submitted: unknown,
+      submission: action === 'read_active' ? 'read_only' : (unknown ? 'unknown' : 'not_sent'),
+    }, flow, action, args);
   } finally {
     try {
       if (finish) {

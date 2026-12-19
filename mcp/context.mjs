@@ -24,11 +24,232 @@ const OUTPUT_LIMIT_PATTERNS = [
   /(?:^|[,;.!?\n]|\b(?:write|answer|respond|list|report|keep (?:the )?(?:answer|review|response)))\s*(?:at most|up to|no more than|under|within|only|limit (?:the (?:answer|review|response) )?to)\s+\d+\s+(?:words?|characters?|findings?|items?|points?)\b/imu,
 ];
 
-class ContextError extends Error {
+export class ContextError extends Error {
   constructor(status, message, details) {
     super(message);
+    this.name = 'ContextError';
     this.status = status;
     this.details = details;
+  }
+}
+
+const SAFE_ENV_PLACEHOLDERS = new Set([
+  '',
+  'none',
+  'null',
+  'nil',
+  'true',
+  'false',
+  'yes',
+  'no',
+  'n/a',
+  'na',
+  'unset',
+  'empty',
+  'redacted',
+  '<redacted>',
+  '[redacted]',
+  '***',
+  '...',
+  'changeme',
+  'change_me',
+  'replace_me',
+  'placeholder',
+  'example',
+  'dummy',
+]);
+
+const SAFE_PLACEHOLDER_PREFIXES = [
+  '<redacted',
+  '[redacted',
+  'redacted',
+  'your_',
+  'your-',
+  'replace_',
+  'change_me',
+  'placeholder',
+  'example_',
+  'dummy_',
+  '${',
+  '{{',
+  '<your',
+  '***',
+];
+
+const SAFE_NON_SECRET_ENV_KEYS = new Set([
+  'max_tokens',
+  'token_count',
+  'token_limit',
+  'token_budget',
+  'prompt_tokens',
+  'completion_tokens',
+  'total_tokens',
+  'num_tokens',
+  'has_secrets',
+]);
+
+const RE_OPENAI_KEY = /(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g;
+const RE_GOOGLE_API_KEY = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{10,}\b/g;
+const RE_GITHUB_PAT = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g;
+const RE_BEARER_TOKEN = /(?:Authorization\s*:\s*)?Bearer\s+([A-Za-z0-9._~+/-]{16,}=*)/gi;
+const RE_PEM_PRIVATE_KEY_HEADER = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+const RE_WEBHOOK_SECRET = /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9+/=_-]{12,}\b/g;
+const RE_ENV_SENSITIVE_ASSIGN = /(^|[\s;,])(?:export\s+)?([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET)[A-Z0-9_]*)(\s*=\s*)(['"]?)([^\s'"#;,]+)\4/gim;
+
+function isSafePlaceholder(val) {
+  const cleaned = String(val ?? '').trim().replace(/^['"]+|['"]+$/g, '').toLowerCase();
+  if (SAFE_ENV_PLACEHOLDERS.has(cleaned)) return true;
+  if (SAFE_PLACEHOLDER_PREFIXES.some((prefix) => cleaned.startsWith(prefix))) return true;
+  if (/^<[a-z0-9_.-]{1,64}>$/.test(cleaned)) return true;
+  if (/^\[[a-z0-9_.-]{1,64}\]$/.test(cleaned)) return true;
+  if (/^sk-(?:proj-|svcacct-|live-|test-)?(?:placeholder|example|dummy|your[-_]|redacted)/i.test(cleaned)) return true;
+  if (cleaned.startsWith('$') && cleaned.length <= 64 && /^\$[a-z0-9_{}]+$/.test(cleaned)) return true;
+  if (cleaned.length > 0 && /^[*x.-]+$/.test(cleaned)) return true;
+  return false;
+}
+
+const SAFE_CODE_KEYWORDS = new Set([
+  'new',
+  'await',
+  'typeof',
+  'void',
+  'async',
+  'function',
+  'class',
+  'undefined',
+  'this',
+  'super',
+  'return',
+  'yield',
+]);
+
+function isUnquotedCodeExpression(val, text, matchStart, matchEnd) {
+  const low = val.toLowerCase();
+  if (SAFE_CODE_KEYWORDS.has(low)) return true;
+  if (/^[A-Za-z_$][\w$.]*[?]?\.?[(\[]/.test(val)) return true;
+  if (/^\/.+\/[a-z]*;?$/i.test(val) || val.startsWith('/(?')) return true;
+  if (/^(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|this\.|self\.|args\.|cfg\.|config\.)/i.test(val)) return true;
+  const lineStart = text.lastIndexOf('\n', matchStart) + 1;
+  const lineEndIdx = text.indexOf('\n', matchEnd);
+  const linePrefix = text.slice(lineStart, matchStart);
+  const lineSuffix = text.slice(matchEnd, lineEndIdx < 0 ? text.length : lineEndIdx);
+  if (/(?:^|\s)(?:const|let|var)\s*$/i.test(linePrefix) && /^\s*(?:\|\||&&|\?\?|\?|\+|\.|\[|\()/.test(lineSuffix)) {
+    return true;
+  }
+  return false;
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+export function scanOutboundSecrets(text, source = 'prompt') {
+  if (typeof text !== 'string' || !text) return [];
+  const findings = [];
+
+  for (const m of text.matchAll(RE_OPENAI_KEY)) {
+    const raw = m[0];
+    const suffix = raw.replace(/^sk-(?:proj-|svcacct-|live-|test-)?/, '');
+    if (isSafePlaceholder(raw) || isSafePlaceholder(suffix)) continue;
+    findings.push({
+      rule: 'openai_api_key',
+      source,
+      maskedPreview: 'sk-***',
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_GOOGLE_API_KEY)) {
+    const suffix = m[0].slice(4);
+    if (isSafePlaceholder(suffix)) continue;
+    findings.push({
+      rule: 'google_api_key',
+      source,
+      maskedPreview: 'AIza***',
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_GITHUB_PAT)) {
+    const raw = m[0];
+    const prefix = raw.startsWith('github_pat_') ? 'github_pat_' : raw.slice(0, 4);
+    const suffix = raw.slice(prefix.length);
+    if (isSafePlaceholder(suffix)) continue;
+    findings.push({
+      rule: 'github_pat',
+      source,
+      maskedPreview: `${prefix}***`,
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_BEARER_TOKEN)) {
+    const tokenVal = m[1];
+    if (isSafePlaceholder(tokenVal)) continue;
+    findings.push({
+      rule: 'bearer_token',
+      source,
+      maskedPreview: 'Bearer <REDACTED>',
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_PEM_PRIVATE_KEY_HEADER)) {
+    findings.push({
+      rule: 'pem_private_key',
+      source,
+      maskedPreview: '-----BEGIN ...PRIVATE KEY-----',
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_WEBHOOK_SECRET)) {
+    const suffix = m[0].slice(6);
+    if (isSafePlaceholder(suffix)) continue;
+    findings.push({
+      rule: 'webhook_secret',
+      source,
+      maskedPreview: 'whsec_***',
+      lineNumber: lineNumberAt(text, m.index ?? 0),
+    });
+  }
+
+  for (const m of text.matchAll(RE_ENV_SENSITIVE_ASSIGN)) {
+    const keyName = m[2];
+    const quote = m[4];
+    const val = m[5];
+    if (SAFE_NON_SECRET_ENV_KEYS.has(keyName.toLowerCase())) continue;
+    const keyPos = (m.index ?? 0) + (m[1]?.length || 0);
+    if (!quote && isUnquotedCodeExpression(val, text, keyPos, (m.index ?? 0) + m[0].length)) continue;
+    if (val.length >= 3 && !isSafePlaceholder(val)) {
+      findings.push({
+        rule: 'env_sensitive_assignment',
+        source,
+        maskedPreview: `${keyName}=<REDACTED>`,
+        lineNumber: lineNumberAt(text, keyPos),
+      });
+    }
+  }
+
+  findings.sort((a, b) => (a.lineNumber - b.lineNumber) || a.rule.localeCompare(b.rule));
+  return findings;
+}
+
+export function assertNoOutboundSecrets(text, source = 'prompt') {
+  const findings = scanOutboundSecrets(text, source);
+  if (findings.length > 0) {
+    const details = findings
+      .map((f) => `${f.rule}@${f.source}:${f.lineNumber}(${f.maskedPreview})`)
+      .join(', ');
+    throw new ContextError(
+      'SECRET_LEAK_BLOCKED',
+      `检测到疑似敏感凭据，已阻止发送（${findings.length} 处）：${details}。请脱敏后重试。`,
+      { submitted: false, findings },
+    );
   }
 }
 
@@ -174,6 +395,7 @@ export function buildPromptWithContext({
   fileThresholdChars = AUTO_ATTACHMENT_THRESHOLD,
 } = {}, { deadline } = {}) {
   const request = String(prompt || '').trim();
+  assertNoOutboundSecrets(request, 'prompt');
   if (allowOutputLimits !== true && taskType !== 'media' && OUTPUT_LIMIT_PATTERNS.some((pattern) => pattern.test(request))) {
     throw new ContextError(
       'PROMPT_OUTPUT_LIMIT',
@@ -183,6 +405,7 @@ export function buildPromptWithContext({
   }
   if (!['markdown', 'bot_brief'].includes(responseFormat)) throw new Error('responseFormat 无效');
   const scope = normalizeScope(requestedScope, { gitDiff, contextFiles, attachFiles });
+  if (scope) assertNoOutboundSecrets(buildScopeLockBlock(scope), 'scope');
   const task = [
     request,
     taskType === 'review' && (scope || allowOutputLimits !== true) && REVIEW_OUTPUT_GUIDANCE,
@@ -250,6 +473,7 @@ export function buildPromptWithContext({
     } catch {
       unavailable(path, '无法解码为 UTF-8，原始附件请用 uploadFiles');
     }
+    assertNoOutboundSecrets(text, path);
     const language = extname(path).slice(1).toLowerCase().replace(/[^a-z0-9_+-]/g, '');
     const readonly = Boolean(scopePathViolation(scope, path));
     append(`文件 ${path.replace(/[\r\n]/g, ' ')}`, text, language, readonly);
@@ -303,6 +527,7 @@ export function buildPromptWithContext({
         }
       }
       for (const { text, readonly } of patches) {
+        assertNoOutboundSecrets(text, 'gitDiff');
         append(`Git diff (${gitDiff.staged ? 'staged' : range || 'working tree'})`, text, 'diff', readonly);
       }
     } else if (!filesAttached.length) {
